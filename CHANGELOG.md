@@ -1,5 +1,12 @@
 # Changelog MyServer Desktop
 
+## [v4.10.1 - Beta] - 2026-12-04
+### Syncthing Controls & Device Pause
+- Restored per-device Pause/Resume controls and status badges in Connected Devices with instant cache sync and persistent `/rest/config/devices/{id}` updates.
+- Added Edit Device modal (name, pause, auto-accept, introducer, compression, send/receive rate limits, custom addresses).
+- Added essential folder options in Edit Folder modal: Ignore Permissions, Watch for Changes (FS Watcher), Ignore Deletes, Rescan Interval, Pull Order, and Minimum Free Disk (%).
+- Added global Bandwidth & Discovery controls (rate limits, Local/Global Discovery, Relaying, NAT Traversal) in Syncthing Technical Settings.
+
 ## [v4.10.0 - Beta] - 2026-12-04
 - Pemisahan Jalur OTA & Toggle Beta: Desktop mendukung kanal Stable (`Gibranibang/My-Server-Stable`) dan Beta (`Gibranibang/My-Server-beta`), sedangkan OTA Backend diarahkan ke repo mandiri `Gibranibang/My-Server-Backend` (bundled Backend v2.5.0).
 - Perbaikan Backup & Restore `.zip` serta relokasi Data & Pemeliharaan ke Settings dengan rollback otomatis.

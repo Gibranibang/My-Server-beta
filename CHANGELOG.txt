@@ -1,4 +1,8 @@
 ===================================================
+[v4.10.1 - Beta] - 2026-12-04
+- Restored per-device Pause/Resume controls and Edit Device modal in Syncthing Desktop.
+- Added Ignore Permissions, FS Watcher, Ignore Deletes, Rescan Interval, Pull Order, Min Free Disk (%), and Global Bandwidth & Discovery controls.
+
 [v4.10.0 - Beta] - 2026-12-04
 - Pemisahan Jalur OTA & Toggle Beta (Stable: My-Server-Stable, Beta: My-Server-beta, Backend: My-Server-Backend v2.5.0).
 - Perbaikan Backup & Restore Konfigurasi (.zip) + relokasi Data & Pemeliharaan ke Settings.

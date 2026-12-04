@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.10.1",
+        "channel": "beta",
+        "date": "2026-12-04",
+        "highlights": [
+            "Perbaikan tombol Jeda/Lanjut perangkat Syncthing beserta Edit Perangkat (kompresi, batas kecepatan, introducer, alamat).",
+            "Penambahan opsi penting folder Syncthing: Ignore Permissions, FS Watcher, Ignore Deletes, Interval Pindai, Urutan Tarik, dan Min Disk (%).",
+            "Pengaturan global Bandwidth & Penemuan Jaringan (LAN/Global Discovery, Relay, NAT) di Pengaturan Teknis Syncthing.",
+        ],
+    },
+    {
         "version": "4.10.0",
         "channel": "Beta",
         "date": "2026-12-04",

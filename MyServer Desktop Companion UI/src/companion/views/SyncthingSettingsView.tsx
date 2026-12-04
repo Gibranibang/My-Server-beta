@@ -82,6 +82,18 @@ export default function SyncthingSettingsView({ go }: ViewProps) {
   // Bulk auto-accept disable
   const [bulkDisableBusy, setBulkDisableBusy] = useState(false)
 
+  // Global Bandwidth & Discovery Options
+  const [optTarget, setOptTarget] = useState<"local" | "server">("local")
+  const [optMaxSend, setOptMaxSend] = useState("0")
+  const [optMaxRecv, setOptMaxRecv] = useState("0")
+  const [optLocalDisc, setOptLocalDisc] = useState(true)
+  const [optGlobalDisc, setOptGlobalDisc] = useState(true)
+  const [optRelays, setOptRelays] = useState(true)
+  const [optNat, setOptNat] = useState(true)
+  const [savingOpts, setSavingOpts] = useState(false)
+  const optSendId = useId()
+  const optRecvId = useId()
+
   const autoStartId = useId()
   const localPortId = useId()
   const localKeyId = useId()
@@ -133,6 +145,45 @@ export default function SyncthingSettingsView({ go }: ViewProps) {
   useEffect(() => {
     void loadAll()
   }, [loadAll])
+
+  useEffect(() => {
+    void api.getSyncthingOptions?.(optTarget)
+      .then((res) => {
+        if (res?.success && res.options) {
+          setOptMaxSend(String(res.options.maxSendKbps ?? 0))
+          setOptMaxRecv(String(res.options.maxRecvKbps ?? 0))
+          setOptLocalDisc(Boolean(res.options.localAnnounceEnabled ?? true))
+          setOptGlobalDisc(Boolean(res.options.globalAnnounceEnabled ?? true))
+          setOptRelays(Boolean(res.options.relaysEnabled ?? true))
+          setOptNat(Boolean(res.options.natEnabled ?? true))
+        }
+      })
+      .catch(() => undefined)
+  }, [api, optTarget])
+
+  const handleSaveGlobalOptions = async () => {
+    setSavingOpts(true)
+    try {
+      const res = await api.updateSyncthingOptions?.({
+        target: optTarget,
+        max_send_kbps: Math.max(0, Number(optMaxSend) || 0),
+        max_recv_kbps: Math.max(0, Number(optMaxRecv) || 0),
+        local_announce_enabled: optLocalDisc,
+        global_announce_enabled: optGlobalDisc,
+        relays_enabled: optRelays,
+        nat_enabled: optNat,
+      })
+      if (res?.success) {
+        notify(isId ? "Pengaturan bandwidth dan jaringan tersimpan." : "Bandwidth and discovery options saved.", "success")
+      } else {
+        notify(res?.error || (isId ? "Gagal menyimpan pengaturan." : "Failed to save options."), "danger")
+      }
+    } catch (err) {
+      notify(errorText(err, settings?.language), "danger")
+    } finally {
+      setSavingOpts(false)
+    }
+  }
 
   const daemonRunning = Boolean(fullStatus?.daemon?.running)
   const locOnline = Boolean(fullStatus?.local?.online)
@@ -601,6 +652,105 @@ export default function SyncthingSettingsView({ go }: ViewProps) {
                     {isId ? "Simpan API Key" : "Save API Keys"}
                   </Button>
                 </div>
+              </div>
+            </AccordionSection>
+
+            {/* 4b. Bandwidth & Discovery Options */}
+            <AccordionSection
+              title={isId ? "Bandwidth & Penemuan Jaringan" : "Bandwidth & Discovery"}
+              subtitle={isId ? "Batas kecepatan global, Relay, dan NAT" : "Global rate limits, Relay, and NAT"}
+              icon={Wifi}
+            >
+              <div className="flex flex-col gap-2.5">
+                <div className="grid grid-cols-2 gap-1.5" role="tablist">
+                  {(["local", "server"] as const).map((k) => (
+                    <button
+                      key={k}
+                      type="button"
+                      role="tab"
+                      aria-selected={optTarget === k}
+                      onClick={() => setOptTarget(k)}
+                      className={cx(
+                        "cursor-pointer rounded-control border px-2 py-1 text-micro font-medium transition",
+                        optTarget === k
+                          ? "border-transparent bg-brand font-semibold text-brand-ink"
+                          : "border-line bg-surface-sunken text-ink-subtle hover:text-ink",
+                      )}
+                    >
+                      {k === "local" ? (isId ? "Node Lokal" : "Local Node") : (isId ? "Node Server" : "Server Node")}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor={optRecvId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                      {isId ? "Batas Unduh (KB/s)" : "Max Download (KB/s)"}
+                    </label>
+                    <input
+                      id={optRecvId}
+                      type="number"
+                      min={0}
+                      value={optMaxRecv}
+                      onChange={(e) => setOptMaxRecv(e.target.value)}
+                      placeholder="0 = unlimited"
+                      className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={optSendId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                      {isId ? "Batas Unggah (KB/s)" : "Max Upload (KB/s)"}
+                    </label>
+                    <input
+                      id={optSendId}
+                      type="number"
+                      min={0}
+                      value={optMaxSend}
+                      onChange={(e) => setOptMaxSend(e.target.value)}
+                      placeholder="0 = unlimited"
+                      className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2 rounded-tile border border-line bg-surface p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-micro font-medium text-ink">
+                      {isId ? "Local Discovery (LAN)" : "Local Discovery (LAN)"}
+                    </span>
+                    <Toggle label="Local Discovery" checked={optLocalDisc} onChange={setOptLocalDisc} />
+                  </div>
+                  <div className="h-px bg-line" />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-micro font-medium text-ink">
+                      {isId ? "Global Discovery" : "Global Discovery"}
+                    </span>
+                    <Toggle label="Global Discovery" checked={optGlobalDisc} onChange={setOptGlobalDisc} />
+                  </div>
+                  <div className="h-px bg-line" />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-micro font-medium text-ink">
+                      {isId ? "Relaying" : "Relaying"}
+                    </span>
+                    <Toggle label="Relaying" checked={optRelays} onChange={setOptRelays} />
+                  </div>
+                  <div className="h-px bg-line" />
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-micro font-medium text-ink">
+                      {isId ? "NAT Traversal (UPnP)" : "NAT Traversal (UPnP)"}
+                    </span>
+                    <Toggle label="NAT Traversal" checked={optNat} onChange={setOptNat} />
+                  </div>
+                </div>
+
+                <Button
+                  size="sm"
+                  variant="primary"
+                  state={savingOpts ? "busy" : "idle"}
+                  onClick={() => void handleSaveGlobalOptions()}
+                >
+                  {isId ? "Simpan Pengaturan Jaringan" : "Save Network Options"}
+                </Button>
               </div>
             </AccordionSection>
 

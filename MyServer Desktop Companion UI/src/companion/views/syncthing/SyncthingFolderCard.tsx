@@ -111,13 +111,23 @@ export default function SyncthingFolderCard({
           >
             {folder.path || folder.id}
           </Mono>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
             <span className="rounded-control border border-line bg-surface-sunken px-1.5 py-0.5 text-nano font-medium text-ink-muted">
               {getModeLabel(folder.type, isId)}
             </span>
             {versioningLabel && (
               <span className="rounded-control bg-info-soft px-1.5 py-0.5 text-nano font-medium text-info-ink">
                 {versioningLabel}
+              </span>
+            )}
+            {folder.ignoreDelete && (
+              <span className="rounded-control bg-warning-soft px-1.5 py-0.5 text-nano font-medium text-warning-ink">
+                {isId ? "No Delete" : "No Delete"}
+              </span>
+            )}
+            {folder.ignorePerms === false && (
+              <span className="rounded-control border border-line bg-surface-sunken px-1.5 py-0.5 text-nano font-medium text-ink-subtle">
+                {isId ? "Sync Perms" : "Sync Perms"}
               </span>
             )}
           </div>

@@ -386,7 +386,47 @@ export interface CompanionApi {
 
   dismissSyncthingPendingFolder?(folderId: string, deviceId?: string, target?: "local" | "server"): Promise<{ success: boolean; error?: string }>
 
-  updateSyncthingFolder?(payload: { target: "local" | "server"; folder_id: string; label?: string; path?: string; type?: string; devices?: string[]; paused?: boolean; versioning?: string }): Promise<{ success: boolean; error?: string }>
+  updateSyncthingFolder?(payload: {
+    target: "local" | "server"
+    folder_id: string
+    label?: string
+    path?: string
+    type?: string
+    devices?: string[]
+    paused?: boolean
+    versioning?: string
+    ignore_perms?: boolean
+    fs_watcher_enabled?: boolean
+    rescan_interval_s?: number
+    ignore_delete?: boolean
+    min_disk_free_pct?: number
+    order?: string
+  }): Promise<{ success: boolean; error?: string }>
+
+  updateSyncthingDevice?(payload: {
+    target: "local" | "server"
+    device_id: string
+    name?: string
+    paused?: boolean
+    auto_accept?: boolean
+    introducer?: boolean
+    compression?: string
+    max_recv_kbps?: number
+    max_send_kbps?: number
+    addresses?: string[] | string
+  }): Promise<{ success: boolean; error?: string }>
+
+  getSyncthingOptions?(target?: "local" | "server"): Promise<{ success: boolean; options: { maxSendKbps: number; maxRecvKbps: number; localAnnounceEnabled: boolean; globalAnnounceEnabled: boolean; relaysEnabled: boolean; natEnabled: boolean } }>
+
+  updateSyncthingOptions?(payload: {
+    target: "local" | "server"
+    max_send_kbps?: number
+    max_recv_kbps?: number
+    local_announce_enabled?: boolean
+    global_announce_enabled?: boolean
+    relays_enabled?: boolean
+    nat_enabled?: boolean
+  }): Promise<{ success: boolean; error?: string }>
 
   getSyncthingFolderIgnores?(folderId: string, target?: "local" | "server"): Promise<{ success: boolean; lines: string[] }>
 
@@ -1549,6 +1589,21 @@ export function createMockApi(): CompanionApi {
     async acceptSyncthingPendingFolder() { return { success: true } },
     async dismissSyncthingPendingFolder() { return { success: true } },
     async updateSyncthingFolder() { return { success: true } },
+    async updateSyncthingDevice() { return { success: true } },
+    async getSyncthingOptions() {
+      return {
+        success: true,
+        options: {
+          maxSendKbps: 0,
+          maxRecvKbps: 0,
+          localAnnounceEnabled: true,
+          globalAnnounceEnabled: true,
+          relaysEnabled: true,
+          natEnabled: true,
+        },
+      }
+    },
+    async updateSyncthingOptions() { return { success: true } },
     async getSyncthingFolderIgnores() { return { success: true, lines: [] } },
     async setSyncthingFolderIgnores() { return { success: true } },
     async overrideSyncthingFolder() { return { success: true } },

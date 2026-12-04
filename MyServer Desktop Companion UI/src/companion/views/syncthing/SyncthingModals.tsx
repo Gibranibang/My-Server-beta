@@ -6,7 +6,7 @@ import type {
   SyncthingNodeFolderItem,
   SyncthingVersioningType,
 } from "../../types"
-import { Button, Mono, cx } from "../../ui"
+import { Button, Mono, Toggle, cx } from "../../ui"
 
 function useEscapeClose(open: boolean, onClose: () => void) {
   useEffect(() => {
@@ -339,6 +339,12 @@ export function EditFolderModal({
     devices: string[]
     versioning: SyncthingVersioningType
     ignoreLines: string[]
+    ignorePerms: boolean
+    fsWatcherEnabled: boolean
+    rescanIntervalS: number
+    ignoreDelete: boolean
+    minDiskFreePct: number
+    order: string
   }) => Promise<void>
   onClose: () => void
 }) {
@@ -346,6 +352,12 @@ export function EditFolderModal({
   const [type, setType] = useState("sendreceive")
   const [selectedDevices, setSelectedDevices] = useState<string[]>([])
   const [versioning, setVersioning] = useState<SyncthingVersioningType>("none")
+  const [ignorePerms, setIgnorePerms] = useState(true)
+  const [fsWatcherEnabled, setFsWatcherEnabled] = useState(true)
+  const [ignoreDelete, setIgnoreDelete] = useState(false)
+  const [rescanIntervalS, setRescanIntervalS] = useState(3600)
+  const [order, setOrder] = useState("random")
+  const [minDiskFreePct, setMinDiskFreePct] = useState("1")
   const [ignoreText, setIgnoreText] = useState("")
   const [loadingIgnores, setLoadingIgnores] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -353,6 +365,9 @@ export function EditFolderModal({
   const labelId = useId()
   const modeId = useId()
   const verId = useId()
+  const rescanId = useId()
+  const orderId = useId()
+  const minDiskId = useId()
   const ignoreId = useId()
 
   useEffect(() => {
@@ -362,6 +377,13 @@ export function EditFolderModal({
     setSelectedDevices((folder.devices || []).map((d) => d.deviceID))
     const vt = (folder.versioning?.type || "").toLowerCase()
     setVersioning(vt === "trashcan" || vt === "simple" || vt === "staggered" ? vt : "none")
+    setIgnorePerms(folder.ignorePerms ?? true)
+    setFsWatcherEnabled(folder.fsWatcherEnabled ?? true)
+    setIgnoreDelete(Boolean(folder.ignoreDelete))
+    setRescanIntervalS(typeof folder.rescanIntervalS === "number" ? folder.rescanIntervalS : 3600)
+    setOrder(folder.order || "random")
+    const mdf = folder.minDiskFree?.value
+    setMinDiskFreePct(typeof mdf === "number" ? String(mdf) : "1")
     setLoadingIgnores(true)
     void loadIgnores(folder.id)
       .then((lines) => setIgnoreText(lines.join("\n")))
@@ -398,6 +420,12 @@ export function EditFolderModal({
         devices: selectedDevices,
         versioning,
         ignoreLines,
+        ignorePerms,
+        fsWatcherEnabled,
+        rescanIntervalS,
+        ignoreDelete,
+        minDiskFreePct: Math.max(0, Math.min(50, Number(minDiskFreePct) || 0)),
+        order,
       })
       onClose()
     } finally {
@@ -510,6 +538,117 @@ export function EditFolderModal({
             </div>
           )}
 
+          {/* Sync Behavior & Safety Options */}
+          <div className="flex flex-col gap-2 rounded-control border border-line bg-surface-sunken p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <span className="block text-micro font-medium text-ink">
+                  {isId ? "Abaikan Izin Berkas (Ignore Permissions)" : "Ignore Permissions"}
+                </span>
+                <span className="block text-nano text-ink-subtle">
+                  {isId ? "Disarankan untuk Windows / NAS lintas OS" : "Recommended for cross-OS Windows / NAS sync"}
+                </span>
+              </div>
+              <Toggle
+                label={isId ? "Abaikan izin berkas" : "Ignore permissions"}
+                checked={ignorePerms}
+                onChange={setIgnorePerms}
+              />
+            </div>
+
+            <div className="h-px bg-line" />
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <span className="block text-micro font-medium text-ink">
+                  {isId ? "Pantau Perubahan Real-Time (FS Watcher)" : "Watch for Changes (FS Watcher)"}
+                </span>
+                <span className="block text-nano text-ink-subtle">
+                  {isId ? "Sinkronkan segera saat berkas berubah" : "Detect and sync file changes immediately"}
+                </span>
+              </div>
+              <Toggle
+                label={isId ? "Pantau perubahan otomatis" : "Watch for changes"}
+                checked={fsWatcherEnabled}
+                onChange={setFsWatcherEnabled}
+              />
+            </div>
+
+            <div className="h-px bg-line" />
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <span className="block text-micro font-medium text-ink">
+                  {isId ? "Abaikan Penghapusan (Ignore Deletes)" : "Ignore Deletes"}
+                </span>
+                <span className="block text-nano text-ink-subtle">
+                  {isId ? "Berkas lokal tetap aman jika dihapus di remote" : "Keep local files when deleted on remote devices"}
+                </span>
+              </div>
+              <Toggle
+                label={isId ? "Abaikan penghapusan" : "Ignore deletes"}
+                checked={ignoreDelete}
+                onChange={setIgnoreDelete}
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div>
+              <label htmlFor={rescanId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                {isId ? "Interval Pindai" : "Rescan"}
+              </label>
+              <select
+                id={rescanId}
+                value={String(rescanIntervalS)}
+                onChange={(e) => setRescanIntervalS(Number(e.target.value))}
+                className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1.5 text-nano text-ink focus-visible:outline-2 focus-visible:outline-brand"
+              >
+                <option value="60">1m</option>
+                <option value="300">5m</option>
+                <option value="900">15m</option>
+                <option value="3600">1h</option>
+                <option value="21600">6h</option>
+                <option value="86400">24h</option>
+                <option value="0">{isId ? "Mati" : "Off"}</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor={orderId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                {isId ? "Urutan Tarik" : "Pull Order"}
+              </label>
+              <select
+                id={orderId}
+                value={order}
+                onChange={(e) => setOrder(e.target.value)}
+                className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1.5 text-nano text-ink focus-visible:outline-2 focus-visible:outline-brand"
+              >
+                <option value="random">{isId ? "Acak" : "Random"}</option>
+                <option value="newestFirst">{isId ? "Terbaru" : "Newest"}</option>
+                <option value="oldestFirst">{isId ? "Terlama" : "Oldest"}</option>
+                <option value="smallestFirst">{isId ? "Terkecil" : "Smallest"}</option>
+                <option value="largestFirst">{isId ? "Terbesar" : "Largest"}</option>
+                <option value="alphabetic">{isId ? "Alfabet" : "Alphabetic"}</option>
+              </select>
+            </div>
+
+            <div>
+              <label htmlFor={minDiskId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                {isId ? "Min Disk (%)" : "Min Disk (%)"}
+              </label>
+              <input
+                id={minDiskId}
+                type="number"
+                min={0}
+                max={50}
+                value={minDiskFreePct}
+                onChange={(e) => setMinDiskFreePct(e.target.value)}
+                className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1.5 font-mono text-nano text-ink focus-visible:outline-2 focus-visible:outline-brand"
+              />
+            </div>
+          </div>
+
           {/* .stignore Patterns */}
           <div>
             <div className="mb-1 flex items-center justify-between">
@@ -554,6 +693,241 @@ export function EditFolderModal({
             onClick={() => void handleSave()}
           >
             {isId ? "Simpan Perubahan" : "Save Changes"}
+          </Button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function EditDeviceModal({
+  open,
+  isId,
+  device,
+  onSave,
+  onClose,
+}: {
+  open: boolean
+  isId: boolean
+  device: SyncthingDeviceItem | null
+  onSave: (data: {
+    name: string
+    paused: boolean
+    autoAcceptFolders: boolean
+    introducer: boolean
+    compression: string
+    maxRecvKbps: number
+    maxSendKbps: number
+    addresses: string[]
+  }) => Promise<void>
+  onClose: () => void
+}) {
+  const [name, setName] = useState("")
+  const [paused, setPaused] = useState(false)
+  const [autoAcceptFolders, setAutoAcceptFolders] = useState(false)
+  const [introducer, setIntroducer] = useState(false)
+  const [compression, setCompression] = useState("metadata")
+  const [maxRecvKbps, setMaxRecvKbps] = useState("0")
+  const [maxSendKbps, setMaxSendKbps] = useState("0")
+  const [addresses, setAddresses] = useState("dynamic")
+  const [saving, setSaving] = useState(false)
+
+  const nameId = useId()
+  const compId = useId()
+  const recvId = useId()
+  const sendId = useId()
+  const addrId = useId()
+
+  useEffect(() => {
+    if (!open || !device) return
+    setName(device.name || "")
+    setPaused(Boolean(device.paused))
+    setAutoAcceptFolders(Boolean(device.autoAcceptFolders))
+    setIntroducer(Boolean(device.introducer))
+    setCompression(device.compression || "metadata")
+    setMaxRecvKbps(String(device.maxRecvKbps ?? 0))
+    setMaxSendKbps(String(device.maxSendKbps ?? 0))
+    setAddresses((device.addresses && device.addresses.length ? device.addresses : ["dynamic"]).join(", "))
+  }, [open, device])
+
+  useEscapeClose(open, onClose)
+  if (!open || !device) return null
+
+  const handleSave = async () => {
+    setSaving(true)
+    try {
+      const addrList = addresses
+        .split(",")
+        .map((a) => a.trim())
+        .filter(Boolean)
+      await onSave({
+        name: name.trim() || device.name || device.deviceID.slice(0, 7),
+        paused,
+        autoAcceptFolders,
+        introducer,
+        compression,
+        maxRecvKbps: Math.max(0, Number(maxRecvKbps) || 0),
+        maxSendKbps: Math.max(0, Number(maxSendKbps) || 0),
+        addresses: addrList.length ? addrList : ["dynamic"],
+      })
+      onClose()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="st-edit-device-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-3"
+      onClick={onClose}
+    >
+      <div
+        className="max-h-[85vh] w-full max-w-[340px] overflow-y-auto rounded-card border border-line bg-surface p-4 shadow-panel"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h3 id="st-edit-device-title" className="text-body font-bold text-ink">
+            {isId ? "Pengaturan Perangkat" : "Device Settings"}
+          </h3>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label={isId ? "Tutup" : "Close"}
+            className="cursor-pointer rounded-control p-1 text-ink-subtle hover:bg-surface-sunken hover:text-ink"
+          >
+            <X className="size-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <Mono className="mt-1 block truncate text-nano text-ink-subtle">
+          {device.deviceID}
+        </Mono>
+
+        <div className="mt-3 flex flex-col gap-3">
+          <div>
+            <label htmlFor={nameId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+              {isId ? "Nama Perangkat" : "Device Name"}
+            </label>
+            <input
+              id={nameId}
+              type="text"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+            />
+          </div>
+
+          <div className="flex flex-col gap-2 rounded-control border border-line bg-surface-sunken p-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-micro font-medium text-ink">
+                {isId ? "Jeda Perangkat (Pause)" : "Pause Device"}
+              </span>
+              <Toggle
+                label={isId ? "Jeda perangkat" : "Pause device"}
+                checked={paused}
+                onChange={setPaused}
+              />
+            </div>
+            <div className="h-px bg-line" />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-micro font-medium text-ink">
+                {isId ? "Auto-Accept Folder" : "Auto-Accept Folders"}
+              </span>
+              <Toggle
+                label={isId ? "Auto-accept folder" : "Auto-accept folders"}
+                checked={autoAcceptFolders}
+                onChange={setAutoAcceptFolders}
+              />
+            </div>
+            <div className="h-px bg-line" />
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-micro font-medium text-ink">
+                {isId ? "Introducer" : "Introducer"}
+              </span>
+              <Toggle
+                label="Introducer"
+                checked={introducer}
+                onChange={setIntroducer}
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor={compId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+              {isId ? "Kompresi Transfer" : "Transfer Compression"}
+            </label>
+            <select
+              id={compId}
+              value={compression}
+              onChange={(e) => setCompression(e.target.value)}
+              className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+            >
+              <option value="metadata">{isId ? "Metadata Saja (Disarankan)" : "Metadata Only (Recommended)"}</option>
+              <option value="always">{isId ? "Semua Data" : "All Data"}</option>
+              <option value="never">{isId ? "Nonaktif" : "Off"}</option>
+            </select>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label htmlFor={recvId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                {isId ? "Batas Unduh (KB/s)" : "Max Download (KB/s)"}
+              </label>
+              <input
+                id={recvId}
+                type="number"
+                min={0}
+                value={maxRecvKbps}
+                onChange={(e) => setMaxRecvKbps(e.target.value)}
+                placeholder="0 = unlimited"
+                className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+              />
+            </div>
+            <div>
+              <label htmlFor={sendId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                {isId ? "Batas Unggah (KB/s)" : "Max Upload (KB/s)"}
+              </label>
+              <input
+                id={sendId}
+                type="number"
+                min={0}
+                value={maxSendKbps}
+                onChange={(e) => setMaxSendKbps(e.target.value)}
+                placeholder="0 = unlimited"
+                className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor={addrId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+              {isId ? "Alamat Koneksi (pisahkan koma)" : "Addresses (comma-separated)"}
+            </label>
+            <input
+              id={addrId}
+              type="text"
+              value={addresses}
+              onChange={(e) => setAddresses(e.target.value)}
+              placeholder="dynamic"
+              className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+            />
+          </div>
+        </div>
+
+        <div className="mt-4 flex justify-end gap-2">
+          <Button size="sm" variant="secondary" onClick={onClose}>
+            {isId ? "Batal" : "Cancel"}
+          </Button>
+          <Button
+            size="sm"
+            variant="primary"
+            state={saving ? "busy" : "idle"}
+            onClick={() => void handleSave()}
+          >
+            {isId ? "Simpan" : "Save"}
           </Button>
         </div>
       </div>

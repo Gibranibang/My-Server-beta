@@ -320,12 +320,24 @@ export interface SyncthingDeviceItem {
   compression?: string
   certName?: string
   introducedBy?: string
+  introducer?: boolean
+  maxRecvKbps?: number
+  maxSendKbps?: number
   paused?: boolean
   connected?: boolean
   address?: string
   client_version?: string
   is_self?: boolean
   autoAcceptFolders?: boolean
+}
+
+export interface SyncthingGlobalOptions {
+  maxSendKbps: number
+  maxRecvKbps: number
+  localAnnounceEnabled: boolean
+  globalAnnounceEnabled: boolean
+  relaysEnabled: boolean
+  natEnabled: boolean
 }
 
 export interface SyncthingPendingDeviceItem {
@@ -350,6 +362,12 @@ export interface SyncthingNodeFolderItem {
   percentage?: number
   devices?: Array<{ deviceID: string }>
   versioning?: { type?: string; params?: Record<string, string> }
+  ignorePerms?: boolean
+  fsWatcherEnabled?: boolean
+  rescanIntervalS?: number
+  ignoreDelete?: boolean
+  minDiskFree?: { value?: number; unit?: string }
+  order?: string
 }
 
 export interface SyncthingNodeStatus {

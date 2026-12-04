@@ -9,6 +9,7 @@ import {
   FolderSync,
   Laptop,
   Pause,
+  Pencil,
   Play,
   Plus,
   Power,
@@ -36,6 +37,7 @@ import SyncthingFolderCard from "./syncthing/SyncthingFolderCard"
 import {
   AcceptPendingFolderModal,
   ConfirmActionModal,
+  EditDeviceModal,
   EditFolderModal,
   QrDeviceIdModal,
 } from "./syncthing/SyncthingModals"
@@ -88,6 +90,8 @@ export default function BackupView({ go }: ViewProps) {
   // Modals
   const [qrOpen, setQrOpen] = useState(false)
   const [editFolder, setEditFolder] = useState<SyncthingNodeFolderItem | null>(null)
+  const [editDevice, setEditDevice] = useState<SyncthingDeviceItem | null>(null)
+  const [deviceBusyId, setDeviceBusyId] = useState<string | null>(null)
   const [acceptFolderTarget, setAcceptFolderTarget] = useState<PendingFolderEntry | null>(null)
   const [confirmState, setConfirmState] = useState<{
     open: boolean
@@ -752,37 +756,101 @@ export default function BackupView({ go }: ViewProps) {
                 </Card>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {activeDevices.map((dev) => (
-                    <Card key={dev.deviceID} className="flex flex-col gap-2 p-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={cx(
-                                "size-2 shrink-0 rounded-full",
-                                dev.connected ? "bg-success" : "bg-ink-faint",
-                              )}
-                              aria-hidden="true"
-                            />
-                            <span className="truncate text-label font-semibold text-ink">
-                              {dev.name || dev.deviceID.slice(0, 7)}
-                            </span>
+                  {activeDevices.map((dev) => {
+                    const isDevPaused = Boolean(dev.paused)
+                    const devBusy = deviceBusyId === dev.deviceID
+                    return (
+                      <Card key={dev.deviceID} className="flex flex-col gap-2 p-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={cx(
+                                  "size-2 shrink-0 rounded-full",
+                                  isDevPaused ? "bg-warning" : dev.connected ? "bg-success" : "bg-ink-faint",
+                                )}
+                                aria-hidden="true"
+                              />
+                              <span className="truncate text-label font-semibold text-ink">
+                                {dev.name || dev.deviceID.slice(0, 7)}
+                              </span>
+                            </div>
+                            <Mono className="block truncate text-nano text-ink-subtle">
+                              {dev.deviceID.slice(0, 14)} {dev.address ? `· ${dev.address}` : ""}
+                            </Mono>
                           </div>
-                          <Mono className="block truncate text-nano text-ink-subtle">
-                            {dev.deviceID.slice(0, 14)} {dev.address ? `· ${dev.address}` : ""}
-                          </Mono>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => copyText(dev.deviceID, dev.name || "Device ID")}
-                            aria-label={isId ? `Salin ID ${dev.name}` : `Copy ID for ${dev.name}`}
-                            className="cursor-pointer rounded-control p-1 text-ink-subtle hover:bg-surface-sunken hover:text-ink"
+                          <Chip
+                            tone={isDevPaused ? "warning" : dev.connected ? "success" : "neutral"}
+                            size="sm"
+                            className="shrink-0"
                           >
-                            <Copy className="size-3.5" aria-hidden="true" />
-                          </button>
-                          <button
-                            type="button"
+                            {isDevPaused
+                              ? (isId ? "Dijeda" : "Paused")
+                              : dev.connected
+                                ? (isId ? "Terhubung" : "Connected")
+                                : "Offline"}
+                          </Chip>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 border-t border-line pt-2">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon={isDevPaused ? Play : Pause}
+                            state={devBusy ? "busy" : "idle"}
+                            onClick={() => {
+                              const nextPaused = !isDevPaused
+                              setDeviceBusyId(dev.deviceID)
+                              void api.setDevicePaused(dev.deviceID, nextPaused, nodeTab)
+                                .then((res) => {
+                                  if (res && res.success === false) {
+                                    notify(isId ? "Gagal mengubah status jeda perangkat." : "Failed to update device pause state.", "danger")
+                                  } else {
+                                    notify(
+                                      nextPaused
+                                        ? (isId ? "Perangkat dijeda." : "Device paused.")
+                                        : (isId ? "Perangkat dilanjutkan." : "Device resumed."),
+                                      "neutral",
+                                    )
+                                  }
+                                  return refreshStatus()
+                                })
+                                .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                                .finally(() => setDeviceBusyId(null))
+                            }}
+                            className="h-7 px-2 text-nano"
+                            aria-label={
+                              isDevPaused
+                                ? (isId ? `Lanjutkan perangkat ${dev.name}` : `Resume device ${dev.name}`)
+                                : (isId ? `Jeda perangkat ${dev.name}` : `Pause device ${dev.name}`)
+                            }
+                          >
+                            {isDevPaused ? (isId ? "Lanjut" : "Resume") : (isId ? "Jeda" : "Pause")}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon={Pencil}
+                            onClick={() => setEditDevice(dev)}
+                            className="h-7 px-2 text-nano"
+                            aria-label={isId ? `Edit perangkat ${dev.name}` : `Edit device ${dev.name}`}
+                          >
+                            {isId ? "Edit" : "Edit"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            icon={Copy}
+                            onClick={() => copyText(dev.deviceID, dev.name || "Device ID")}
+                            className="h-7 px-2 text-nano"
+                            aria-label={isId ? `Salin ID ${dev.name}` : `Copy ID for ${dev.name}`}
+                          >
+                            {isId ? "ID" : "ID"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="soft"
+                            icon={Trash2}
                             onClick={() =>
                               setConfirmState({
                                 open: true,
@@ -803,37 +871,35 @@ export default function BackupView({ go }: ViewProps) {
                               })
                             }
                             aria-label={isId ? `Hapus perangkat ${dev.name}` : `Remove device ${dev.name}`}
-                            className="cursor-pointer rounded-control p-1 text-danger-ink hover:bg-danger-soft"
-                          >
-                            <Trash2 className="size-3.5" aria-hidden="true" />
-                          </button>
+                            className="ml-auto h-7 px-2 text-nano text-danger-ink hover:bg-danger-soft"
+                          />
                         </div>
-                      </div>
 
-                      <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
-                        <span className="text-nano text-ink-subtle">
-                          {isId ? "Terima folder otomatis (Auto-Accept)" : "Auto-accept shared folders"}
-                        </span>
-                        <Toggle
-                          label={`Auto-accept folders for ${dev.name || dev.deviceID}`}
-                          checked={Boolean(dev.autoAcceptFolders)}
-                          onChange={(next) => {
-                            void api.setSyncthingDeviceAutoAccept?.(dev.deviceID, next, nodeTab)
-                              .then(() => {
-                                notify(
-                                  next
-                                    ? (isId ? "Auto-accept diaktifkan untuk perangkat ini." : "Auto-accept enabled for this device.")
-                                    : (isId ? "Auto-accept dimatikan untuk perangkat ini." : "Auto-accept disabled for this device."),
-                                  "neutral",
-                                )
-                                return refreshStatus()
-                              })
-                              .catch((e) => notify(errorText(e, settings?.language), "danger"))
-                          }}
-                        />
-                      </div>
-                    </Card>
-                  ))}
+                        <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+                          <span className="text-nano text-ink-subtle">
+                            {isId ? "Terima folder otomatis (Auto-Accept)" : "Auto-accept shared folders"}
+                          </span>
+                          <Toggle
+                            label={`Auto-accept folders for ${dev.name || dev.deviceID}`}
+                            checked={Boolean(dev.autoAcceptFolders)}
+                            onChange={(next) => {
+                              void api.setSyncthingDeviceAutoAccept?.(dev.deviceID, next, nodeTab)
+                                .then(() => {
+                                  notify(
+                                    next
+                                      ? (isId ? "Auto-accept diaktifkan untuk perangkat ini." : "Auto-accept enabled for this device.")
+                                      : (isId ? "Auto-accept dimatikan untuk perangkat ini." : "Auto-accept disabled for this device."),
+                                    "neutral",
+                                  )
+                                  return refreshStatus()
+                                })
+                                .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                            }}
+                          />
+                        </div>
+                      </Card>
+                    )
+                  })}
                 </div>
               )}
             </div>
@@ -920,7 +986,19 @@ export default function BackupView({ go }: ViewProps) {
           const res = await api.getSyncthingFolderIgnores?.(fid, nodeTab)
           return res?.lines || []
         }}
-        onSave={async ({ label, type, devices, versioning, ignoreLines }) => {
+        onSave={async ({
+          label,
+          type,
+          devices,
+          versioning,
+          ignoreLines,
+          ignorePerms,
+          fsWatcherEnabled,
+          rescanIntervalS,
+          ignoreDelete,
+          minDiskFreePct,
+          order,
+        }) => {
           if (!editFolder) return
           await api.updateSyncthingFolder?.({
             target: nodeTab,
@@ -929,12 +1007,52 @@ export default function BackupView({ go }: ViewProps) {
             type,
             devices,
             versioning: versioning as SyncthingVersioningType,
+            ignore_perms: ignorePerms,
+            fs_watcher_enabled: fsWatcherEnabled,
+            rescan_interval_s: rescanIntervalS,
+            ignore_delete: ignoreDelete,
+            min_disk_free_pct: minDiskFreePct,
+            order,
           })
           await api.setSyncthingFolderIgnores?.(editFolder.id, ignoreLines, nodeTab)
           notify(isId ? "Pengaturan folder tersimpan." : "Folder settings saved.", "success")
           await refreshStatus()
         }}
         onClose={() => setEditFolder(null)}
+      />
+
+      {/* Edit Device Modal */}
+      <EditDeviceModal
+        open={Boolean(editDevice)}
+        isId={isId}
+        device={editDevice}
+        onSave={async ({
+          name,
+          paused,
+          autoAcceptFolders,
+          introducer,
+          compression,
+          maxRecvKbps,
+          maxSendKbps,
+          addresses,
+        }) => {
+          if (!editDevice) return
+          await api.updateSyncthingDevice?.({
+            target: nodeTab,
+            device_id: editDevice.deviceID,
+            name,
+            paused,
+            auto_accept: autoAcceptFolders,
+            introducer,
+            compression,
+            max_recv_kbps: maxRecvKbps,
+            max_send_kbps: maxSendKbps,
+            addresses,
+          })
+          notify(isId ? "Pengaturan perangkat tersimpan." : "Device settings saved.", "success")
+          await refreshStatus()
+        }}
+        onClose={() => setEditDevice(null)}
       />
 
       {/* In-App Confirm Modal */}

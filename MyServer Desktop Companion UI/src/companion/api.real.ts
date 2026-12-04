@@ -2351,8 +2351,65 @@ export function createRealApi(): CompanionApi {
       })
     },
 
-    async updateSyncthingFolder(payload: { target: "local" | "server"; folder_id: string; label?: string; path?: string; type?: string; devices?: string[]; paused?: boolean; versioning?: string }) {
+    async updateSyncthingFolder(payload: {
+      target: "local" | "server"
+      folder_id: string
+      label?: string
+      path?: string
+      type?: string
+      devices?: string[]
+      paused?: boolean
+      versioning?: string
+      ignore_perms?: boolean
+      fs_watcher_enabled?: boolean
+      rescan_interval_s?: number
+      ignore_delete?: boolean
+      min_disk_free_pct?: number
+      order?: string
+    }) {
       return await callCoreApi("syncthing/update_folder", payload)
+    },
+
+    async updateSyncthingDevice(payload: {
+      target: "local" | "server"
+      device_id: string
+      name?: string
+      paused?: boolean
+      auto_accept?: boolean
+      introducer?: boolean
+      compression?: string
+      max_recv_kbps?: number
+      max_send_kbps?: number
+      addresses?: string[] | string
+    }) {
+      return await callCoreApi("syncthing/update_device", payload)
+    },
+
+    async getSyncthingOptions(target?: "local" | "server") {
+      const res = await callCoreApi("syncthing/get_options", { target: target || "local" })
+      return {
+        success: Boolean(res?.success),
+        options: {
+          maxSendKbps: Number(res?.options?.maxSendKbps || 0),
+          maxRecvKbps: Number(res?.options?.maxRecvKbps || 0),
+          localAnnounceEnabled: Boolean(res?.options?.localAnnounceEnabled ?? true),
+          globalAnnounceEnabled: Boolean(res?.options?.globalAnnounceEnabled ?? true),
+          relaysEnabled: Boolean(res?.options?.relaysEnabled ?? true),
+          natEnabled: Boolean(res?.options?.natEnabled ?? true),
+        },
+      }
+    },
+
+    async updateSyncthingOptions(payload: {
+      target: "local" | "server"
+      max_send_kbps?: number
+      max_recv_kbps?: number
+      local_announce_enabled?: boolean
+      global_announce_enabled?: boolean
+      relays_enabled?: boolean
+      nat_enabled?: boolean
+    }) {
+      return await callCoreApi("syncthing/update_options", payload)
     },
 
     async getSyncthingFolderIgnores(folderId: string, target?: "local" | "server") {
@@ -2386,17 +2443,11 @@ export function createRealApi(): CompanionApi {
     },
 
     async setDevicePaused(deviceId: string, paused: boolean, target?: "local" | "server" | "both") {
-      try {
-        const api = await getPyApi()
-        if (api && api.set_device_paused) {
-          const res = await api.set_device_paused({ device_id: deviceId, paused, target: target || "local" })
-          return res || { success: true }
-        }
-      } catch (err) {
-        console.error("[RealApi] setDevicePaused error:", err)
-        throw new Error(extractErrorMessage(err, "Gagal mengubah status jeda perangkat."))
-      }
-      return { success: true }
+      return await callCoreApi("set_device_paused", {
+        device_id: deviceId,
+        paused,
+        target: target || "local",
+      })
     },
 
     async resolvePendingDevice(deviceId: string, action: "accept" | "reject", target?: "local" | "server", name?: string) {

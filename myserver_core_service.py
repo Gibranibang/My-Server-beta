@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.10.0"
+APP_VERSION_NUMBER = "4.10.1"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -31692,8 +31692,110 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     remote_device_ids=body.get("devices"),
                     paused=body.get("paused"),
                     versioning=body.get("versioning"),
+                    ignore_perms=body.get("ignore_perms"),
+                    fs_watcher_enabled=body.get("fs_watcher_enabled"),
+                    rescan_interval_s=body.get("rescan_interval_s"),
+                    ignore_delete=body.get("ignore_delete"),
+                    min_disk_free_pct=body.get("min_disk_free_pct"),
+                    order=body.get("order"),
                 )
+                if ok:
+                    with _syncthing_lock:
+                        node_key = clients[0][0]
+                        for f in _syncthing_cache.get(node_key, {}).get("folders", []):
+                            if f.get("id") == fid:
+                                if body.get("label") is not None:
+                                    f["label"] = str(body.get("label")).strip()
+                                if body.get("type") in ("sendreceive", "sendonly", "receiveonly"):
+                                    f["type"] = body.get("type")
+                                if body.get("paused") is not None:
+                                    f["paused"] = bool(body.get("paused"))
+                                if body.get("ignore_perms") is not None:
+                                    f["ignorePerms"] = bool(body.get("ignore_perms"))
+                                if body.get("fs_watcher_enabled") is not None:
+                                    f["fsWatcherEnabled"] = bool(body.get("fs_watcher_enabled"))
+                                if body.get("rescan_interval_s") is not None:
+                                    try:
+                                        f["rescanIntervalS"] = max(0, int(body.get("rescan_interval_s")))
+                                    except (TypeError, ValueError):
+                                        pass
+                                if body.get("ignore_delete") is not None:
+                                    f["ignoreDelete"] = bool(body.get("ignore_delete"))
+                                if body.get("min_disk_free_pct") is not None:
+                                    try:
+                                        f["minDiskFree"] = {"value": max(0.0, min(50.0, float(body.get("min_disk_free_pct")))), "unit": "%"}
+                                    except (TypeError, ValueError):
+                                        pass
+                                if body.get("order") in ("random", "alphabetic", "smallestFirst", "largestFirst", "oldestFirst", "newestFirst"):
+                                    f["order"] = body.get("order")
                 self._send_json({"success": ok, "folder_id": fid})
+                return
+
+            if path == "/api/syncthing/update_device":
+                dev_id = syncthing_manager.normalize_device_id(body.get("device_id") or body.get("id") or "")
+                clients = _get_st_clients(st_target)
+                if not dev_id or not clients:
+                    self._send_json({"success": False, "error": "Device ID tidak valid atau node tidak aktif."})
+                    return
+                ok = clients[0][1].update_device(
+                    dev_id,
+                    name=body.get("name"),
+                    paused=body.get("paused"),
+                    auto_accept=body.get("auto_accept"),
+                    introducer=body.get("introducer"),
+                    compression=body.get("compression"),
+                    max_recv_kbps=body.get("max_recv_kbps"),
+                    max_send_kbps=body.get("max_send_kbps"),
+                    addresses=body.get("addresses"),
+                )
+                if ok:
+                    with _syncthing_lock:
+                        node_key = clients[0][0]
+                        for d in _syncthing_cache.get(node_key, {}).get("devices", []):
+                            if syncthing_manager.normalize_device_id(d.get("deviceID") or "") == dev_id:
+                                if body.get("name") is not None and str(body.get("name")).strip():
+                                    d["name"] = str(body.get("name")).strip()
+                                if body.get("paused") is not None:
+                                    d["paused"] = bool(body.get("paused"))
+                                if body.get("auto_accept") is not None:
+                                    d["autoAcceptFolders"] = bool(body.get("auto_accept"))
+                                if body.get("introducer") is not None:
+                                    d["introducer"] = bool(body.get("introducer"))
+                                if body.get("compression") in ("metadata", "always", "never"):
+                                    d["compression"] = body.get("compression")
+                                if body.get("max_recv_kbps") is not None:
+                                    try:
+                                        d["maxRecvKbps"] = max(0, int(body.get("max_recv_kbps")))
+                                    except (TypeError, ValueError):
+                                        pass
+                                if body.get("max_send_kbps") is not None:
+                                    try:
+                                        d["maxSendKbps"] = max(0, int(body.get("max_send_kbps")))
+                                    except (TypeError, ValueError):
+                                        pass
+                self._send_json({"success": ok, "device_id": dev_id})
+                return
+
+            if path == "/api/syncthing/get_options":
+                clients = _get_st_clients(st_target)
+                opts = clients[0][1].get_options() if clients else None
+                self._send_json({"success": bool(opts), "options": opts or {}})
+                return
+
+            if path == "/api/syncthing/update_options":
+                clients = _get_st_clients(st_target)
+                if not clients:
+                    self._send_json({"success": False, "error": "Node Syncthing tidak aktif."})
+                    return
+                ok = clients[0][1].update_options(
+                    max_send_kbps=body.get("max_send_kbps"),
+                    max_recv_kbps=body.get("max_recv_kbps"),
+                    local_announce_enabled=body.get("local_announce_enabled"),
+                    global_announce_enabled=body.get("global_announce_enabled"),
+                    relays_enabled=body.get("relays_enabled"),
+                    nat_enabled=body.get("nat_enabled"),
+                )
+                self._send_json({"success": ok})
                 return
 
             if path == "/api/syncthing/get_ignores":
@@ -31892,197 +31994,38 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
         if path == "/api/set_device_paused":
-
-
-
-
-
-
-
             target = (body.get("target") or "local").lower()
-
-
-
-
-
-
-
             dev_id = syncthing_manager.normalize_device_id(body.get("device_id") or body.get("id") or "")
-
-
-
-
-
-
-
             paused = bool(body.get("paused", True))
-
-
-
-
-
-
-
             cfg = config_manager.load_or_create_config()
-
-
-
-
-
-
-
+            ok = False
+            updated_nodes = []
             if target in ("local", "both"):
-
-
-
-
-
-
-
                 loc_key = get_local_syncthing_api_key(cfg)
-
-
-
-
-
-
-
                 loc_port = cfg.get("local_syncthing", {}).get("port", "8384")
-
-
-
-
-
-
-
-                loc_client = syncthing_manager.SyncthingClient("127.0.0.1", loc_port, loc_key)
-
-
-
-
-
-
-
-                if paused:
-
-
-
-
-
-
-
-                    loc_client.pause(dev_id)
-
-
-
-
-
-
-
-                else:
-
-
-
-
-
-
-
-                    loc_client.resume(dev_id)
-
-
-
-
-
-
-
+                if loc_key:
+                    loc_client = syncthing_manager.SyncthingClient("127.0.0.1", loc_port, loc_key)
+                    if loc_client.set_device_paused(dev_id, paused):
+                        ok = True
+                        updated_nodes.append("local")
             if target in ("server", "both"):
-
-
-
-
-
-
-
                 srv = config_manager.get_active_server(cfg)
-
-
-
-
-
-
-
                 if srv:
-
-
-
-
-
-
-
                     srv_host, srv_port, srv_key, _, _, srv_https = config_manager.get_effective_backup_app_target(srv, cfg)
-
-
-
-
-
-
-
                     if srv_host and srv_key:
-
-
-
-
-
-
-
                         srv_client = syncthing_manager.SyncthingClient(srv_host, srv_port, srv_key, use_https=srv_https)
-
-
-
-
-
-
-
-                        if paused:
-
-
-
-
-
-
-
-                            srv_client.pause(dev_id)
-
-
-
-
-
-
-
-                        else:
-
-
-
-
-
-
-
-                            srv_client.resume(dev_id)
-
-
-
-
-
-
-
-            self._send_json({"success": True, "paused": paused})
-
-
-
-
-
-
-
+                        if srv_client.set_device_paused(dev_id, paused):
+                            ok = True
+                            updated_nodes.append("server")
+            if updated_nodes:
+                with _syncthing_lock:
+                    for nk in updated_nodes:
+                        for d in _syncthing_cache.get(nk, {}).get("devices", []):
+                            if syncthing_manager.normalize_device_id(d.get("deviceID") or "") == dev_id:
+                                d["paused"] = paused
+                                if paused:
+                                    d["connected"] = False
+            self._send_json({"success": ok, "device_id": dev_id, "paused": paused})
             return
 
 

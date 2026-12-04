@@ -626,6 +626,12 @@ class SyncthingClient:
 
                     d["client_version"] = str(c_info.get("clientVersion", ""))
                     d["autoAcceptFolders"] = bool(d.get("autoAcceptFolders", False))
+                    d["paused"] = bool(d.get("paused", False) or c_info.get("paused", False))
+                    d["introducer"] = bool(d.get("introducer", False))
+                    d["compression"] = str(d.get("compression") or "metadata")
+                    d["maxRecvKbps"] = int(d.get("maxRecvKbps") or 0)
+                    d["maxSendKbps"] = int(d.get("maxSendKbps") or 0)
+                    d["addresses"] = list(d.get("addresses") or ["dynamic"])
 
 
 
@@ -1008,6 +1014,115 @@ class SyncthingClient:
         p_code, _ = self._send_request(endpoint, method="PUT", payload=dev, timeout=8.0)
         return p_code in (200, 204)
 
+    def set_device_paused(self, device_id, paused: bool):
+        clean_id = normalize_device_id(device_id)
+        if not clean_id:
+            return False
+        endpoint = f"/rest/config/devices/{urllib.parse.quote(clean_id)}"
+        code, dev = self._send_request(endpoint, method="GET", timeout=4.0)
+        if code == 200 and isinstance(dev, dict):
+            dev["paused"] = bool(paused)
+            p_code, _ = self._send_request(endpoint, method="PUT", payload=dev, timeout=8.0)
+            if p_code in (200, 204):
+                return True
+        return self.pause(clean_id) if paused else self.resume(clean_id)
+
+    def update_device(
+        self,
+        device_id,
+        name=None,
+        paused=None,
+        auto_accept=None,
+        introducer=None,
+        compression=None,
+        max_recv_kbps=None,
+        max_send_kbps=None,
+        addresses=None,
+    ):
+        clean_id = normalize_device_id(device_id)
+        if not clean_id:
+            return False
+        endpoint = f"/rest/config/devices/{urllib.parse.quote(clean_id)}"
+        code, dev = self._send_request(endpoint, method="GET", timeout=4.0)
+        if code != 200 or not isinstance(dev, dict):
+            return False
+        if name is not None and str(name).strip():
+            dev["name"] = str(name).strip()
+        if paused is not None:
+            dev["paused"] = bool(paused)
+        if auto_accept is not None:
+            dev["autoAcceptFolders"] = bool(auto_accept)
+        if introducer is not None:
+            dev["introducer"] = bool(introducer)
+        if compression in ("metadata", "always", "never"):
+            dev["compression"] = compression
+        if max_recv_kbps is not None:
+            try:
+                dev["maxRecvKbps"] = max(0, int(max_recv_kbps))
+            except (TypeError, ValueError):
+                pass
+        if max_send_kbps is not None:
+            try:
+                dev["maxSendKbps"] = max(0, int(max_send_kbps))
+            except (TypeError, ValueError):
+                pass
+        if addresses is not None:
+            if isinstance(addresses, str):
+                addr_list = [a.strip() for a in addresses.split(",") if a.strip()]
+            elif isinstance(addresses, list):
+                addr_list = [str(a).strip() for a in addresses if str(a).strip()]
+            else:
+                addr_list = []
+            dev["addresses"] = addr_list or ["dynamic"]
+        p_code, _ = self._send_request(endpoint, method="PUT", payload=dev, timeout=8.0)
+        return p_code in (200, 204)
+
+    def get_options(self):
+        code, res = self._send_request("/rest/config/options", method="GET", timeout=4.0)
+        if code != 200 or not isinstance(res, dict):
+            return None
+        return {
+            "maxSendKbps": int(res.get("maxSendKbps") or 0),
+            "maxRecvKbps": int(res.get("maxRecvKbps") or 0),
+            "localAnnounceEnabled": bool(res.get("localAnnounceEnabled", True)),
+            "globalAnnounceEnabled": bool(res.get("globalAnnounceEnabled", True)),
+            "relaysEnabled": bool(res.get("relaysEnabled", True)),
+            "natEnabled": bool(res.get("natEnabled", True)),
+        }
+
+    def update_options(
+        self,
+        max_send_kbps=None,
+        max_recv_kbps=None,
+        local_announce_enabled=None,
+        global_announce_enabled=None,
+        relays_enabled=None,
+        nat_enabled=None,
+    ):
+        code, opts = self._send_request("/rest/config/options", method="GET", timeout=4.0)
+        if code != 200 or not isinstance(opts, dict):
+            return False
+        if max_send_kbps is not None:
+            try:
+                opts["maxSendKbps"] = max(0, int(max_send_kbps))
+            except (TypeError, ValueError):
+                pass
+        if max_recv_kbps is not None:
+            try:
+                opts["maxRecvKbps"] = max(0, int(max_recv_kbps))
+            except (TypeError, ValueError):
+                pass
+        if local_announce_enabled is not None:
+            opts["localAnnounceEnabled"] = bool(local_announce_enabled)
+        if global_announce_enabled is not None:
+            opts["globalAnnounceEnabled"] = bool(global_announce_enabled)
+        if relays_enabled is not None:
+            opts["relaysEnabled"] = bool(relays_enabled)
+        if nat_enabled is not None:
+            opts["natEnabled"] = bool(nat_enabled)
+        p_code, _ = self._send_request("/rest/config/options", method="PUT", payload=opts, timeout=8.0)
+        return p_code in (200, 204)
+
     def disable_all_auto_accept(self):
         updated = 0
         for d in self.get_devices():
@@ -1061,7 +1176,22 @@ class SyncthingClient:
             self.dismiss_pending_folder(folder_id, clean_dev or None)
         return ok
 
-    def update_folder(self, folder_id, label=None, path=None, folder_type=None, remote_device_ids=None, paused=None, versioning=None):
+    def update_folder(
+        self,
+        folder_id,
+        label=None,
+        path=None,
+        folder_type=None,
+        remote_device_ids=None,
+        paused=None,
+        versioning=None,
+        ignore_perms=None,
+        fs_watcher_enabled=None,
+        rescan_interval_s=None,
+        ignore_delete=None,
+        min_disk_free_pct=None,
+        order=None,
+    ):
         if not folder_id:
             return False
         endpoint = f"/rest/config/folders/{urllib.parse.quote(str(folder_id))}"
@@ -1078,6 +1208,25 @@ class SyncthingClient:
             folder["paused"] = bool(paused)
         if versioning is not None:
             folder["versioning"] = self.build_versioning_config(versioning)
+        if ignore_perms is not None:
+            folder["ignorePerms"] = bool(ignore_perms)
+        if fs_watcher_enabled is not None:
+            folder["fsWatcherEnabled"] = bool(fs_watcher_enabled)
+        if rescan_interval_s is not None:
+            try:
+                folder["rescanIntervalS"] = max(0, int(rescan_interval_s))
+            except (TypeError, ValueError):
+                pass
+        if ignore_delete is not None:
+            folder["ignoreDelete"] = bool(ignore_delete)
+        if min_disk_free_pct is not None:
+            try:
+                pct = max(0.0, min(50.0, float(min_disk_free_pct)))
+                folder["minDiskFree"] = {"value": pct, "unit": "%"}
+            except (TypeError, ValueError):
+                pass
+        if order in ("random", "alphabetic", "smallestFirst", "largestFirst", "oldestFirst", "newestFirst"):
+            folder["order"] = order
         if remote_device_ids is not None:
             my_id = self.get_my_id()
             seen = set()

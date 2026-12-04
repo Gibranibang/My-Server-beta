@@ -625,6 +625,7 @@ class SyncthingClient:
 
 
                     d["client_version"] = str(c_info.get("clientVersion", ""))
+                    d["autoAcceptFolders"] = bool(d.get("autoAcceptFolders", False))
 
 
 
@@ -648,7 +649,7 @@ class SyncthingClient:
 
 
 
-    def add_device(self, device_id, name="", addresses=None, auto_accept=True, introducer=False):
+    def add_device(self, device_id, name="", addresses=None, auto_accept=False, introducer=False):
 
 
 
@@ -872,7 +873,7 @@ class SyncthingClient:
 
 
 
-    def accept_pending_device(self, device_id, name="", addresses=None, auto_accept=True):
+    def accept_pending_device(self, device_id, name="", addresses=None, auto_accept=False):
 
 
 
@@ -994,6 +995,137 @@ class SyncthingClient:
         if logger_manager:
             logger_manager.log_error(f"[Syncthing] Gagal menambahkan folder '{folder_id}' ({clean_path}): HTTP {code} - {body}")
         return False
+
+    def set_device_auto_accept(self, device_id, auto_accept: bool):
+        clean_id = normalize_device_id(device_id)
+        if not clean_id:
+            return False
+        endpoint = f"/rest/config/devices/{urllib.parse.quote(clean_id)}"
+        code, dev = self._send_request(endpoint, method="GET", timeout=4.0)
+        if code != 200 or not isinstance(dev, dict):
+            return False
+        dev["autoAcceptFolders"] = bool(auto_accept)
+        p_code, _ = self._send_request(endpoint, method="PUT", payload=dev, timeout=8.0)
+        return p_code in (200, 204)
+
+    def disable_all_auto_accept(self):
+        updated = 0
+        for d in self.get_devices():
+            if d.get("is_self"):
+                continue
+            if d.get("autoAcceptFolders"):
+                if self.set_device_auto_accept(d.get("deviceID", ""), False):
+                    updated += 1
+        return updated
+
+    def get_pending_folders(self):
+        code, res = self._send_request("/rest/cluster/pending/folders", timeout=2.5)
+        if code == 200 and isinstance(res, dict):
+            return res
+        return {}
+
+    def dismiss_pending_folder(self, folder_id, device_id=None):
+        if not folder_id:
+            return False
+        q = f"folder={urllib.parse.quote(str(folder_id))}"
+        if device_id:
+            clean_id = normalize_device_id(device_id)
+            if clean_id:
+                q += f"&device={urllib.parse.quote(clean_id)}"
+        code, _ = self._send_request(f"/rest/cluster/pending/folders?{q}", method="DELETE", timeout=4.0)
+        return code in (200, 204)
+
+    @staticmethod
+    def build_versioning_config(preset):
+        if isinstance(preset, dict):
+            return preset
+        key = str(preset or "none").strip().lower()
+        if key == "trashcan":
+            return {"type": "trashcan", "params": {"cleanoutDays": "30"}, "cleanupIntervalS": 3600}
+        if key == "simple":
+            return {"type": "simple", "params": {"keep": "5", "cleanoutDays": "0"}, "cleanupIntervalS": 3600}
+        if key == "staggered":
+            return {"type": "staggered", "params": {"cleanInterval": "3600", "maxAge": "31536000"}, "cleanupIntervalS": 3600}
+        return {"type": "", "params": {}, "cleanupIntervalS": 3600}
+
+    def accept_pending_folder(self, folder_id, label, path, remote_device_id, folder_type="sendreceive", versioning=None):
+        if not folder_id or not path:
+            return False
+        ftype = folder_type if folder_type in ("sendreceive", "sendonly", "receiveonly") else "sendreceive"
+        clean_dev = normalize_device_id(remote_device_id)
+        remote_ids = [clean_dev] if clean_dev else []
+        ok = self.add_folder(folder_id, label or folder_id, path, folder_type=ftype, remote_device_ids=remote_ids)
+        if ok and versioning is not None:
+            self.update_folder(folder_id, versioning=versioning)
+        if ok:
+            self.dismiss_pending_folder(folder_id, clean_dev or None)
+        return ok
+
+    def update_folder(self, folder_id, label=None, path=None, folder_type=None, remote_device_ids=None, paused=None, versioning=None):
+        if not folder_id:
+            return False
+        endpoint = f"/rest/config/folders/{urllib.parse.quote(str(folder_id))}"
+        code, folder = self._send_request(endpoint, method="GET", timeout=5.0)
+        if code != 200 or not isinstance(folder, dict):
+            return False
+        if label is not None and str(label).strip():
+            folder["label"] = str(label).strip()
+        if path is not None and str(path).strip():
+            folder["path"] = os.path.normpath(str(path).strip()).replace("\\", "/")
+        if folder_type in ("sendreceive", "sendonly", "receiveonly"):
+            folder["type"] = folder_type
+        if paused is not None:
+            folder["paused"] = bool(paused)
+        if versioning is not None:
+            folder["versioning"] = self.build_versioning_config(versioning)
+        if remote_device_ids is not None:
+            my_id = self.get_my_id()
+            seen = set()
+            devs = []
+            if my_id:
+                devs.append({"deviceID": my_id})
+                seen.add(my_id)
+            for rid in remote_device_ids:
+                cid = normalize_device_id(rid)
+                if cid and cid not in seen:
+                    devs.append({"deviceID": cid})
+                    seen.add(cid)
+            folder["devices"] = devs
+        p_code, _ = self._send_request(endpoint, method="PUT", payload=folder, timeout=15.0)
+        return p_code in (200, 204)
+
+    def get_ignores(self, folder_id):
+        if not folder_id:
+            return []
+        code, res = self._send_request(f"/rest/db/ignores?folder={urllib.parse.quote(str(folder_id))}", timeout=4.0)
+        if code == 200 and isinstance(res, dict):
+            lines = res.get("ignore")
+            return list(lines) if isinstance(lines, list) else []
+        return []
+
+    def set_ignores(self, folder_id, lines):
+        if not folder_id:
+            return False
+        clean_lines = [str(x) for x in (lines or [])]
+        code, _ = self._send_request(
+            f"/rest/db/ignores?folder={urllib.parse.quote(str(folder_id))}",
+            method="POST",
+            payload={"ignore": clean_lines},
+            timeout=6.0,
+        )
+        return code in (200, 204)
+
+    def override_folder(self, folder_id):
+        if not folder_id:
+            return False
+        code, _ = self._send_request(f"/rest/db/override?folder={urllib.parse.quote(str(folder_id))}", method="POST", timeout=8.0)
+        return code in (200, 204)
+
+    def revert_folder(self, folder_id):
+        if not folder_id:
+            return False
+        code, _ = self._send_request(f"/rest/db/revert?folder={urllib.parse.quote(str(folder_id))}", method="POST", timeout=8.0)
+        return code in (200, 204)
 
     def delete_folder(self, folder_id):
 

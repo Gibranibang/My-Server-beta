@@ -2325,6 +2325,66 @@ export function createRealApi(): CompanionApi {
       return { success: true }
     },
 
+    async setSyncthingDeviceAutoAccept(deviceId: string, autoAccept: boolean, target?: "local" | "server" | "both") {
+      return await callCoreApi("syncthing/set_device_auto_accept", {
+        device_id: deviceId,
+        auto_accept: autoAccept,
+        target: target || "local",
+      })
+    },
+
+    async disableAllSyncthingAutoAccept(target?: "local" | "server" | "both") {
+      return await callCoreApi("syncthing/disable_all_auto_accept", {
+        target: target || "both",
+      })
+    },
+
+    async acceptSyncthingPendingFolder(payload: { target: "local" | "server"; folder_id: string; device_id: string; label?: string; path: string; type?: string; versioning?: string }) {
+      return await callCoreApi("syncthing/accept_pending_folder", payload)
+    },
+
+    async dismissSyncthingPendingFolder(folderId: string, deviceId?: string, target?: "local" | "server") {
+      return await callCoreApi("syncthing/dismiss_pending_folder", {
+        folder_id: folderId,
+        device_id: deviceId || "",
+        target: target || "local",
+      })
+    },
+
+    async updateSyncthingFolder(payload: { target: "local" | "server"; folder_id: string; label?: string; path?: string; type?: string; devices?: string[]; paused?: boolean; versioning?: string }) {
+      return await callCoreApi("syncthing/update_folder", payload)
+    },
+
+    async getSyncthingFolderIgnores(folderId: string, target?: "local" | "server") {
+      const res = await callCoreApi("syncthing/get_ignores", {
+        folder_id: folderId,
+        target: target || "local",
+      })
+      return { success: Boolean(res?.success), lines: Array.isArray(res?.lines) ? res.lines : [] }
+    },
+
+    async setSyncthingFolderIgnores(folderId: string, lines: string[], target?: "local" | "server") {
+      return await callCoreApi("syncthing/set_ignores", {
+        folder_id: folderId,
+        lines,
+        target: target || "local",
+      })
+    },
+
+    async overrideSyncthingFolder(folderId: string, target?: "local" | "server") {
+      return await callCoreApi("syncthing/override_folder", {
+        folder_id: folderId,
+        target: target || "local",
+      })
+    },
+
+    async revertSyncthingFolder(folderId: string, target?: "local" | "server") {
+      return await callCoreApi("syncthing/revert_folder", {
+        folder_id: folderId,
+        target: target || "local",
+      })
+    },
+
     async setDevicePaused(deviceId: string, paused: boolean, target?: "local" | "server" | "both") {
       try {
         const api = await getPyApi()
@@ -2386,27 +2446,30 @@ export function createRealApi(): CompanionApi {
         const api = await getPyApi()
         if (api && api.execute_backup_dialog) {
           const res = await api.execute_backup_dialog({ target_file: targetFile || "" })
-          return res || { success: true }
+          return res || { success: false, error: "Core service did not return a response." }
         }
       } catch (err) {
         console.error("[RealApi] executeBackupDialog error:", err)
-        throw new Error(extractErrorMessage(err, "Gagal menjalankan backup data."))
+        throw new Error(extractErrorMessage(err, "Failed to create backup archive."))
       }
-      return { success: true }
+      return { success: false, error: "Backup service unavailable." }
     },
 
-    async executeRestoreDialog(targetFile?: string) {
+    async executeRestoreDialog(targetFile?: string, skipConfirm?: boolean) {
       try {
         const api = await getPyApi()
         if (api && api.execute_restore_dialog) {
-          const res = await api.execute_restore_dialog({ target_file: targetFile || "" })
-          return res || { success: true }
+          const res = await api.execute_restore_dialog({
+            target_file: targetFile || "",
+            skip_confirm: Boolean(skipConfirm),
+          })
+          return res || { success: false, error: "Core service did not return a response." }
         }
       } catch (err) {
         console.error("[RealApi] executeRestoreDialog error:", err)
-        throw new Error(extractErrorMessage(err, "Gagal memulihkan cadangan data."))
+        throw new Error(extractErrorMessage(err, "Failed to restore backup archive."))
       }
-      return { success: true }
+      return { success: false, error: "Restore service unavailable." }
     },
 
     async installUpdateFromZip(filePath?: string): Promise<{ success: boolean; cancelled?: boolean; restarting?: boolean; error?: string }> {

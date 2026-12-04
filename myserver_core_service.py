@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.9.6"
+APP_VERSION_NUMBER = "4.10.0"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -515,7 +515,15 @@ def validate_official_update_download_url(url: str, allowed_repo: str = "", is_r
             repo_parts = [p for p in str(allowed_repo).strip("/").split("/") if p]
             if len(repo_parts) != 2 or repo_parts[0].lower() != _OFFICIAL_GITHUB_OWNER:
                 raise ValueError("Konfigurasi repositori pembaruan resmi tidak valid.")
-            if f"{parts[0]}/{parts[1]}".lower() != f"{repo_parts[0]}/{repo_parts[1]}".lower():
+            req_slug = f"{parts[0]}/{parts[1]}".lower()
+            allowed_slug = f"{repo_parts[0]}/{repo_parts[1]}".lower()
+            official_desktop_slugs = {
+                "gibranibang/my-server-stable",
+                "gibranibang/my-server-beta",
+            }
+            if req_slug != allowed_slug and not (
+                req_slug in official_desktop_slugs and allowed_slug in official_desktop_slugs
+            ):
                 raise ValueError("URL unduhan GitHub tidak cocok dengan repositori resmi.")
         if not is_redirect and not (parsed.path or "").lower().endswith((".exe", ".zip")):
             raise ValueError("URL aset pembaruan resmi wajib berakhiran .exe atau .zip.")
@@ -2418,6 +2426,7 @@ def _build_load_settings_payload() -> dict:
         "autoZeroTier": bool(cfg.get("auto_zerotier", True)),
         "autoCleanOnExit": bool(cfg.get("auto_clean_cache", True)),
         "autoCheckUpdate": bool(cfg.get("auto_check_update", True)),
+        "useBetaUpdates": bool(cfg.get("use_beta_updates", False)),
         "appEntryOpen": str(cfg.get("app_entry_open", "window")),
         "showTraffic": bool(cfg.get("show_traffic", True)),
         "autoOpenMiniTray": bool(cfg.get("auto_open_mini_tray", True)),
@@ -2919,21 +2928,19 @@ def generate_autologin_js(username, password, access_token="", refresh_token="")
 
 
     safe_ref = json.dumps(refresh_token or "")
-
-
+    try:
+        _desktop_dev_id = str(_get_desktop_device_identity().get("device_id") or "")
+    except Exception:
+        _desktop_dev_id = ""
+    safe_dev_id = json.dumps(_desktop_dev_id)
 
     return f"""
-
-
-
     (function() {{
-
-
-
         try {{
-
-
-
+            const desktopDevId = {safe_dev_id};
+            if (desktopDevId) {{
+                localStorage.setItem('myserver_desktop_device_id', desktopDevId);
+            }}
             const tok = {safe_tok};
 
 
@@ -5437,27 +5444,78 @@ def _is_local_archive_stale_for_target(archive_path, target_ver):
 
 
 _GITHUB_REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_OFFICIAL_MYSERVER_REPOS = frozenset({
+    "gibranibang/my-server-stable",
+    "gibranibang/my-server-beta",
+    "gibranibang/my-server-backend",
+})
 
 
-def _resolve_github_repo_slug(cfg=None, body=None):
-    """Resolve and strictly validate GitHub owner/repo slug (prevents URL path traversal)."""
-    default_slug = (
-        getattr(config_manager, "DEFAULT_GITHUB_REPO", "Gibranibang/My-Server-beta")
-        if config_manager
-        else "Gibranibang/My-Server-beta"
-    )
-    raw = ""
-    if isinstance(body, dict):
-        raw = str(body.get("githubRepo") or body.get("github_repo") or "").strip()
-    if not raw and isinstance(cfg, dict):
-        raw = str(cfg.get("github_repo") or "").strip()
-    slug = (raw or default_slug).strip().strip("/")
-    if ".." in slug or not _GITHUB_REPO_SLUG_RE.fullmatch(slug):
+def _validate_github_repo_slug(slug_raw):
+    slug = str(slug_raw or "").strip().strip("/")
+    if not slug or ".." in slug or not _GITHUB_REPO_SLUG_RE.fullmatch(slug):
         return None, slug
     owner, repo = slug.split("/", 1)
     if owner in (".", "..") or repo in (".", ".."):
         return None, slug
     return slug, slug
+
+
+def _resolve_desktop_update_repo_slug(cfg=None, body=None):
+    """Resolve Desktop OTA repo slug based on use_beta_updates (Stable vs Beta)."""
+    stable_default = (
+        getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
+        if config_manager
+        else "Gibranibang/My-Server-Stable"
+    )
+    beta_default = (
+        getattr(config_manager, "DEFAULT_DESKTOP_BETA_REPO", "Gibranibang/My-Server-beta")
+        if config_manager
+        else "Gibranibang/My-Server-beta"
+    )
+    use_beta = False
+    if isinstance(body, dict) and ("useBetaUpdates" in body or "use_beta_updates" in body):
+        use_beta = bool(body.get("useBetaUpdates") if "useBetaUpdates" in body else body.get("use_beta_updates"))
+    elif isinstance(cfg, dict):
+        use_beta = bool(cfg.get("use_beta_updates", False))
+
+    raw = ""
+    if isinstance(body, dict):
+        raw = str(body.get("githubRepo") or body.get("github_repo") or "").strip()
+    if not raw and isinstance(cfg, dict):
+        raw = str(cfg.get("github_repo") or "").strip()
+
+    cleaned = raw.strip("/")
+    if not cleaned or cleaned.lower() in _OFFICIAL_MYSERVER_REPOS:
+        target = beta_default if use_beta else stable_default
+        return _validate_github_repo_slug(target)
+    return _validate_github_repo_slug(cleaned)
+
+
+def _resolve_backend_update_repo_slug(cfg=None, body=None):
+    """Resolve Backend OTA repo slug (always standalone My-Server-Backend by default)."""
+    backend_default = (
+        getattr(config_manager, "DEFAULT_BACKEND_GITHUB_REPO", "Gibranibang/My-Server-Backend")
+        if config_manager
+        else "Gibranibang/My-Server-Backend"
+    )
+    raw = ""
+    if isinstance(body, dict):
+        raw = str(
+            body.get("backendGithubRepo")
+            or body.get("backend_github_repo")
+            or body.get("githubRepo")
+            or body.get("github_repo")
+            or ""
+        ).strip()
+    if not raw and isinstance(cfg, dict):
+        raw = str(cfg.get("backend_github_repo") or "").strip()
+    return _validate_github_repo_slug(raw or backend_default)
+
+
+def _resolve_github_repo_slug(cfg=None, body=None):
+    """Backward-compatible alias for Backend OTA repo resolution."""
+    return _resolve_backend_update_repo_slug(cfg=cfg, body=body)
 
 
 def _fetch_remote_backend_manifest_info(cfg=None, timeout=2.5, force=False):
@@ -5492,7 +5550,7 @@ def _fetch_remote_backend_manifest_info(cfg=None, timeout=2.5, force=False):
             cfg = config_manager.load_or_create_config()
     except Exception:
         cfg = cfg or {}
-    repo_slug, raw_slug = _resolve_github_repo_slug(cfg)
+    repo_slug, raw_slug = _resolve_backend_update_repo_slug(cfg)
     if not repo_slug:
         logger_manager.log_debug(f"[_fetch_remote_backend_manifest_version] Invalid github_repo slug: {raw_slug}")
         return "", "", ""
@@ -5991,7 +6049,7 @@ def handle_remote_backend_action(body):
         req_server_id = (body.get("serverId") or body.get("server_id") or "").strip()
         cfg = config_manager.load_or_create_config() if config_manager else {}
 
-        repo_slug, raw_repo_slug = _resolve_github_repo_slug(cfg, body)
+        repo_slug, raw_repo_slug = _resolve_backend_update_repo_slug(cfg, body)
         if source == "github" and not repo_slug:
             return {
                 "success": False,
@@ -9875,30 +9933,26 @@ def syncthing_status_worker_loop():
 
 
                 if loc_key:
-
-
-
-
-
-
-
                     loc_devices = loc_client.get_devices()
-
-
-
-
-
-
-
                     loc_folders = loc_client.get_folders()
-
-
-
-
-
-
-
+                    for _lf in loc_folders:
+                        _fid = _lf.get("id", "")
+                        if _fid:
+                            _st = loc_client.get_folder_status(_fid) or {}
+                            _lf["state"] = str(_st.get("state", "idle"))
+                            _lf["error"] = str(_st.get("error", ""))
+                            _lf["pullErrors"] = int(_st.get("pullErrors", 0) or 0)
+                            _lf["needFiles"] = int(_st.get("needFiles", 0) or 0)
+                            _lf["needBytes"] = int(_st.get("needBytes", 0) or 0)
+                            _lf["inSyncFiles"] = int(_st.get("inSyncFiles", 0) or 0)
+                            _lf["globalFiles"] = int(_st.get("globalFiles", 0) or 0)
+                            _lf["receiveOnlyTotalItems"] = int(_st.get("receiveOnlyTotalItems", 0) or 0)
+                            _g = _lf["globalFiles"]
+                            _lf["percentage"] = int(round((_lf["inSyncFiles"] / _g) * 100)) if _g > 0 else 100
                     loc_pending = loc_client.get_pending_devices()
+                    loc_pending_folders = loc_client.get_pending_folders()
+                else:
+                    loc_pending_folders = {}
 
 
 
@@ -10179,30 +10233,26 @@ def syncthing_status_worker_loop():
 
 
                         if srv_key:
-
-
-
-
-
-
-
                             srv_devices = srv_client.get_devices()
-
-
-
-
-
-
-
                             srv_folders = srv_client.get_folders()
-
-
-
-
-
-
-
+                            for _sf in srv_folders:
+                                _fid = _sf.get("id", "")
+                                if _fid:
+                                    _st = srv_client.get_folder_status(_fid) or {}
+                                    _sf["state"] = str(_st.get("state", "idle"))
+                                    _sf["error"] = str(_st.get("error", ""))
+                                    _sf["pullErrors"] = int(_st.get("pullErrors", 0) or 0)
+                                    _sf["needFiles"] = int(_st.get("needFiles", 0) or 0)
+                                    _sf["needBytes"] = int(_st.get("needBytes", 0) or 0)
+                                    _sf["inSyncFiles"] = int(_st.get("inSyncFiles", 0) or 0)
+                                    _sf["globalFiles"] = int(_st.get("globalFiles", 0) or 0)
+                                    _sf["receiveOnlyTotalItems"] = int(_st.get("receiveOnlyTotalItems", 0) or 0)
+                                    _g = _sf["globalFiles"]
+                                    _sf["percentage"] = int(round((_sf["inSyncFiles"] / _g) * 100)) if _g > 0 else 100
                             srv_pending = srv_client.get_pending_devices()
+                            srv_pending_folders = srv_client.get_pending_folders()
+                        else:
+                            srv_pending_folders = {}
 
 
 
@@ -10363,6 +10413,7 @@ def syncthing_status_worker_loop():
 
 
                     "pending_devices": loc_pending,
+                    "pending_folders": locals().get("loc_pending_folders", {}),
 
 
 
@@ -10427,6 +10478,7 @@ def syncthing_status_worker_loop():
 
 
                     "pending_devices": srv_pending,
+                    "pending_folders": locals().get("srv_pending_folders", {}),
 
 
 
@@ -12883,317 +12935,92 @@ def prompt_backup_app_setup(srv_target=None):
 
 
 def execute_backup_dialog(target_file=""):
-
-
-
-
-
-
-
-    """Membuat arsip backup konfigurasi dan data aplikasi yang bersih tanpa cache browser."""
-
-
-
-
-
-
-
-    cur_l = config_manager.load_or_create_config().get("language", "en")
-
-
-
-
-
-
-
+    """Membuat arsip backup ZIP konfigurasi dan data aplikasi tanpa cache browser secara atomik."""
+    cfg_obj = config_manager.load_or_create_config()
+    cur_l = cfg_obj.get("language", "en")
     now_str = time.strftime("%Y%m%d_%H%M%S")
-
-
-
-
-
-
-
     default_name = f"MyServer_Backup_{now_str}.zip"
-
-
-
-
-
-
-
-    dest_zip = target_file
-
-
-
-
-
-
+    dest_zip = (target_file or "").strip()
 
     if not dest_zip:
-
-
-
-
-
-
-
-        title = "Save Application Backup" if cur_l == "en" else "Simpan Cadangan Data Aplikasi"
-
-
-
-
-
-
-
-        res = dialog_helper.run_powershell_dialog("save_zip", title, default_name)
-
-
-
-
-
-
-
-        if res.get("status") != "ok" or not res.get("file"):
-
-
-
-
-
-
-
+        title = "Save Application Backup (.zip)" if cur_l == "en" else "Simpan Cadangan Data Aplikasi (.zip)"
+        dest_zip = dialog_helper.prompt_save_zip(title, default_name)
+        if not dest_zip:
             return {"cancelled": True}
 
-
-
-
-
-
-
-        dest_zip = res["file"]
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    if not dest_zip.lower().endswith(".zip"):
+        dest_zip = f"{dest_zip}.zip"
 
     base_dir = config_manager.get_base_dir()
-
-
-
-
-
-
-
     cfg_file = os.path.join(base_dir, "config.json")
-
-
-
-
-
-
-
     data_dir = os.path.join(base_dir, "data")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    dest_abs = os.path.abspath(dest_zip)
+    tmp_zip = f"{dest_abs}.tmp"
+    files_count = 0
 
     try:
+        dest_parent = os.path.dirname(dest_abs)
+        if dest_parent:
+            os.makedirs(dest_parent, exist_ok=True)
 
+        if not os.path.exists(cfg_file):
+            config_manager.save_config(cfg_obj)
 
-
-
-
-
-
-        with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as zf:
-
-
-
-
-
-
-
+        with zipfile.ZipFile(tmp_zip, "w", zipfile.ZIP_DEFLATED) as zf:
             if os.path.exists(cfg_file):
-
-
-
-
-
-
-
                 zf.write(cfg_file, "config.json")
-
-
-
-
-
-
+                files_count += 1
+            else:
+                zf.writestr("config.json", json.dumps(cfg_obj, indent=4))
+                files_count += 1
 
             if os.path.exists(data_dir):
-
-
-
-
-
-
-
                 for root, dirs, files in os.walk(data_dir):
-
-
-
-
-
-
-
+                    dirs[:] = [d for d in dirs if d not in ("EBWebView", "__pycache__")]
                     rel_root = os.path.relpath(root, base_dir)
-
-
-
-
-
-
-
                     if "EBWebView" in rel_root or "__pycache__" in rel_root:
-
-
-
-
-
-
-
                         continue
-
-
-
-
-
-
-
                     for f in files:
-
-
-
-
-
-
-
                         if f.endswith((".tmp", ".log", ".lock", ".dmp")):
-
-
-
-
-
-
-
                             continue
-
-
-
-
-
-
-
                         full_p = os.path.join(root, f)
-
-
-
-
-
-
-
-                        rel_p = os.path.relpath(full_p, base_dir)
-
-
-
-
-
-
-
+                        full_abs = os.path.abspath(full_p)
+                        if full_abs in (dest_abs, os.path.abspath(tmp_zip)):
+                            continue
+                        rel_p = os.path.relpath(full_p, base_dir).replace("\\", "/")
                         try:
-
-
-
-
-
-
-
                             zf.write(full_p, rel_p)
-
-
-
-
-
-
-
+                            files_count += 1
                         except Exception:
-
-
-
-
-
-
-
                             pass
 
+            meta = {
+                "format": "myserver-zip-v2",
+                "app_version": APP_VERSION_NUMBER,
+                "created_at": now_str,
+                "files_count": files_count,
+            }
+            zf.writestr("backup_meta.json", json.dumps(meta, indent=2))
 
+        with zipfile.ZipFile(tmp_zip, "r") as zcheck:
+            if zcheck.testzip() is not None or "config.json" not in zcheck.namelist():
+                raise ValueError("Arsip ZIP cadangan gagal verifikasi integritas.")
 
-
-
-
-
-        logger_manager.log_info(f"[Backup] Cadangan berhasil disimpan ke {dest_zip}")
-
-
-
-
-
-
-
-        return {"success": True, "file": os.path.basename(dest_zip), "path": dest_zip}
-
-
-
-
-
-
-
+        os.replace(tmp_zip, dest_abs)
+        logger_manager.log_info(f"[Backup] Cadangan berhasil disimpan ke {dest_abs} ({files_count} berkas)")
+        return {
+            "success": True,
+            "file": os.path.basename(dest_abs),
+            "path": dest_abs,
+            "filesCount": files_count,
+        }
     except Exception as e:
-
-
-
-
-
-
-
+        try:
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
+        except Exception:
+            pass
         logger_manager.log_error(f"[Backup] Gagal membuat cadangan: {e}")
-
-
-
-
-
-
-
         return {"success": False, "error": str(e)}
 
 
@@ -13218,799 +13045,140 @@ def execute_backup_dialog(target_file=""):
 
 
 
-def execute_restore_dialog(target_file=""):
-
-
-
-
-
-
-
-    """Memvalidasi dan memulihkan data aplikasi dari arsip ZIP dengan proteksi .bak otomatis."""
-
-
-
-
-
-
-
+def execute_restore_dialog(target_file="", skip_confirm=False):
+    """Memvalidasi dan memulihkan data aplikasi dari arsip ZIP dengan rollback otomatis jika gagal."""
     cur_l = config_manager.load_or_create_config().get("language", "en")
-
-
-
-
-
-
-
-    backup_zip = target_file
-
-
-
-
-
-
+    backup_zip = (target_file or "").strip()
 
     if not backup_zip:
-
-
-
-
-
-
-
         title = "Select MyServer Backup File (.zip)" if cur_l == "en" else "Pilih Berkas Cadangan MyServer (.zip)"
-
-
-
-
-
-
-
-        res = dialog_helper.run_powershell_dialog("choose_zip", title)
-
-
-
-
-
-
-
-        if res.get("status") != "ok" or not res.get("file"):
-
-
-
-
-
-
-
+        backup_zip = dialog_helper.prompt_choose_zip(title)
+        if not backup_zip:
             return {"cancelled": True}
 
-
-
-
-
-
-
-        backup_zip = res["file"]
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     if not os.path.exists(backup_zip) or not zipfile.is_zipfile(backup_zip):
-
-
-
-
-
-
-
         return {"success": False, "error": "Berkas yang dipilih bukan berkas ZIP yang valid."}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     cfg_entry = None
-
-
-
-
-
-
-
     try:
-
-
-
-
-
-
-
         with zipfile.ZipFile(backup_zip, "r") as zf:
-
-
-
-
-
-
-
+            if zf.testzip() is not None:
+                return {"success": False, "error": "Arsip ZIP cadangan rusak atau tidak lengkap."}
             for n in zf.namelist():
-
-
-
-
-
-
-
-                if n == "config.json" or n.endswith("/config.json") or n.endswith("\\config.json"):
-
-
-
-
-
-
-
+                norm_n = n.replace("\\", "/")
+                if norm_n == "config.json" or norm_n.endswith("/config.json"):
                     cfg_entry = n
-
-
-
-
-
-
-
                     break
-
-
-
-
-
-
-
     except Exception as e:
-
-
-
-
-
-
-
         return {"success": False, "error": f"Gagal membaca arsip ZIP: {e}"}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     if not cfg_entry:
-
-
-
-
-
-
-
         return {"success": False, "error": "Berkas cadangan tidak valid (config.json tidak ditemukan)."}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    # 1. Validasi integritas format config.json
-
-
-
-
-
-
-
     try:
-
-
-
-
-
-
-
         with zipfile.ZipFile(backup_zip, "r") as zf:
-
-
-
-
-
-
-
             raw_cfg_bytes = zf.read(cfg_entry)
-
-
-
-
-
-
-
             new_cfg_obj = json.loads(raw_cfg_bytes.decode("utf-8"))
-
-
-
-
-
-
-
         if not isinstance(new_cfg_obj, dict):
-
-
-
-
-
-
-
             raise ValueError("Format config.json bukan JSON Object yang valid.")
-
-
-
-
-
-
-
     except Exception as e:
-
-
-
-
-
-
-
         return {"success": False, "error": f"Berkas config.json dalam cadangan rusak: {e}"}
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    # 2. Konfirmasi pemulihan pengguna
-
-
-
-
-
-
-
-    confirm_title = "Confirm Restore" if cur_l == "en" else "Konfirmasi Pemulihan"
-
-
-
-
-
-
-
-    confirm_msg = (
-
-
-
-
-
-
-
-        "Restore all data from this backup?\n\n• Server settings and accounts will be restored.\n• Existing sessions and data will be overwritten.\n• The application will restart automatically."
-
-
-
-
-
-
-
-        if cur_l == "en"
-
-
-
-
-
-
-
-        else "Pulihkan seluruh data dari cadangan ini?\n\n• Pengaturan server dan seluruh akun akan dipulihkan.\n• Sesi login dan data yang ada saat ini akan ditimpa.\n• Aplikasi akan ditutup dan dibuka ulang secara otomatis."
-
-
-
-
-
-
-
-    )
-
-
-
-
-
-
-
-    if not dialog_helper.prompt_confirm(confirm_title, confirm_msg):
-
-
-
-
-
-
-
-        return {"cancelled": True}
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-    app_dir = config_manager.get_base_dir()
-
-
-
-
-
-
-
+    if not skip_confirm:
+        confirm_title = "Confirm Restore" if cur_l == "en" else "Konfirmasi Pemulihan"
+        confirm_msg = (
+            "Restore all data from this backup?\n\n• Server settings and accounts will be restored.\n• Existing sessions and data will be overwritten.\n• The application will restart automatically."
+            if cur_l == "en"
+            else "Pulihkan seluruh data dari cadangan ini?\n\n• Pengaturan server dan seluruh akun akan dipulihkan.\n• Sesi login dan data yang ada saat ini akan ditimpa.\n• Aplikasi akan ditutup dan dibuka ulang secara otomatis."
+        )
+        if not dialog_helper.prompt_confirm(confirm_title, confirm_msg):
+            return {"cancelled": True}
+
+    app_dir = os.path.abspath(config_manager.get_base_dir())
     cfg_path = os.path.join(app_dir, "config.json")
-
-
-
-
-
-
-
+    cfg_tmp_path = os.path.join(app_dir, "config.json.restore.tmp")
     bak_path = os.path.join(app_dir, "config.json.bak")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    cfg_prefix = os.path.dirname(cfg_entry.replace("\\", "/")).strip("/")
+    bak_created = False
+    restored_files = 0
 
     try:
-
-
-
-
-
-
-
-        # 3. Amankan backup lokal config.json saat ini
-
-
-
-
-
-
-
         if os.path.exists(cfg_path):
-
-
-
-
-
-
-
             shutil.copy2(cfg_path, bak_path)
+            bak_created = True
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        # 4. Tulis config.json baru secara atomik
-
-
-
-
-
-
-
-        with open(cfg_path, "w", encoding="utf-8") as f:
-
-
-
-
-
-
-
+        with open(cfg_tmp_path, "w", encoding="utf-8") as f:
             json.dump(new_cfg_obj, f, indent=4)
-
-
-
-
-
-
-
             f.flush()
-
-
-
-
-
-
-
             os.fsync(f.fileno())
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        # 5. Ekstrak data non-cache
-
-
-
-
-
-
+        os.replace(cfg_tmp_path, cfg_path)
+        restored_files += 1
 
         with zipfile.ZipFile(backup_zip, "r") as zf:
-
-
-
-
-
-
-
             for member in zf.infolist():
-
-
-
-
-
-
-
-                m_name = member.filename
-
-
-
-
-
-
-
-                if m_name == cfg_entry or "EBWebView" in m_name or m_name.endswith(("/", "\\")):
-
-
-
-
-
-
-
+                m_name = member.filename.replace("\\", "/")
+                if m_name == cfg_entry.replace("\\", "/") or "EBWebView" in m_name or m_name.endswith("/"):
                     continue
-
-
-
-
-
-
-
-                clean_m = os.path.normpath(m_name).lstrip("/\\")
-
-
-
-
-
-
-
-                if clean_m.startswith(".."):
-
-
-
-
-
-
-
+                rel_name = m_name
+                if cfg_prefix and rel_name.startswith(cfg_prefix + "/"):
+                    rel_name = rel_name[len(cfg_prefix) + 1:]
+                if not rel_name or rel_name == "backup_meta.json":
                     continue
-
-
-
-
-
-
-
-                dest_path = os.path.join(app_dir, clean_m)
-
-
-
-
-
-
-
+                clean_m = os.path.normpath(rel_name).lstrip("/\\")
+                if not clean_m or clean_m.startswith("..") or os.path.isabs(clean_m):
+                    continue
+                dest_path = os.path.abspath(os.path.join(app_dir, clean_m))
+                if os.path.commonpath([app_dir, dest_path]) != app_dir:
+                    continue
                 try:
-
-
-
-
-
-
-
                     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-
-
-
-
-
-
-
                     with zf.open(member) as s_file, open(dest_path, "wb") as d_file:
-
-
-
-
-
-
-
                         shutil.copyfileobj(s_file, d_file)
-
-
-
-
-
-
-
+                    restored_files += 1
                 except Exception:
-
-
-
-
-
-
-
                     pass
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        logger_manager.log_info("[Restore] Berhasil memulihkan data. Menjadwalkan restart aplikasi...")
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        # 6. Detached restart
-
-
-
-
-
-
+        if hasattr(config_manager, "invalidate_cache"):
+            config_manager.invalidate_cache()
+        logger_manager.log_info(f"[Restore] Berhasil memulihkan {restored_files} berkas. Menjadwalkan restart aplikasi...")
 
         def _restart_soon():
-
-
-
-
-
-
-
             time.sleep(1.0)
-
-
-
-
-
-
-
             try:
-
-
-
-
-
-
-
                 exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
-
-
-
-
-
-
-
                 creationflags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0
-
-
-
-
-
-
-
                 if getattr(sys, "frozen", False):
-
-
-
-
-
-
-
                     subprocess.Popen([exe_path], cwd=app_dir, creationflags=creationflags)
-
-
-
-
-
-
-
                 else:
-
-
-
-
-
-
-
                     subprocess.Popen([sys.executable, exe_path], cwd=app_dir, creationflags=creationflags)
-
-
-
-
-
-
-
             except Exception as e:
-
-
-
-
-
-
-
                 logger_manager.log_error(f"[Restore] Gagal restart: {e}")
-
-
-
-
-
-
-
             os._exit(0)
 
+        if not os.environ.get("MYSERVER_DISABLE_RESTORE_EXIT"):
+            threading.Thread(target=_restart_soon, daemon=True).start()
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-        threading.Thread(target=_restart_soon, daemon=True).start()
-
-
-
-
-
-
-
-        return {"success": True, "rollbackFile": "config.json.bak", "restarting": True}
-
-
-
-
-
-
-
+        return {
+            "success": True,
+            "file": os.path.basename(backup_zip),
+            "restoredFiles": restored_files,
+            "rollbackFile": "config.json.bak",
+            "restarting": True,
+        }
     except Exception as err:
-
-
-
-
-
-
-
-        logger_manager.log_error(f"[Restore] Gagal memulihkan cadangan: {err}")
-
-
-
-
-
-
-
-        return {"success": False, "error": str(err)}
+        rolled_back = False
+        try:
+            if os.path.exists(cfg_tmp_path):
+                os.remove(cfg_tmp_path)
+            if bak_created and os.path.exists(bak_path):
+                shutil.copy2(bak_path, cfg_path)
+                if hasattr(config_manager, "invalidate_cache"):
+                    config_manager.invalidate_cache()
+                rolled_back = True
+        except Exception:
+            pass
+        logger_manager.log_error(f"[Restore] Gagal memulihkan cadangan (rolled_back={rolled_back}): {err}")
+        return {"success": False, "rolledBack": rolled_back, "error": str(err)}
 
 
 
@@ -17313,6 +16481,26 @@ def _get_desktop_device_identity():
     except Exception:
         pass
 
+    known_ips = []
+    if lan_ip and not lan_ip.startswith(("127.", "169.254.")):
+        known_ips.append(lan_ip)
+    try:
+        for info in _sock.getaddrinfo(hostname, None, _sock.AF_INET):
+            ip_cand = str(info[4][0] or "").strip()
+            if ip_cand and not ip_cand.startswith(("127.", "169.254.")) and ip_cand not in known_ips:
+                known_ips.append(ip_cand)
+    except Exception:
+        pass
+    try:
+        et_mgr = easytier_manager.get_easytier_manager() if easytier_manager else None
+        if et_mgr and hasattr(et_mgr, "get_status"):
+            et_st = et_mgr.get_status() or {}
+            et_ip = str(et_st.get("virtual_ipv4") or et_st.get("virtual_ip") or "").strip().split("/")[0]
+            if et_ip and not et_ip.startswith(("127.", "169.254.")) and et_ip not in known_ips:
+                known_ips.append(et_ip)
+    except Exception:
+        pass
+
     id_seed = f"{hostname}|{mac_str or node_int}|{sys.platform}"
     dev_hash = _hashlib.sha256(id_seed.encode("utf-8", "ignore")).hexdigest()[:12]
     dev_type = "windows" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")
@@ -17323,6 +16511,8 @@ def _get_desktop_device_identity():
         "app_version": APP_VERSION_NUMBER,
         "ip_address": lan_ip,
         "mac_address": mac_str,
+        "known_ips": known_ips,
+        "channel": "desktop_agent",
     }
 
 
@@ -17359,15 +16549,35 @@ def _sync_desktop_device_presence_once(registered_keys):
             backend_url = _get_active_server_backend_url(cfg, target_server_id=srv_id)
             if not backend_url:
                 continue
+            smb_drive = ""
+            try:
+                if smb_mount_manager and hasattr(smb_mount_manager, "get_mounted_drive_letters"):
+                    letters = smb_mount_manager.get_mounted_drive_letters() or []
+                    if letters:
+                        smb_drive = str(letters[0]).strip()
+            except Exception:
+                pass
+            active_route = "LAN"
+            b_low = str(backend_url or "").lower()
+            if "10.144." in b_low or "easytier" in b_low:
+                active_route = "EasyTier"
+            elif "10.147." in b_low or "zerotier" in b_low:
+                active_route = "ZeroTier"
+            elif b_low.startswith("https://"):
+                active_route = "Remote"
+
             reg_key = (srv_id, uname)
             if reg_key not in registered_keys:
+                reg_payload = dict(ident)
+                reg_payload["smb_drive"] = smb_drive
+                reg_payload["route"] = active_route
                 code, _, _ = _backend_authenticated_request(
                     backend_url,
                     "/api/v1/devices/register",
                     smb_cfg,
                     srv_id,
                     method="POST",
-                    json_body=ident,
+                    json_body=reg_payload,
                 )
                 if code == 200:
                     registered_keys.add(reg_key)
@@ -17376,6 +16586,10 @@ def _sync_desktop_device_presence_once(registered_keys):
                     "device_id": ident["device_id"],
                     "ip_address": ident["ip_address"],
                     "mac_address": ident["mac_address"],
+                    "known_ips": ident.get("known_ips", []),
+                    "channel": "desktop_agent",
+                    "smb_drive": smb_drive,
+                    "route": active_route,
                 }
                 code, _, _ = _backend_authenticated_request(
                     backend_url,
@@ -17459,11 +16673,19 @@ def _backend_authenticated_request(backend_url, endpoint, smb_cfg, srv_id, metho
         else:
             return 401, {"success": False, "needsAuth": True, "error": "Kredensial akun Backend belum dikonfigurasi."}, ""
 
+    req_headers = {"Authorization": f"Bearer {token}"}
+    try:
+        _dev_id_hdr = str(_get_desktop_device_identity().get("device_id") or "").strip()
+        if _dev_id_hdr:
+            req_headers["X-MyServer-Device-Id"] = _dev_id_hdr
+    except Exception:
+        pass
+
     ok, data, status_code = _backend_http_request(
         f"{clean_base}{ep}",
         method=method,
         json_body=json_body,
-        headers={"Authorization": f"Bearer {token}"},
+        headers=req_headers,
         timeout=5.0,
         retries=1,
     )
@@ -17474,11 +16696,12 @@ def _backend_authenticated_request(backend_url, endpoint, smb_cfg, srv_id, metho
             if v_status == 200 and isinstance(v_data, dict) and v_data.get("access_token"):
                 token = str(v_data.get("access_token") or "").strip()
                 _persist_refreshed_backend_token(srv_id, token, v_data)
+                req_headers["Authorization"] = f"Bearer {token}"
                 ok, data, status_code = _backend_http_request(
                     f"{clean_base}{ep}",
                     method=method,
                     json_body=json_body,
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers=req_headers,
                     timeout=5.0,
                     retries=1,
                 )
@@ -19827,8 +19050,9 @@ def _handle_explorer_hotkey_setting(body=None):
 
 
 def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -> bool:
-    """Memproses event SSE Backend (desktop_clipboard_copy) dengan verifikasi kecocokan akun aktif (ASVS V3)."""
-    if ev_name != "desktop_clipboard_copy" or not data_raw or not isinstance(srv_s, dict):
+    """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, device_revoked, acl_changed)."""
+    supported = ("desktop_clipboard_copy", "desktop_open_explorer", "device_revoked", "acl_changed")
+    if ev_name not in supported or not data_raw or not isinstance(srv_s, dict):
         return False
     try:
         evt_data = json.loads(data_raw)
@@ -19838,14 +19062,83 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         return False
     inner = evt_data.get("data") if isinstance(evt_data.get("data"), dict) else evt_data
     event_user = str(inner.get("username") or "").strip().lower()
-    if not event_user:
-        return False
 
     smb_cfg = (
         config_manager.get_server_smb_source_config(srv_s)
         if (config_manager and hasattr(config_manager, "get_server_smb_source_config"))
         else {}
     )
+    active_user = str((smb_cfg or {}).get("username") or "").strip().lower()
+    local_dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
+
+    if ev_name == "device_revoked":
+        ev_dev_id = str(inner.get("device_id") or "").strip()
+        if not ev_dev_id or ev_dev_id != local_dev_id:
+            return False
+        try:
+            if config_manager and hasattr(config_manager, "save_server_smb_source_config"):
+                cfg_now = cfg_s or config_manager.load_or_create_config()
+                srv_id = str(srv_s.get("id") or "")
+                if srv_id:
+                    config_manager.save_server_smb_source_config(
+                        cfg_now,
+                        srv_id,
+                        source=smb_cfg.get("source", "zimaos"),
+                        access_token="",
+                    )
+            if smb_mount_manager and hasattr(smb_mount_manager, "clear_smb_share_cache"):
+                smb_mount_manager.clear_smb_share_cache()
+            logger_manager.log_warning(f"[SSE] Perangkat ini ({ev_dev_id}) dicabut dari Backend. Sesi dibersihkan.")
+        except Exception:
+            pass
+        return True
+
+    if ev_name == "acl_changed":
+        if event_user and active_user and event_user != active_user:
+            return False
+        try:
+            if smb_mount_manager and hasattr(smb_mount_manager, "clear_smb_share_cache"):
+                smb_mount_manager.clear_smb_share_cache()
+            logger_manager.log_info(f"[SSE] Perubahan izin disk (ACL) diterima untuk '{event_user or active_user}'. Cache SMB disegarkan.")
+        except Exception:
+            pass
+        return True
+
+    if ev_name == "desktop_open_explorer":
+        if not event_user or (active_user and event_user != active_user):
+            return False
+        ev_dev_id = str(inner.get("device_id") or "").strip()
+        if ev_dev_id and local_dev_id and ev_dev_id != local_dev_id:
+            return False
+        rel_path = str(inner.get("relative_path") or "").strip().replace("\\", "/").lstrip("/")
+        if not rel_path or ".." in rel_path.split("/") or "\x00" in rel_path:
+            return False
+        is_dir = bool(inner.get("is_dir", False))
+        # Resolve UNC or mounted drive path
+        target_host = ""
+        try:
+            b_url = _get_active_server_backend_url(cfg_s or config_manager.load_or_create_config(), target_server_id=srv_s.get("id"))
+            if b_url:
+                target_host = urllib.parse.urlsplit(b_url).hostname or ""
+        except Exception:
+            pass
+        win_sub = rel_path.replace("/", "\\")
+        target_unc = f"\\\\{target_host}\\{win_sub}" if target_host else win_sub
+        try:
+            if sys.platform == "win32":
+                if is_dir:
+                    subprocess.Popen(["explorer.exe", target_unc])
+                else:
+                    subprocess.Popen(["explorer.exe", f"/select,{target_unc}"])
+            logger_manager.log_info(f"[SSE] Membuka di Windows Explorer: {target_unc}")
+        except Exception as exc:
+            logger_manager.log_warning(f"[SSE] Gagal membuka Windows Explorer: {exc}")
+        return True
+
+    # Default: desktop_clipboard_copy
+    if not event_user:
+        return False
+
     smb_source = str((smb_cfg or {}).get("source") or "zimaos").strip().lower()
     if smb_source == "backend":
         active_user = str((smb_cfg or {}).get("username") or "").strip().lower()
@@ -26556,77 +25849,110 @@ def check_github_update_core() -> dict:
     """Fungsi terpusat untuk memeriksa rilis terbaru dari repositori GitHub."""
     global _latest_github_update_cache
     cfg = config_manager.load_or_create_config()
-    repo_slug = cfg.get("github_repo", "Gibranibang/My-Server-beta")
+    use_beta = bool(cfg.get("use_beta_updates", False))
+    channel = "beta" if use_beta else "stable"
+    repo_slug, _ = _resolve_desktop_update_repo_slug(cfg)
+    if not repo_slug:
+        repo_slug = (
+            getattr(config_manager, "DEFAULT_DESKTOP_BETA_REPO", "Gibranibang/My-Server-beta")
+            if use_beta
+            else getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
+        )
     url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
     headers = {
         "User-Agent": f"MyServer-Companion/{APP_VERSION_NUMBER}",
         "Accept": "application/vnd.github.v3+json"
     }
     try:
-        req = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            rel_data = json.loads(resp.read().decode("utf-8"))
-            tag = rel_data.get("tag_name", "").lstrip("v").strip()
-
-            def _parse_ver(v_str):
-                import re
-                parts = re.findall(r"\d+", v_str)
-                return tuple(map(int, parts)) if parts else (0, 0, 0)
-
-            remote_ver = _parse_ver(tag)
-            curr_ver = _parse_ver(APP_VERSION_NUMBER)
-
-            if remote_ver > curr_ver:
-                download_url = rel_data.get("html_url", "")
-                setup_asset = None
-                for asset in rel_data.get("assets", []):
-                    aname = asset.get("name", "").lower()
-                    if "setup" in aname and aname.endswith(".exe"):
-                        setup_asset = asset.get("browser_download_url")
-                        break
-                    elif aname.endswith(".exe") and not setup_asset:
-                        setup_asset = asset.get("browser_download_url")
-                    elif aname.startswith("myserver") and aname.endswith(".zip") and not setup_asset:
-                        setup_asset = asset.get("browser_download_url")
-                if setup_asset:
-                    download_url = setup_asset
-                res = {
-                    "upToDate": False,
-                    "version": tag,
-                    "currentVersion": APP_VERSION_NUMBER,
-                    "htmlUrl": rel_data.get("html_url", ""),
-                    "downloadUrl": download_url,
-                    "name": rel_data.get("name", f"MyServer v{tag}"),
-                    "body": rel_data.get("body", "")
-                }
-                _latest_github_update_cache = res
-                return res
+        rel_data = None
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                rel_data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as he:
+            if he.code == 404 and use_beta:
+                fallback_url = f"https://api.github.com/repos/{repo_slug}/releases?per_page=1"
+                req_fb = urllib.request.Request(fallback_url, headers=headers)
+                with urllib.request.urlopen(req_fb, timeout=6) as resp_fb:
+                    rel_list = json.loads(resp_fb.read().decode("utf-8"))
+                    if isinstance(rel_list, list) and rel_list:
+                        rel_data = rel_list[0]
+                    else:
+                        raise he
             else:
-                res = {
-                    "upToDate": True,
-                    "version": APP_VERSION_NUMBER,
-                    "currentVersion": APP_VERSION_NUMBER,
-                    "message": "Aplikasi sudah menggunakan versi terbaru."
-                }
-                _latest_github_update_cache = res
-                return res
+                raise
+
+        tag = (rel_data or {}).get("tag_name", "").lstrip("v").strip()
+
+        def _parse_ver(v_str):
+            import re
+            parts = re.findall(r"\d+", v_str)
+            return tuple(map(int, parts)) if parts else (0, 0, 0)
+
+        remote_ver = _parse_ver(tag)
+        curr_ver = _parse_ver(APP_VERSION_NUMBER)
+
+        if remote_ver > curr_ver:
+            download_url = rel_data.get("html_url", "")
+            setup_asset = None
+            for asset in rel_data.get("assets", []):
+                aname = asset.get("name", "").lower()
+                if "setup" in aname and aname.endswith(".exe"):
+                    setup_asset = asset.get("browser_download_url")
+                    break
+                elif aname.endswith(".exe") and not setup_asset:
+                    setup_asset = asset.get("browser_download_url")
+                elif aname.startswith("myserver") and aname.endswith(".zip") and not setup_asset:
+                    setup_asset = asset.get("browser_download_url")
+            if setup_asset:
+                download_url = setup_asset
+            res = {
+                "upToDate": False,
+                "version": tag,
+                "currentVersion": APP_VERSION_NUMBER,
+                "channel": channel,
+                "repoSlug": repo_slug,
+                "htmlUrl": rel_data.get("html_url", ""),
+                "downloadUrl": download_url,
+                "name": rel_data.get("name", f"MyServer v{tag}"),
+                "body": rel_data.get("body", "")
+            }
+            _latest_github_update_cache = res
+            return res
+        else:
+            res = {
+                "upToDate": True,
+                "version": APP_VERSION_NUMBER,
+                "currentVersion": APP_VERSION_NUMBER,
+                "channel": channel,
+                "repoSlug": repo_slug,
+                "message": "Aplikasi sudah menggunakan versi terbaru."
+            }
+            _latest_github_update_cache = res
+            return res
     except urllib.error.HTTPError as he:
         if he.code == 404:
             return {
                 "upToDate": True,
                 "version": APP_VERSION_NUMBER,
                 "currentVersion": APP_VERSION_NUMBER,
+                "channel": channel,
+                "repoSlug": repo_slug,
                 "message": "Aplikasi sudah menggunakan versi terbaru (Belum ada rilis baru di GitHub)."
             }
         return {
             "upToDate": True,
             "version": APP_VERSION_NUMBER,
+            "channel": channel,
+            "repoSlug": repo_slug,
             "warning": f"HTTP {he.code}: {he.reason}"
         }
     except Exception as ex:
         return {
             "upToDate": True,
             "version": APP_VERSION_NUMBER,
+            "channel": channel,
+            "repoSlug": repo_slug,
             "warning": f"Gagal menghubungi GitHub: {str(ex)}"
         }
 
@@ -31337,31 +30663,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                loc_client.add_device(srv_id, srv.get("name", "Server"))
-
-
-
-
-
-
-
-                srv_client.add_device(loc_id, "Laptop")
-
-
-
-
-
-
-
-                loc_client.accept_pending_device(srv_id, name=srv.get("name", "Server"))
-
-
-
-
-
-
-
-                srv_client.accept_pending_device(loc_id, name="Laptop")
+                loc_client.add_device(srv_id, srv.get("name", "Server"), auto_accept=False)
+                srv_client.add_device(loc_id, "Laptop", auto_accept=False)
+                loc_client.accept_pending_device(srv_id, name=srv.get("name", "Server"), auto_accept=False)
+                srv_client.accept_pending_device(loc_id, name="Laptop", auto_accept=False)
 
 
 
@@ -32297,111 +31602,128 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
+            auto_accept_flag = bool(body.get("auto_accept", False))
             if target in ("local", "both"):
-
-
-
-
-
-
-
                 loc_key = get_local_syncthing_api_key(cfg)
-
-
-
-
-
-
-
                 loc_port = cfg.get("local_syncthing", {}).get("port", "8384")
-
-
-
-
-
-
-
                 loc_client = syncthing_manager.SyncthingClient("127.0.0.1", loc_port, loc_key)
-
-
-
-
-
-
-
-                loc_client.add_device(dev_id, dev_name)
-
-
-
-
-
-
+                loc_client.add_device(dev_id, dev_name, auto_accept=auto_accept_flag)
 
             if target in ("server", "both"):
-
-
-
-
-
-
-
                 srv = config_manager.get_active_server(cfg)
-
-
-
-
-
-
-
                 if srv:
-
-
-
-
-
-
-
                     srv_host, srv_port, srv_key, _, _, srv_https = config_manager.get_effective_backup_app_target(srv, cfg)
-
-
-
-
-
-
-
                     if srv_host and srv_key:
-
-
-
-
-
-
-
                         srv_client = syncthing_manager.SyncthingClient(srv_host, srv_port, srv_key, use_https=srv_https)
-
-
-
-
-
-
-
-                        srv_client.add_device(dev_id, dev_name)
-
-
-
-
-
-
+                        srv_client.add_device(dev_id, dev_name, auto_accept=auto_accept_flag)
 
             self._send_json({"success": True, "device_id": dev_id})
-
-
-
-
-
-
-
             return
+
+        if path.startswith("/api/syncthing/"):
+            cfg = config_manager.load_or_create_config()
+
+            def _get_st_clients(tgt):
+                out = []
+                t_norm = str(tgt or "local").lower()
+                if t_norm in ("local", "both"):
+                    lk = get_local_syncthing_api_key(cfg)
+                    lp = cfg.get("local_syncthing", {}).get("port", "8384")
+                    if lk:
+                        out.append(("local", syncthing_manager.SyncthingClient("127.0.0.1", lp, lk)))
+                if t_norm in ("server", "both"):
+                    srv = config_manager.get_active_server(cfg)
+                    if srv:
+                        sh, sp, sk, _, _, s_https = config_manager.get_effective_backup_app_target(srv, cfg)
+                        if sh and sk:
+                            out.append(("server", syncthing_manager.SyncthingClient(sh, sp, sk, use_https=s_https)))
+                return out
+
+            st_target = (body.get("target") or "local").lower()
+
+            if path == "/api/syncthing/set_device_auto_accept":
+                dev_id = syncthing_manager.normalize_device_id(body.get("device_id") or body.get("id") or "")
+                want = bool(body.get("auto_accept", False))
+                clients = _get_st_clients(st_target)
+                ok = any(c.set_device_auto_accept(dev_id, want) for _, c in clients)
+                self._send_json({"success": ok, "device_id": dev_id, "auto_accept": want})
+                return
+
+            if path == "/api/syncthing/disable_all_auto_accept":
+                clients = _get_st_clients(body.get("target") or "both")
+                total_updated = sum(c.disable_all_auto_accept() for _, c in clients)
+                self._send_json({"success": True, "updated": total_updated})
+                return
+
+            if path == "/api/syncthing/accept_pending_folder":
+                fid = str(body.get("folder_id") or "").strip()
+                did = str(body.get("device_id") or "").strip()
+                lbl = str(body.get("label") or fid).strip()
+                fpath = str(body.get("path") or "").strip()
+                ftype = str(body.get("type") or "sendreceive").strip()
+                vers = body.get("versioning")
+                clients = _get_st_clients(st_target)
+                if not fid or not fpath or not clients:
+                    self._send_json({"success": False, "error": "Parameter folder tidak lengkap atau node tidak aktif."})
+                    return
+                ok = clients[0][1].accept_pending_folder(fid, lbl, fpath, did, folder_type=ftype, versioning=vers)
+                self._send_json({"success": ok, "folder_id": fid})
+                return
+
+            if path == "/api/syncthing/dismiss_pending_folder":
+                fid = str(body.get("folder_id") or "").strip()
+                did = str(body.get("device_id") or "").strip() or None
+                clients = _get_st_clients(st_target)
+                ok = any(c.dismiss_pending_folder(fid, did) for _, c in clients)
+                self._send_json({"success": ok, "folder_id": fid})
+                return
+
+            if path == "/api/syncthing/update_folder":
+                fid = str(body.get("folder_id") or "").strip()
+                clients = _get_st_clients(st_target)
+                if not fid or not clients:
+                    self._send_json({"success": False, "error": "Folder ID tidak valid atau node tidak aktif."})
+                    return
+                ok = clients[0][1].update_folder(
+                    fid,
+                    label=body.get("label"),
+                    path=body.get("path"),
+                    folder_type=body.get("type"),
+                    remote_device_ids=body.get("devices"),
+                    paused=body.get("paused"),
+                    versioning=body.get("versioning"),
+                )
+                self._send_json({"success": ok, "folder_id": fid})
+                return
+
+            if path == "/api/syncthing/get_ignores":
+                fid = str(body.get("folder_id") or "").strip()
+                clients = _get_st_clients(st_target)
+                lines = clients[0][1].get_ignores(fid) if (fid and clients) else []
+                self._send_json({"success": bool(fid and clients), "folder_id": fid, "lines": lines})
+                return
+
+            if path == "/api/syncthing/set_ignores":
+                fid = str(body.get("folder_id") or "").strip()
+                lines = body.get("lines") if isinstance(body.get("lines"), list) else []
+                clients = _get_st_clients(st_target)
+                ok = clients[0][1].set_ignores(fid, lines) if (fid and clients) else False
+                self._send_json({"success": ok, "folder_id": fid})
+                return
+
+            if path == "/api/syncthing/override_folder":
+                fid = str(body.get("folder_id") or "").strip()
+                clients = _get_st_clients(st_target)
+                ok = clients[0][1].override_folder(fid) if (fid and clients) else False
+                self._send_json({"success": ok, "folder_id": fid})
+                return
+
+            if path == "/api/syncthing/revert_folder":
+                fid = str(body.get("folder_id") or "").strip()
+                clients = _get_st_clients(st_target)
+                ok = clients[0][1].revert_folder(fid) if (fid and clients) else False
+                self._send_json({"success": ok, "folder_id": fid})
+                return
 
 
 
@@ -33282,29 +32604,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
         if path in ("/api/restore_backup", "/api/execute_restore_dialog"):
-
-
-
-
-
-
-
             t_file = (body.get("target_file") or body.get("file") or "").strip()
-
-
-
-
-
-
-
-            self._send_json(execute_restore_dialog(t_file))
-
-
-
-
-
-
-
+            skip_confirm = bool(body.get("skip_confirm") or body.get("skipConfirm"))
+            self._send_json(execute_restore_dialog(t_file, skip_confirm=skip_confirm))
             return
 
 
@@ -33606,6 +32908,19 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                 if "autoCheckUpdate" in settings:
                     cfg["auto_check_update"] = bool(settings["autoCheckUpdate"])
 
+                if "useBetaUpdates" in settings:
+                    global _latest_github_update_cache
+                    want_beta = bool(settings["useBetaUpdates"])
+                    cfg["use_beta_updates"] = want_beta
+                    cur_repo = str(cfg.get("github_repo") or "").strip().strip("/").lower()
+                    if not cur_repo or cur_repo in _OFFICIAL_MYSERVER_REPOS:
+                        cfg["github_repo"] = (
+                            getattr(config_manager, "DEFAULT_DESKTOP_BETA_REPO", "Gibranibang/My-Server-beta")
+                            if want_beta
+                            else getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
+                        )
+                    _latest_github_update_cache = None
+
 
 
 
@@ -33787,7 +33102,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
         if path == "/api/download_and_install_update":
             download_url = (body.get("downloadUrl") or "").strip()
             cfg = config_manager.load_or_create_config()
-            repo_slug = (cfg.get("github_repo") or "Gibranibang/My-Server-beta").strip() or "Gibranibang/My-Server-beta"
+            repo_slug, _ = _resolve_desktop_update_repo_slug(cfg)
+            if not repo_slug:
+                repo_slug = getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
             if not download_url:
                 rel_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
                 try:
@@ -38529,9 +37846,16 @@ def _backend_sse_listener_loop():
             if not tok:
                 time.sleep(30.0)
                 continue
+            sse_headers = {"Authorization": f"Bearer {tok}", "Accept": "text/event-stream"}
+            try:
+                _sse_dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
+                if _sse_dev_id:
+                    sse_headers["X-MyServer-Device-Id"] = _sse_dev_id
+            except Exception:
+                pass
             sse_req = urllib.request.Request(
                 f"{b_url}/api/v1/events/stream",
-                headers={"Authorization": f"Bearer {tok}", "Accept": "text/event-stream"},
+                headers=sse_headers,
             )
             with urllib.request.urlopen(sse_req, timeout=45.0) as resp:
                 current_ev_name = ""

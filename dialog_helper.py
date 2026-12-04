@@ -226,17 +226,24 @@ function Show-ThreeInputs {
 
 function Show-ChooseZip {
     param($title)
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    $owner.StartPosition = "Manual"
+    $owner.Location = New-Object System.Drawing.Point(-32000, -32000)
+    $owner.Size = New-Object System.Drawing.Size(1, 1)
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
     $dlg.Title = $title
     $dlg.Filter = "ZIP Files (*.zip)|*.zip|All files (*.*)|*.*"
     $dlg.CheckFileExists = $true
-    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         $out = @{ status = "ok"; file = $dlg.FileName }
         Write-Output ($out | ConvertTo-Json -Compress)
     } else {
         $out = @{ status = "cancel" }
         Write-Output ($out | ConvertTo-Json -Compress)
     }
+    $owner.Dispose()
 }
 
 function Show-SaveLog {
@@ -255,17 +262,26 @@ function Show-SaveLog {
 
 function Show-SaveZip {
     param($title, $defName)
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    $owner.StartPosition = "Manual"
+    $owner.Location = New-Object System.Drawing.Point(-32000, -32000)
+    $owner.Size = New-Object System.Drawing.Size(1, 1)
     $dlg = New-Object System.Windows.Forms.SaveFileDialog
     $dlg.Title = $title
     $dlg.Filter = "ZIP Archive (*.zip)|*.zip"
+    $dlg.DefaultExt = "zip"
+    $dlg.AddExtension = $true
     $dlg.FileName = $defName
-    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    if ($dlg.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         $out = @{ status = "ok"; file = $dlg.FileName }
         Write-Output ($out | ConvertTo-Json -Compress)
     } else {
         $out = @{ status = "cancel" }
         Write-Output ($out | ConvertTo-Json -Compress)
     }
+    $owner.Dispose()
 }
 
 function Show-ChooseFolder {
@@ -1609,10 +1625,51 @@ def prompt_confirm(title, prompt_text):
     return res[0]
 
 def prompt_choose_file(description="Select File"):
-    res = run_powershell_dialog("choose_zip", description)
+    return prompt_choose_zip(description)
+
+
+def prompt_choose_zip(title="Select MyServer Backup File (.zip)"):
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        res_file = filedialog.askopenfilename(
+            title=title,
+            filetypes=[("ZIP Archive", "*.zip"), ("All files", "*.*")],
+        )
+        root.destroy()
+        return res_file or ""
+    except Exception:
+        pass
+    res = run_powershell_dialog("choose_zip", title)
     if res.get("status") == "ok":
-        return res.get("file")
-    return None
+        return res.get("file") or ""
+    return ""
+
+
+def prompt_save_zip(title="Save Application Backup", default_name="MyServer_Backup.zip"):
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        res_file = filedialog.asksaveasfilename(
+            title=title,
+            defaultextension=".zip",
+            initialfile=default_name,
+            filetypes=[("ZIP Archive", "*.zip")],
+        )
+        root.destroy()
+        return res_file or ""
+    except Exception:
+        pass
+    res = run_powershell_dialog("save_zip", title, default_name)
+    if res.get("status") == "ok":
+        return res.get("file") or ""
+    return ""
 
 def prompt_choose_folder(description="Select Folder"):
     # 1. Coba dialog native Windows via Tkinter (TopMost, responsif, zero blocking)
@@ -1646,7 +1703,7 @@ def prompt_add_syncthing_device(server_name="", default_dev_id="", default_name=
         default_dev_id,
         default_name,
         "dynamic",
-        "true",
+        "false",
     )
     if res.get("status") == "ok":
         return res

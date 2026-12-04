@@ -1,4 +1,10 @@
 ===================================================
+[v4.10.0 - Beta] - 2026-12-04
+- Pemisahan Jalur OTA & Toggle Beta (Stable: My-Server-Stable, Beta: My-Server-beta, Backend: My-Server-Backend v2.5.0).
+- Perbaikan Backup & Restore Konfigurasi (.zip) + relokasi Data & Pemeliharaan ke Settings.
+- Syncthing Essentials 80/20 (tab Lokal/Server, default autoAcceptFolders nonaktif, pending folders, versioning, .stignore, QR Device ID) & split pengaturan teknis ke tombol (...) kartu Backup.
+- Penyatuan identitas perangkat multi-channel & SSE handoff (Open in Windows Explorer, device_revoked, acl_changed).
+
 [v4.9.6 - Beta] - 2026-11-27
 Catatan:
 1. Perbaikan Klik Kartu File Manager -> Backend File Manager (`myserver_core_service.py`): Memastikan opsi Backend File Manager membuka UI Backend, bukan Windows File Explorer.

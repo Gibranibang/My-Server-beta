@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.10.0",
+        "channel": "Beta",
+        "date": "2026-12-04",
+        "highlights": [
+            "Pemisahan Jalur OTA & Toggle Beta: Desktop kini mendukung kanal Stable (`Gibranibang/My-Server-Stable`) dan Beta (`Gibranibang/My-Server-beta`) melalui toggle di Settings, sementara OTA Backend diarahkan ke repo mandiri `Gibranibang/My-Server-Backend` (bundled Backend v2.5.0).",
+            "Perbaikan Backup & Restore Konfigurasi (`.zip`) + Relokasi Maintenance: Menu Backup/Restore `.zip`, Clear WebView2 Cache, dan Auto-Clean on Exit dipindahkan ke Settings (Data & Pemeliharaan) dengan penulisan atomik, proteksi Zip Slip, dan rollback otomatis jika restore gagal.",
+            "Syncthing Split `(...)` & Essentials 80/20: Pengaturan teknis Syncthing dipindahkan ke `SyncthingSettingsView` lewat tombol `(...)` pada kartu Backup; tampilan utama Syncthing dirombak dengan tab Lokal/Server, default `autoAcceptFolders` nonaktif + toggle per perangkat + tombol Matikan Semua, pemilih lokasi folder pending, edit mode/versioning/`.stignore`, dan QR Device ID.",
+            "Penyatuan Identitas Perangkat & SSE Handoff: Pengiriman `X-MyServer-Device-Id`, `known_ips`, `smb_drive`, dan `route` menyatukan Desktop, Web Explorer, dan SMB menjadi 1 perangkat multi-channel di Backend v2.5.0, serta mendukung event SSE `desktop_open_explorer`, `device_revoked`, dan `acl_changed`."
+        ]
+    },
+    {
         "version": "4.9.6",
         "channel": "Beta",
         "date": "2026-11-27",

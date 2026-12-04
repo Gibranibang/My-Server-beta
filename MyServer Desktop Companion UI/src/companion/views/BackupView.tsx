@@ -1,2075 +1,1108 @@
-import { getTranslation } from "../i18n"
-import { useCallback, useEffect, useId, useState } from "react"
+import { useCallback, useEffect, useId, useMemo, useState } from "react"
 import {
-  ArchiveRestore,
-  ArrowUpDown,
+  ArrowDown,
+  ArrowUp,
   Check,
-  ChevronDown,
-  ChevronRight,
-  CircleAlert,
-  CircleCheck,
   Copy,
-  Download,
-  Eraser,
-  ExternalLink,
-  FileArchive,
-  Folder,
+  FolderOpen,
   FolderPlus,
   FolderSync,
-  Inbox,
-  Key,
   Laptop,
-  LoaderCircle,
   Pause,
   Play,
   Plus,
   Power,
+  QrCode,
   RefreshCw,
   Server,
-  Settings2,
+  Settings,
   Trash2,
-  Upload,
-  Globe,
-  Wifi,
-  Eye,
-  EyeOff,
-  Radio,
-  Network,
-  type LucideIcon,
+  UserPlus,
+  X,
 } from "lucide-react"
 import { FooterStatus, TrayChip } from "../FlyoutShell"
 import { getCompanionApi } from "../api"
-import { errorText, useAsyncAction, useCompanion, useNotice } from "../store"
-import type { ServerDetails, SyncthingFolderTask, SyncthingFullStatus, ServerItem, Tone } from "../types"
+import { getTranslation } from "../i18n"
+import { errorText, useCompanion, useNotice } from "../store"
+import type {
+  SyncthingDeviceItem,
+  SyncthingFullStatus,
+  SyncthingNodeFolderItem,
+  SyncthingVersioningType,
+} from "../types"
+import { Button, Card, Chip, Mono, Toggle, cx } from "../ui"
+import { ViewBody, type ViewProps } from "./shared"
+import SyncthingFolderCard from "./syncthing/SyncthingFolderCard"
 import {
-  Button,
-  Card,
-  Chip,
-  IconBadge,
-  Mono,
-  StatusDot,
-  TextAction,
-  Toggle,
-  cx,
-} from "../ui"
-import { LaunchTile, ViewBody, tileSurface } from "./shared"
+  AcceptPendingFolderModal,
+  ConfirmActionModal,
+  EditFolderModal,
+  QrDeviceIdModal,
+} from "./syncthing/SyncthingModals"
 
-type AsyncState = "idle" | "busy" | "done"
-
-function ActionRow({
-  icon,
-  tone,
-  title,
-  caption,
-  busyCaption,
-  doneCaption,
-  tag,
-  state,
-  onClick,
-}: {
-  icon: LucideIcon
-  tone: "success" | "warning"
-  title: string
-  caption: string
-  busyCaption: string
-  doneCaption: string
-  tag?: string
-  state: AsyncState
-  onClick: () => void
-}) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-busy={state === "busy" || undefined}
-      className="group flex w-full items-center gap-2.5 rounded-tile px-2 py-2 text-left transition-colors duration-150 outline-none hover:bg-surface-sunken focus-visible:ring-2 focus-visible:ring-info/45"
-    >
-      <IconBadge icon={icon} tone={tone} size="sm" />
-      <span className="min-w-0 flex-1">
-        <span className="flex items-center gap-1.5 text-caption font-semibold text-ink">
-          <span className="truncate">{title}</span>
-          {tag && (
-            <Chip size="sm" tone="warning" className="shrink-0 text-nano py-0 px-1.5">
-              {tag}
-            </Chip>
-          )}
-        </span>
-        <span
-          className={cx(
-            "block text-micro",
-            state === "done" ? "text-success-ink" : "text-ink-subtle",
-          )}
-        >
-          {state === "busy"
-            ? busyCaption
-            : state === "done"
-              ? doneCaption
-              : caption}
-        </span>
-      </span>
-      {state === "busy" ? (
-        <LoaderCircle
-          className="size-4 shrink-0 animate-spin text-info"
-          aria-hidden
-        />
-      ) : state === "done" ? (
-        <CircleCheck className="size-4 shrink-0 text-success" aria-hidden />
-      ) : (
-        <ChevronRight
-          className="size-4 shrink-0 text-ink-faint transition-transform duration-150 group-hover:translate-x-0.5 group-hover:text-ink-muted"
-          aria-hidden
-        />
-      )}
-    </button>
-  )
+interface PendingFolderEntry {
+  folderId: string
+  label: string
+  deviceId: string
+  deviceName: string
 }
 
-const SYNC_DOT_COLS = 42
-const SYNC_DOT_ROWS = 3
-
-const SYNC_FILL_TONES: Record<Tone, string> = {
-  success: "fill-success",
-  warning: "fill-warning",
-  danger: "fill-danger",
-  info: "fill-info",
-  neutral: "fill-line-strong",
-}
-
-function SyncDotBar({
-  syncPct,
-  syncDirection,
-  active,
-}: {
-  syncPct: number
-  syncDirection: "upload" | "download" | "both" | "idle"
-  active: boolean
-}) {
-  const colStep = 6
-  const rowStep = 6
-  const r = 2.1
-  const totalDots = SYNC_DOT_COLS * SYNC_DOT_ROWS
-  const totalLit = active
-    ? Math.round((Math.max(0, Math.min(100, syncPct)) / 100) * totalDots)
-    : 0
-
-  const tone: Tone = !active
-    ? "neutral"
-    : syncDirection === "download"
-      ? "success"
-      : "info"
-
-  return (
-    <svg
-      viewBox={`0 0 ${SYNC_DOT_COLS * colStep} ${SYNC_DOT_ROWS * rowStep}`}
-      className="w-full h-[18px] block overflow-visible"
-      aria-hidden="true"
-    >
-      {Array.from({ length: SYNC_DOT_COLS }, (_, col) => {
-        const colLitCount = Math.min(
-          SYNC_DOT_ROWS,
-          Math.max(0, totalLit - col * SYNC_DOT_ROWS),
-        )
-        return Array.from({ length: SYNC_DOT_ROWS }, (_, row) => {
-          const heightFromBottom = SYNC_DOT_ROWS - row
-          const lit = heightFromBottom <= colLitCount
-          const dotX = 3 + col * colStep
-          const dotY = 3 + row * rowStep
-          return (
-            <circle
-              key={`${col}-${row}`}
-              cx={dotX}
-              cy={dotY}
-              r={r}
-              className={cx(
-                "transition-colors duration-300",
-                lit ? SYNC_FILL_TONES[tone] : "fill-line",
-              )}
-            />
-          )
+function extractPendingFolders(
+  raw: Record<string, any> | undefined,
+  devices: SyncthingDeviceItem[],
+): PendingFolderEntry[] {
+  if (!raw || typeof raw !== "object") return []
+  const devNameById = new Map(devices.map((d) => [d.deviceID, d.name || d.deviceID.slice(0, 7)]))
+  const items: PendingFolderEntry[] = []
+  for (const [folderId, info] of Object.entries(raw)) {
+    const offeredBy = info && typeof info === "object" ? info.offeredBy : null
+    if (offeredBy && typeof offeredBy === "object") {
+      for (const [deviceId, offer] of Object.entries(offeredBy as Record<string, any>)) {
+        items.push({
+          folderId,
+          label: String(offer?.label || folderId),
+          deviceId,
+          deviceName: devNameById.get(deviceId) || deviceId.slice(0, 7),
         })
-      })}
-    </svg>
-  )
+      }
+    }
+  }
+  return items
 }
 
-export default function BackupView() {
+export default function BackupView({ go }: ViewProps) {
   const api = getCompanionApi()
-  const {
-    metrics,
-    settings,
-    setSetting,
-    isOnline,
-  } = useCompanion()
-  const t = getTranslation(settings?.language)
+  const { settings } = useCompanion()
   const { notify } = useNotice()
+  const t = getTranslation(settings?.language)
+  const isId = settings?.language === "id"
 
-  // Full Syncthing Status & Tasks
   const [fullStatus, setFullStatus] = useState<SyncthingFullStatus | null>(null)
-  const [tasks, setTasks] = useState<SyncthingFolderTask[]>([])
-  const [copiedId, setCopiedId] = useState<string | null>(null)
-  const [showAddDevice, setShowAddDevice] = useState(false)
-  const [newDevId, setNewDevId] = useState("")
-  const [newDevName, setNewDevName] = useState("")
-  const [isAddingDev, setIsAddingDev] = useState(false)
-  const [deviceTab, setDeviceTab] = useState<"local" | "server">("local")
-  const [deviceActionBusy, setDeviceActionBusy] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [nodeTab, setNodeTab] = useState<"local" | "server">("local")
   const [pairingBusy, setPairingBusy] = useState(false)
   const [daemonBusy, setDaemonBusy] = useState(false)
-  const [rescanAllBusy, setRescanAllBusy] = useState(false)
-  const [creatingTask, setCreatingTask] = useState(false)
+  const [rescanBusyId, setRescanBusyId] = useState<string | null>(null)
+  const [globalBusy, setGlobalBusy] = useState(false)
 
-  // New Task Modal State
-  const [showCreateTaskModal, setShowCreateTaskModal] = useState(false)
-  const [newTaskPath, setNewTaskPath] = useState("")
-  const [newTaskLabel, setNewTaskLabel] = useState("")
-  const [newTaskServerPath, setNewTaskServerPath] = useState("")
-  const [newSyncMode, setNewSyncMode] = useState<"sendonly" | "sendreceive">("sendonly")
-  const [pickingFolder, setPickingFolder] = useState(false)
-  const [filterActiveServerOnly, setFilterActiveServerOnly] = useState(false)
-  // Target Server Selection for Multi-Server Setup
-  const [availableServers, setAvailableServers] = useState<ServerItem[]>([])
-  const [selectedServerId, setSelectedServerId] = useState<string>("")
-  const [modalTargetServerId, setModalTargetServerId] = useState<string>("")
-  const [activeServerId, setActiveServerId] = useState<string>("")
-  const [serverDetails, setServerDetails] = useState<ServerDetails | null>(null)
+  // Modals
+  const [qrOpen, setQrOpen] = useState(false)
+  const [editFolder, setEditFolder] = useState<SyncthingNodeFolderItem | null>(null)
+  const [acceptFolderTarget, setAcceptFolderTarget] = useState<PendingFolderEntry | null>(null)
+  const [confirmState, setConfirmState] = useState<{
+    open: boolean
+    title: string
+    description: string
+    confirmLabel: string
+    onConfirm: () => void
+  } | null>(null)
 
-  // REST API Key Config Modal State
-  const [apiModal, setApiModal] = useState<"none" | "local" | "server">("none")
-  const [apiLocalPort, setApiLocalPort] = useState("8384")
-  const [apiLocalKey, setApiLocalKey] = useState("")
-  const [apiServerPort, setApiServerPort] = useState("8384")
-  const [apiServerKey, setApiServerKey] = useState("")
-  const [apiServerName, setApiServerName] = useState("Server")
-  const [savingApiKey, setSavingApiKey] = useState(false)
-  const [serverRouteMode, setServerRouteMode] = useState<"auto" | "lan" | "wan">("auto")
-  const [serverLanMode, setServerLanMode] = useState<"inherit" | "custom">("inherit")
-  const [serverLanIp, setServerLanIp] = useState("")
-  const [serverLanPort, setServerLanPort] = useState("8384")
-  const [serverLanHttps, setServerLanHttps] = useState(false)
-  const [serverWanUrl, setServerWanUrl] = useState("")
-  const [serverWanPort, setServerWanPort] = useState("8384")
-  const [serverWanHttps, setServerWanHttps] = useState(false)
-  const [localAutoStart, setLocalAutoStart] = useState(true)
-  const [localBinPath, setLocalBinPath] = useState("")
-  const [testStatus, setTestStatus] = useState<"idle" | "testing" | "online" | "offline">("idle")
-  const [testMessage, setTestMessage] = useState("")
-  const [showPassword, setShowPassword] = useState(false)
+  // Create Folder Modal
+  const [createOpen, setCreateOpen] = useState(false)
+  const [newPath, setNewPath] = useState("")
+  const [newLabel, setNewLabel] = useState("")
+  const [newServerPath, setNewServerPath] = useState("")
+  const [newMode, setNewMode] = useState<"sendreceive" | "sendonly" | "receiveonly">("sendreceive")
+  const [creating, setCreating] = useState(false)
 
-  const autoCleanId = useId()
+  // Add Device Modal
+  const [addDevOpen, setAddDevOpen] = useState(false)
+  const [newDevId, setNewDevId] = useState("")
+  const [newDevName, setNewDevName] = useState("")
+  const [addingDev, setAddingDev] = useState(false)
 
-  // Poller untuk Syncthing telemetry, daftar tasks & server list
+  const newPathId = useId()
+  const newLabelId = useId()
+  const newSrvPathId = useId()
+  const newModeId = useId()
+  const newDevIdInput = useId()
+  const newDevNameInput = useId()
+
   const refreshStatus = useCallback(async () => {
     try {
-      const [st, tk, srvDetails] = await Promise.all([
-        api.getSyncthingFullStatus(),
-        api.getSyncthingTasks(),
-        api.getServerDetails().catch(() => null),
-      ])
+      const st = await api.getSyncthingFullStatus()
       if (st) setFullStatus(st)
-      if (tk) setTasks(tk)
-      if (srvDetails) {
-        setServerDetails(srvDetails)
-        if (Array.isArray(srvDetails.servers)) {
-          setAvailableServers(srvDetails.servers)
-        }
-        const actId = srvDetails.serverId || srvDetails.servers?.find((s: ServerItem) => s.active)?.id || ""
-        setActiveServerId(actId)
-        setSelectedServerId((prev) => prev || actId)
-      }
-    } catch (err) {
-      // background silent fallback
+    } catch {
+      // silent background fallback
+    } finally {
+      setLoading(false)
     }
   }, [api])
 
+  // Visibility-aware polling (pauses when document is hidden)
   useEffect(() => {
     void refreshStatus()
     const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return
       void refreshStatus()
-    }, 2500)
-    return () => window.clearInterval(timer)
+    }, 3000)
+    const onVis = () => {
+      if (!document.hidden) void refreshStatus()
+    }
+    document.addEventListener("visibilitychange", onVis)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", onVis)
+    }
   }, [refreshStatus])
 
-  // Reset copied tooltip
+  // Escape handler for Create Folder & Add Device modals
   useEffect(() => {
-    if (!copiedId) return
-    const timer = window.setTimeout(() => setCopiedId(null), 1600)
-    return () => window.clearTimeout(timer)
-  }, [copiedId])
-
-  const copyText = (txt: string, label: string) => {
-    if (!txt) return
-    navigator.clipboard?.writeText(txt).catch(() => undefined)
-    setCopiedId(txt)
-    notify(`${label} disalin`)
-  }
-
-  // Backup & Restore Actions
-  const [backupState, setBackupState] = useState<AsyncState>("idle")
-  const [restoreState, setRestoreState] = useState<AsyncState>("idle")
-  const [cacheState, runCache] = useAsyncAction(api.clearCache)
-
-  const handleRunBackup = async () => {
-    setBackupState("busy")
-    try {
-      const res = await api.executeBackupDialog()
-      if (res && res.cancelled) {
-        setBackupState("idle")
-        return
+    if (!createOpen && !addDevOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCreateOpen(false)
+        setAddDevOpen(false)
       }
-      if (res && res.success) {
-        setBackupState("done")
-        notify(`Backup tersimpan · ${res.file || "myserver-backup.zip"}`, "success")
-        window.setTimeout(() => setBackupState("idle"), 2500)
-      } else {
-        setBackupState("idle")
-        notify(res?.error || "Gagal membuat cadangan.", "danger")
-      }
-    } catch (err) {
-      setBackupState("idle")
-      notify(errorText(err), "danger")
     }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [createOpen, addDevOpen])
+
+  const locNode = fullStatus?.local
+  const srvNode = fullStatus?.server
+  const daemon = fullStatus?.daemon
+  const isPaired = Boolean(fullStatus?.paired)
+  const locId = locNode?.device_id || ""
+  const srvId = srvNode?.device_id || ""
+
+  const activeNode = nodeTab === "local" ? locNode : srvNode
+  const activeOnline = Boolean(activeNode?.online)
+  const activeFolders = (activeNode?.folders || []) as SyncthingNodeFolderItem[]
+  const activeDevices = (activeNode?.devices || []).filter((d) => !d.is_self)
+  const activePendingDevices = Object.entries(activeNode?.pending_devices || {})
+  const activePendingFolders = useMemo(
+    () => extractPendingFolders(activeNode?.pending_folders, activeNode?.devices || []),
+    [activeNode],
+  )
+
+  const locPendingCount =
+    Object.keys(locNode?.pending_devices || {}).length +
+    extractPendingFolders(locNode?.pending_folders, locNode?.devices || []).length
+  const srvPendingCount =
+    Object.keys(srvNode?.pending_devices || {}).length +
+    extractPendingFolders(srvNode?.pending_folders, srvNode?.devices || []).length
+
+  const syncMetrics = locNode?.metrics?.active ? locNode.metrics : srvNode?.metrics
+  const upSpeed = syncMetrics?.out_speed || "0 B/s"
+  const downSpeed = syncMetrics?.in_speed || "0 B/s"
+
+  const copyText = (text: string, label: string) => {
+    if (!text) return
+    navigator.clipboard?.writeText(text).catch(() => undefined)
+    notify(isId ? `${label} disalin.` : `${label} copied.`, "neutral")
   }
 
-  const handleRunRestore = async () => {
-    setRestoreState("busy")
-    try {
-      const res = await api.executeRestoreDialog()
-      if (res && res.cancelled) {
-        setRestoreState("idle")
-        return
-      }
-      if (res && res.success) {
-        setRestoreState("done")
-        notify(`Data dipulihkan · Aplikasi memulai ulang otomatis…`, "success")
-      } else {
-        setRestoreState("idle")
-        notify(res?.error || "Gagal memulihkan cadangan.", "danger")
-      }
-    } catch (err) {
-      setRestoreState("idle")
-      notify(errorText(err), "danger")
-    }
-  }
-
-  // Pairing 1-Click
-  const handlePairing = async () => {
+  const handlePair = async () => {
     setPairingBusy(true)
     try {
       const res = await api.pairLaptopAndServer()
-      if (res && res.success) {
-        notify("Laptop & Server berhasil di-pair! Sinkronisasi siap.", "success")
+      if (res?.success) {
+        notify(isId ? "Lokal dan Server berhasil dipasangkan." : "Local and Server paired.", "success")
         await refreshStatus()
       } else {
-        notify(res?.error || "Gagal menghubungkan Laptop dan Server.", "warning")
+        notify(res?.error || (isId ? "Gagal memasangkan perangkat." : "Failed to pair devices."), "warning")
       }
     } catch (err) {
-      notify(errorText(err), "danger")
+      notify(errorText(err, settings?.language), "danger")
     } finally {
       setPairingBusy(false)
     }
   }
 
-  // Toggle Daemon
-  const handleToggleDaemon = async () => {
+  const handleStartDaemon = async () => {
     setDaemonBusy(true)
     try {
-      const res = await api.toggleLocalSyncthingDaemon("toggle")
-      notify(
-        res.running
-          ? "Daemon Syncthing lokal berhasil dijalankan"
-          : "Daemon Syncthing lokal dihentikan",
-        res.running ? "success" : "neutral",
-      )
+      await api.toggleLocalSyncthingDaemon("start")
+      notify(isId ? "Daemon Syncthing lokal dijalankan." : "Local Syncthing daemon started.", "success")
       await refreshStatus()
     } catch (err) {
-      notify(errorText(err), "danger")
+      notify(errorText(err, settings?.language), "danger")
     } finally {
       setDaemonBusy(false)
     }
   }
 
-  // Open Task Creation Form
-  const handleOpenCreateTask = () => {
-    setNewTaskPath("")
-    setNewTaskLabel("")
-    setNewTaskServerPath("")
-    setNewSyncMode("sendonly")
-    const defId = activeServerId || (availableServers[0]?.id ?? "")
-    setModalTargetServerId(defId)
-    setSelectedServerId(defId)
-    setShowCreateTaskModal(true)
-  }
-
-  // Browse Folder via native / backend dialog
-  const handlePickFolder = async () => {
-    setPickingFolder(true)
+  const handlePickLocalFolder = async (): Promise<string> => {
     try {
-      const res = await api.chooseFolder("Pilih Folder di Laptop yang Ingin Dicadangkan ke Server")
-      if (res && res.path) {
-        const p = res.path.replace(/\\/g, "/")
-        setNewTaskPath(p)
-        const parts = p.split("/").filter(Boolean)
-        const name = parts.length > 0 ? parts[parts.length - 1] : "Folder"
-        if (!newTaskLabel.trim()) {
-          setNewTaskLabel(name)
-        }
-        if (!newTaskServerPath.trim() || newTaskServerPath.startsWith("/DATA/Backups/")) {
-          setNewTaskServerPath(`/DATA/Backups/${name}`)
-        }
-      }
-    } catch (err) {
-      notify(errorText(err), "danger")
-    } finally {
-      setPickingFolder(false)
+      const res = await api.chooseFolder(isId ? "Pilih folder lokal" : "Select local folder")
+      return res?.path ? res.path.replace(/\\/g, "/") : ""
+    } catch {
+      return ""
     }
   }
 
-  // Create Task Submit
-  const handleConfirmCreateTask = async () => {
-    const cleanLocal = newTaskPath.trim()
-    if (!cleanLocal) {
-      notify("Folder Laptop lokal wajib dipilih atau dimasukkan", "warning")
-      return
-    }
-    const cleanLabel = newTaskLabel.trim() || cleanLocal.split(/[\\/]/).filter(Boolean).pop() || "Backup"
-    const cleanServer = newTaskServerPath.trim() || `/DATA/Backups/${cleanLabel}`
+  const handleBrowseCreateFolder = async () => {
+    const picked = await handlePickLocalFolder()
+    if (!picked) return
+    setNewPath(picked)
+    const parts = picked.split("/").filter(Boolean)
+    const folderName = parts[parts.length - 1] || "Folder"
+    if (!newLabel.trim()) setNewLabel(folderName)
+    if (!newServerPath.trim()) setNewServerPath(`/DATA/Backups/${folderName}`)
+  }
 
-    setCreatingTask(true)
+  const handleCreateFolder = async () => {
+    if (!newPath.trim()) return
+    setCreating(true)
     try {
-      const res = await api.createSyncTask({
-        folder_path: cleanLocal,
-        task_label: cleanLabel,
-        server_path: cleanServer,
-        sync_mode: newSyncMode,
-        target_server_id: modalTargetServerId || selectedServerId || activeServerId || undefined,
+      const res = await api.createSyncthingTask({
+        path: newPath.trim(),
+        label: newLabel.trim() || newPath.trim().split("/").pop() || "Sync Folder",
+        server_path: newServerPath.trim(),
+        type: newMode,
       })
-      if (res && res.cancelled) {
-        return
-      }
-      if (res && res.success) {
-        notify(`Jalur backup '${res.label || cleanLabel}' berhasil dibuat! Sinkronisasi dimulai.`, "success")
-        setShowCreateTaskModal(false)
+      if (res?.success) {
+        notify(isId ? "Folder sinkronisasi ditambahkan." : "Sync folder added.", "success")
+        setCreateOpen(false)
+        setNewPath("")
+        setNewLabel("")
+        setNewServerPath("")
         await refreshStatus()
       } else {
-        notify(res?.error || "Gagal membuat jalur backup.", "danger")
+        notify(res?.error || (isId ? "Gagal menambahkan folder." : "Failed to add folder."), "danger")
       }
     } catch (err) {
-      notify(errorText(err), "danger")
+      notify(errorText(err, settings?.language), "danger")
     } finally {
-      setCreatingTask(false)
+      setCreating(false)
     }
   }
 
-  // Rescan All Tasks
-  const handleRescanAll = async () => {
-    setRescanAllBusy(true)
+  const handleAddDevice = async () => {
+    if (!newDevId.trim()) return
+    setAddingDev(true)
     try {
-      await api.rescanTask()
-      notify("Pemindaian ulang seluruh folder diaktifkan", "info")
-      await refreshStatus()
-    } catch (err) {
-      notify(errorText(err), "danger")
-    } finally {
-      setRescanAllBusy(false)
-    }
-  }
-
-  // Add Device Submit
-  const handleAddDeviceSubmit = async () => {
-    if (!newDevId.trim()) {
-      notify("Device ID wajib diisi", "warning")
-      return
-    }
-    setIsAddingDev(true)
-    try {
-      const res = await api.addSyncthingDevice(newDevId.trim(), newDevName.trim(), "both")
-      if (res && res.success) {
-        notify("Perangkat berhasil didaftarkan ke Syncthing", "success")
+      const res = await api.addSyncthingDevice(newDevId.trim(), newDevName.trim(), nodeTab)
+      if (res?.success) {
+        notify(isId ? "Perangkat ditambahkan (auto-accept mati)." : "Device added (auto-accept off).", "success")
+        setAddDevOpen(false)
         setNewDevId("")
         setNewDevName("")
-        setShowAddDevice(false)
         await refreshStatus()
       } else {
-        notify(res?.error || "Gagal mendaftarkan perangkat", "danger")
+        notify(res?.error || (isId ? "Format Device ID tidak valid." : "Invalid Device ID format."), "danger")
       }
     } catch (err) {
-      notify(errorText(err), "danger")
+      notify(errorText(err, settings?.language), "danger")
     } finally {
-      setIsAddingDev(false)
+      setAddingDev(false)
     }
   }
 
-  // Toggle Pause/Resume Device
-  const handleTogglePauseDevice = async (devId: string, currentPaused: boolean) => {
-    setDeviceActionBusy(devId)
+  const handleResolvePendingDevice = async (deviceId: string, action: "accept" | "reject", name?: string) => {
     try {
-      await api.setDevicePaused(devId, !currentPaused, deviceTab)
-      notify(currentPaused ? "Perangkat dilanjutkan" : "Perangkat dijeda", "info")
+      await api.resolvePendingDevice(deviceId, action, nodeTab, name)
+      notify(
+        action === "accept"
+          ? (isId ? "Perangkat diterima." : "Device accepted.")
+          : (isId ? "Permintaan perangkat ditolak." : "Device request dismissed."),
+        action === "accept" ? "success" : "neutral",
+      )
       await refreshStatus()
     } catch (err) {
-      notify(errorText(err), "danger")
-    } finally {
-      setDeviceActionBusy(null)
+      notify(errorText(err, settings?.language), "danger")
     }
   }
 
-  // Remove Device
-  const handleRemoveDevice = async (devId: string, devName: string) => {
-    if (!window.confirm(`Hapus perangkat '${devName || devId.slice(0, 7)}' dari daftar sinkronisasi ${deviceTab === "local" ? "Laptop" : "Server"}?`)) {
-      return
-    }
-    setDeviceActionBusy(devId)
+  const handleRescanAll = async () => {
+    setGlobalBusy(true)
     try {
-      await api.removeSyncthingDevice(devId, deviceTab)
-      notify(`Perangkat '${devName || devId.slice(0, 7)}' dihapus`, "success")
-      await refreshStatus()
+      await api.forceRescanAll()
+      notify(isId ? "Memindai ulang semua folder." : "Rescanning all folders.", "info")
     } catch (err) {
-      notify(errorText(err), "danger")
+      notify(errorText(err, settings?.language), "danger")
     } finally {
-      setDeviceActionBusy(null)
+      setGlobalBusy(false)
     }
   }
 
-  // Open API Key Setup Modal
-  const openApiSetup = async (target: "local" | "server") => {
+  const handlePauseAll = async (pause: boolean) => {
+    setGlobalBusy(true)
     try {
-      const cfg = await api.getSyncthingConfig()
-      if (cfg) {
-        if (cfg.local) {
-          setApiLocalPort(cfg.local.port || "8384")
-          setApiLocalKey(cfg.local.api_key || "")
-          setLocalAutoStart(cfg.local.auto_start ?? true)
-          setLocalBinPath(cfg.local.binary_path || "")
-        }
-        if (cfg.server) {
-          setApiServerName(cfg.server.server_name || "Server")
-          setApiServerPort(cfg.server.port || cfg.server.lan_port || "8384")
-          setApiServerKey(cfg.server.api_key || "")
-          setServerRouteMode((cfg.server.route_mode as any) || "auto")
-          setServerLanMode((cfg.server.lan_mode as any) || "inherit")
-          setServerLanIp(cfg.server.lan_ip || "")
-          setServerLanPort(cfg.server.lan_port || cfg.server.port || "8384")
-          setServerLanHttps(Boolean(cfg.server.lan_https))
-          setServerWanUrl(cfg.server.wan_url || "")
-          setServerWanPort(cfg.server.wan_port || "8384")
-          setServerWanHttps(Boolean(cfg.server.wan_https))
-        }
-      }
-    } catch (err) {
-      console.warn("[BackupView] Failed to load Syncthing config:", err)
-    }
-    setTestStatus("idle")
-    setTestMessage("")
-    setShowPassword(false)
-    setApiModal(target)
-  }
-
-  const handleSaveServerRoute = async () => {
-    setSavingApiKey(true)
-    try {
-      await api.saveSyncthingServerRoute({
-        route_mode: serverRouteMode,
-        lan_mode: serverLanMode,
-        lan_ip: serverLanIp.trim(),
-        lan_port: serverLanPort.trim() || "8384",
-        lan_https: serverLanHttps,
-        wan_url: serverWanUrl.trim(),
-        wan_port: serverWanPort.trim() || "8384",
-        wan_https: serverWanHttps,
-        api_key: apiServerKey.trim(),
-      })
-      notify(t("syncthing_save_btn", "Konfigurasi rute server berhasil disimpan"), "success")
-      setApiModal("none")
-      window.dispatchEvent(new CustomEvent("myserver:refresh"))
-      await refreshStatus()
-    } catch (err) {
-      notify(errorText(err), "danger")
-    } finally {
-      setSavingApiKey(false)
-    }
-  }
-
-  const handleSaveLocalConfig = async () => {
-    setSavingApiKey(true)
-    try {
-      await api.saveSyncthingLocalConfig({
-        port: apiLocalPort.trim() || "8384",
-        api_key: apiLocalKey.trim(),
-        auto_start: localAutoStart,
-        binary_path: localBinPath.trim(),
-      })
-      notify(t("syncthing_save_btn", "Konfigurasi Syncthing lokal berhasil disimpan"), "success")
-      setApiModal("none")
-      window.dispatchEvent(new CustomEvent("myserver:refresh"))
-      await refreshStatus()
-    } catch (err) {
-      notify(errorText(err), "danger")
-    } finally {
-      setSavingApiKey(false)
-    }
-  }
-
-  const handleTestConnection = async () => {
-    setTestStatus("testing")
-    setTestMessage(t("syncthing_testing", "Menguji…"))
-    const extractHost = (raw: string): string => {
-      const trimmed = raw.trim()
-      if (!trimmed) return ""
-      try {
-        const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
-        const parsed = new URL(candidate)
-        if (parsed.hostname) return parsed.hostname
-      } catch {
-        // fall through to regex cleanup
-      }
-      return trimmed.replace(/^https?:\/\//i, "").split("/")[0].replace(/:\d+$/, "")
-    }
-    try {
-      let targetHost = ""
-      let targetPort = "8384"
-      let useHttps = false
-      const resolvedDetails = serverDetails || (await api.getServerDetails().catch(() => null))
-      const inheritedHost = extractHost(resolvedDetails?.activeHost || "")
-      const customLanHost = serverLanMode === "custom" ? extractHost(serverLanIp) : ""
-      const effectiveLanHost = customLanHost || inheritedHost
-
-      if (
-        serverRouteMode === "wan" ||
-        (serverRouteMode === "auto" && !effectiveLanHost && serverWanUrl.trim())
-      ) {
-        targetHost = extractHost(serverWanUrl)
-        targetPort = serverWanPort.trim() || "8384"
-        useHttps = serverWanHttps
+      if (pause) {
+        await api.pauseAllSync()
       } else {
-        targetHost = effectiveLanHost || "127.0.0.1"
-        targetPort = serverLanPort.trim() || "8384"
-        useHttps = serverLanHttps
+        await api.resumeAllSync()
       }
-      if (!targetHost) {
-        setTestStatus("offline")
-        setTestMessage("Target URL atau host kosong")
-        return
-      }
-      const cleanHost = extractHost(targetHost)
-      const testUrl = `${useHttps ? "https" : "http"}://${cleanHost}:${targetPort}`
-      const res = await api.testSyncthingTarget(testUrl, useHttps)
-      if (res && res.online) {
-        setTestStatus("online")
-        setTestMessage(res.message || `Online (${res.latency_ms}ms)`)
-      } else {
-        setTestStatus("offline")
-        setTestMessage(res?.message || t("syncthing_test_failed", "Koneksi gagal"))
-      }
-    } catch (err: any) {
-      setTestStatus("offline")
-      setTestMessage(err?.message || "Koneksi gagal")
+      notify(
+        pause
+          ? (isId ? "Semua sinkronisasi dijeda." : "All sync paused.")
+          : (isId ? "Semua sinkronisasi dilanjutkan." : "All sync resumed."),
+        "neutral",
+      )
+      await refreshStatus()
+    } catch (err) {
+      notify(errorText(err, settings?.language), "danger")
+    } finally {
+      setGlobalBusy(false)
     }
   }
-
-  const locNode = fullStatus?.local
-  const srvNode = fullStatus?.server
-  const daemon = fullStatus?.daemon
-  const isPaired = fullStatus?.paired ?? false
-  const locId = locNode?.device_id || ""
-  const srvId = srvNode?.device_id || ""
-
-  // Pending devices count & items
-  const locPending = locNode?.pending_devices || {}
-  const srvPending = srvNode?.pending_devices || {}
-  const totalPending = Object.keys(locPending).length + Object.keys(srvPending).length
-
-  // Metrics extraction
-  const syncMetrics = locNode?.metrics?.active ? locNode.metrics : srvNode?.metrics
-  const isSyncActive = Boolean(syncMetrics?.active)
-  const syncPct = syncMetrics?.percentage ?? 100
-  const syncDirection = syncMetrics?.direction || "none"
-
-  const locDevices = locNode?.devices || []
-  const srvDevices = srvNode?.devices || []
-  const activeDevices = deviceTab === "local" ? locDevices : srvDevices
-
-  const activeServerTasks = tasks.filter((t) => t.isActiveServer || (t.targetServerId && t.targetServerId === activeServerId))
-  const otherServerTasks = tasks.filter((t) => !t.isActiveServer && (!t.targetServerId || t.targetServerId !== activeServerId))
-  const displayedTasks = filterActiveServerOnly && otherServerTasks.length > 0 ? activeServerTasks : tasks
-
-  const displayUpSpeed =
-    isSyncActive && locNode?.metrics?.out_speed
-      ? locNode.metrics.out_speed
-      : "0 B/s"
-
-  const displayDownSpeed =
-    isSyncActive && locNode?.metrics?.in_speed
-      ? locNode.metrics.in_speed
-      : "0 B/s"
 
   return (
     <>
-      <ViewBody>
-        {/* ATOMIC BACKUP & RESTORE */}
-        <Card className="p-1.5">
-          <div className="flex items-center justify-between px-2 pt-1 pb-0.5">
-            <span className="text-nano font-bold tracking-[0.12em] text-ink-subtle uppercase">
-              {t("atomic_backup_title", "Atomic Backup & Maintenance")}
-            </span>
-            <span className="font-mono text-nano text-ink-faint">
-              clean-zip / .bak
-            </span>
+      <ViewBody className="space-y-3 pb-6">
+        {/* Compact Node Status & Throughput Header */}
+        <Card className="flex flex-col gap-2.5 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-2">
+              <span className="flex items-center gap-1.5 text-micro font-semibold text-ink">
+                <span
+                  className={cx(
+                    "size-2 rounded-full",
+                    locNode?.online ? "bg-success" : "bg-ink-faint",
+                  )}
+                  aria-hidden="true"
+                />
+                {isId ? "Lokal" : "Local"}
+              </span>
+              <span className="text-nano text-ink-faint" aria-hidden="true">↔</span>
+              <span className="flex items-center gap-1.5 text-micro font-semibold text-ink">
+                <span
+                  className={cx(
+                    "size-2 rounded-full",
+                    srvNode?.online ? "bg-success" : "bg-ink-faint",
+                  )}
+                  aria-hidden="true"
+                />
+                Server
+              </span>
+              {isPaired ? (
+                <Chip tone="success" size="sm">
+                  {isId ? "Terhubung" : "Paired"}
+                </Chip>
+              ) : locNode?.online && srvNode?.online ? (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={FolderSync}
+                  state={pairingBusy ? "busy" : "idle"}
+                  onClick={() => void handlePair()}
+                  className="h-6 px-2 text-nano"
+                >
+                  {isId ? "Pasangkan" : "Pair"}
+                </Button>
+              ) : null}
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid="st-open-qr"
+                onClick={() => setQrOpen(true)}
+                aria-label={isId ? "Tampilkan QR Device ID" : "Show Device ID QR code"}
+                title={isId ? "QR Device ID" : "Device ID QR"}
+                className="cursor-pointer rounded-control border border-line bg-surface-sunken p-1.5 text-ink-subtle transition hover:text-ink"
+              >
+                <QrCode className="size-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                data-testid="st-open-settings"
+                onClick={() => go("backup_settings")}
+                aria-label={isId ? "Pengaturan teknis Syncthing" : "Syncthing technical settings"}
+                title={isId ? "Pengaturan Syncthing" : "Syncthing Settings"}
+                className="cursor-pointer rounded-control border border-line bg-surface-sunken p-1.5 text-ink-subtle transition hover:text-ink"
+              >
+                <Settings className="size-3.5" aria-hidden="true" />
+              </button>
+            </div>
           </div>
-          <ActionRow
-            icon={FileArchive}
-            tone="success"
-            title={t("backup_config_title", "Backup Configuration (.zip)")}
-            caption={t("backup_config_caption", "Clean export without browser cache")}
-            busyCaption={t("backup_config_busy", "Filtering & compressing configuration…")}
-            doneCaption={t("backup_config_done", "Saved · myserver-backup.zip")}
-            state={backupState}
-            onClick={handleRunBackup}
-          />
-          <div className="mx-2 h-px bg-line" />
-          <ActionRow
-            icon={ArchiveRestore}
-            tone="warning"
-            title={t("restore_config_title", "Restore Configuration (.zip)")}
-            tag=".bak"
-            caption={t("restore_config_caption", "Automatic rollback if restore fails")}
-            busyCaption={t("restore_config_busy", "Validating archive & creating rollback…")}
-            doneCaption={t("restore_config_done", "Data restored · Ready to restart")}
-            state={restoreState}
-            onClick={handleRunRestore}
-          />
+
+          <div className="flex items-center justify-between border-t border-line pt-2 text-nano text-ink-subtle">
+            <div className="flex items-center gap-3">
+              <span className="flex items-center gap-1">
+                <ArrowUp className="size-3 text-info" aria-hidden="true" />
+                <Mono className="font-semibold text-ink">{upSpeed}</Mono>
+              </span>
+              <span className="flex items-center gap-1">
+                <ArrowDown className="size-3 text-success" aria-hidden="true" />
+                <Mono className="font-semibold text-ink">{downSpeed}</Mono>
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={FolderPlus}
+                onClick={() => setCreateOpen(true)}
+                className="h-6 px-2 text-nano"
+              >
+                {isId ? "Tambah Folder" : "Add Folder"}
+              </Button>
+            </div>
+          </div>
         </Card>
 
-        {/* WEBVIEW CACHE & AUTO-CLEAN */}
-        <div className="grid grid-cols-2 gap-2.5">
-          <LaunchTile
-            icon={Eraser}
-            tone="danger"
-            title={t("clear_cache_title", "Clear WebView2 Cache")}
-            caption="WebView2"
-            state={cacheState}
-            onClick={() =>
-              runCache((r) =>
-                notify(`${t("cache_cleared_notice", "WebView2 cache cleared")} · ${r.freedMb} MB`),
-              )
-            }
-          />
-          <div className={cx("flex items-center gap-2 p-2.5", tileSurface)}>
-            <label
-              htmlFor={autoCleanId}
-              className="min-w-0 flex-1 cursor-pointer text-label font-semibold text-ink"
-            >{t("auto_clean_exit_title", "Auto-Clean on Exit")}</label>
-            <Toggle
-              id={autoCleanId}
-              label={t("auto_clean_exit_title", "Auto-Clean on Exit")}
-              checked={settings.autoCleanOnExit}
-              onChange={(next) => {
-                void setSetting("autoCleanOnExit", next).catch((e) =>
-                  notify(errorText(e), "danger"),
-                )
-                notify(
-                  next
-                    ? t("auto_clean_active_notice", "Auto-Clean enabled on exit")
-                    : t("auto_clean_inactive_notice", "Auto-Clean disabled"),
-                  next ? "success" : "neutral",
-                )
-              }}
-            />
-          </div>
+        {/* Segmented Local | Server Tabs */}
+        <div
+          role="tablist"
+          aria-label={isId ? "Pilih node Syncthing" : "Select Syncthing node"}
+          className="grid grid-cols-2 gap-1.5 rounded-tile border border-line bg-surface-sunken p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            data-testid="st-tab-local"
+            aria-selected={nodeTab === "local"}
+            onClick={() => setNodeTab("local")}
+            className={cx(
+              "flex cursor-pointer items-center justify-center gap-1.5 rounded-control px-2.5 py-1.5 text-micro font-medium transition",
+              nodeTab === "local"
+                ? "bg-brand font-semibold text-brand-ink shadow-xs"
+                : "text-ink-subtle hover:text-ink",
+            )}
+          >
+            <Laptop className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>{isId ? "Lokal" : "Local"}</span>
+            <span className="text-nano opacity-80">({(locNode?.folders || []).length})</span>
+            {locPendingCount > 0 && (
+              <span className="rounded-full bg-warning px-1.5 text-[10px] font-bold text-black">
+                {locPendingCount}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="tab"
+            data-testid="st-tab-server"
+            aria-selected={nodeTab === "server"}
+            onClick={() => setNodeTab("server")}
+            className={cx(
+              "flex cursor-pointer items-center justify-center gap-1.5 rounded-control px-2.5 py-1.5 text-micro font-medium transition",
+              nodeTab === "server"
+                ? "bg-brand font-semibold text-brand-ink shadow-xs"
+                : "text-ink-subtle hover:text-ink",
+            )}
+          >
+            <Server className="size-3.5 shrink-0" aria-hidden="true" />
+            <span>Server</span>
+            <span className="text-nano opacity-80">({(srvNode?.folders || []).length})</span>
+            {srvPendingCount > 0 && (
+              <span className="rounded-full bg-warning px-1.5 text-[10px] font-bold text-black">
+                {srvPendingCount}
+              </span>
+            )}
+          </button>
         </div>
 
-        {/* SYNCTHING HUB CARD */}
-        <Card className="flex flex-col gap-2.5 p-3">
-          {/* Header Bar */}
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-2 text-label font-semibold text-ink">
-              <FolderSync
-                className="size-4 text-info"
-                strokeWidth={2.2}
-                aria-hidden />{t("syncthing_mgr_title", "Syncthing Manager")}</span>
-            <div className="flex items-center gap-1.5">
+        {/* Loading / Offline States */}
+        {loading ? (
+          <Card className="p-4 text-center text-micro text-ink-subtle">
+            {isId ? "Memuat status Syncthing..." : "Loading Syncthing status..."}
+          </Card>
+        ) : !activeOnline ? (
+          <Card className="flex flex-col items-center gap-2.5 p-4 text-center">
+            <p className="text-label font-semibold text-ink">
+              {nodeTab === "local"
+                ? (isId ? "Syncthing lokal sedang berhenti" : "Local Syncthing is stopped")
+                : (isId ? "Syncthing server tidak terhubung" : "Server Syncthing is offline")}
+            </p>
+            <p className="text-micro text-ink-subtle">
+              {nodeTab === "local"
+                ? (isId
+                  ? "Jalankan daemon lokal untuk mengelola folder dan perangkat pada PC ini."
+                  : "Start the local daemon to manage folders and devices on this PC.")
+                : (isId
+                  ? "Periksa rute LAN/WAN dan REST API Key di Pengaturan Syncthing."
+                  : "Check the LAN/WAN route and REST API Key in Syncthing Settings.")}
+            </p>
+            {nodeTab === "local" ? (
               <Button
-                variant={daemon?.running ? "soft" : "primary"}
                 size="sm"
+                variant="primary"
                 icon={Power}
                 state={daemonBusy ? "busy" : "idle"}
-                onClick={handleToggleDaemon}
-                className="h-6 text-micro px-2"
-                title={daemon?.running ? t("stop_daemon_btn", "Stop Daemon") : t("start_daemon_btn", "Start Daemon")}
+                onClick={() => void handleStartDaemon()}
               >
-                {daemon?.running ? "Stop Daemon" : "Start Daemon"}
+                {daemon?.running
+                  ? (isId ? "Muat Ulang Status" : "Refresh Status")
+                  : (isId ? "Jalankan Daemon Lokal" : "Start Local Daemon")}
               </Button>
-            </div>
-          </div>
-
-          {/* Device Pairing Chips */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Chip
-              tone={locNode?.online ? "success" : "neutral"}
-              icon={Laptop}
-              onClick={() => copyText(locId, "Device ID Laptop")}
-              title="Klik untuk menyalin Device ID Laptop"
-            >
-              Laptop: {locNode?.online ? (locId ? `${locId.slice(0, 7)}…` : "Online") : "Offline"}
-            </Chip>
-
-            <Chip
-              tone={srvNode?.online ? "success" : "neutral"}
-              icon={Server}
-              onClick={() => copyText(srvId, "Device ID Server")}
-              title="Klik untuk menyalin Device ID Server"
-            >
-              Server: {srvNode?.online ? (srvId ? `${srvId.slice(0, 7)}…` : "Online") : "Offline"}
-            </Chip>
-
-            {isPaired ? (
-              <Chip tone="success" icon={Check} size="sm">
-                {t("paired_status", "Terhubung (Paired)")}
-              </Chip>
             ) : (
               <Button
-                variant="info"
                 size="sm"
-                icon={FolderSync}
-                state={pairingBusy ? "busy" : "idle"}
-                onClick={handlePairing}
-                className="h-6 text-micro px-2"
+                variant="primary"
+                icon={Settings}
+                onClick={() => go("backup_settings")}
               >
-                {t("pair_device_btn", "Pair Device")}
+                {isId ? "Buka Pengaturan Syncthing" : "Open Syncthing Settings"}
               </Button>
             )}
-          </div>
-
-          {/* REST API KEYS INPUT BUTTONS ROW */}
-          <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-tile border border-info-line/50 bg-info-soft/25 px-2.5 py-1.5">
-            <span className="text-micro font-semibold text-info-ink flex items-center gap-1">
-              <Key className="size-3" />
-              REST API Key:
-            </span>
-            <div className="flex items-center gap-1.5">
-              <Button
-                variant="secondary"
-                size="sm"
-                icon={Laptop}
-                onClick={() => void openApiSetup("local")}
-                className="h-6 px-2 text-micro bg-surface"
-                title="Masukkan atau ubah REST API Key Syncthing Laptop"
-              >
-                API Laptop
-              </Button>
-              <Button
-                variant={srvNode?.online ? "secondary" : "primary"}
-                size="sm"
-                icon={Server}
-                onClick={() => void openApiSetup("server")}
-                className="h-6 px-2 text-micro"
-                title="Masukkan REST API Key Syncthing Server"
-              >
-                API Server
-              </Button>
-            </div>
-          </div>
-
-
-
-          {/* Live Throughput Bar */}
-          <div className="flex flex-col gap-2 rounded-tile border border-line bg-surface-sunken p-2.5">
-            <div className="flex items-center justify-between text-caption text-ink-subtle">
-              <div className="flex items-center gap-2">
-                <ArrowUpDown
-                  className="size-3.5 shrink-0 text-info"
-                  strokeWidth={2.4}
-                  aria-label="Throughput"
-                />
-                <span className="flex items-center gap-1">
-                  <Upload className="size-3 text-info" />
-                  <Mono className="font-semibold text-ink">
-                    {displayUpSpeed}
-                  </Mono>
-                </span>
-                <span className="h-3 w-px bg-line-strong" aria-hidden />
-                <span className="flex items-center gap-1">
-                  <Download className="size-3 text-success" />
-                  <Mono className="font-semibold text-ink">
-                    {displayDownSpeed}
-                  </Mono>
-                </span>
-              </div>
-              <span className="text-micro font-medium text-ink-muted">
-                {isSyncActive
-                  ? `${syncDirection === "upload" ? "Mengunggah" : syncDirection === "download" ? "Mengunduh" : "Sinkronisasi"} · ${syncPct}%`
-                  : "Idle · Up-to-date"}
-              </span>
-            </div>
-
-            {/* Sync Progress 3-Row LED Dot Bar */}
-            <div className="w-full px-0.5 pt-0.5">
-              <SyncDotBar
-                syncPct={syncPct}
-                syncDirection={syncDirection}
-                active={isSyncActive}
-              />
-            </div>
-          </div>
-
-          {/* Global Quick Action Links */}
-          <div className="flex flex-wrap items-center justify-between border-t border-line pt-2 text-micro">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void api.openSyncthingWebGui("server")}
-                className="inline-flex items-center gap-1 text-ink-muted hover:text-ink hover:underline"
-              >
-                <ExternalLink className="size-3" />
-                GUI Server
-              </button>
-              <span className="text-ink-faint">·</span>
-              <button
-                type="button"
-                onClick={() => void api.openSyncthingWebGui("local")}
-                className="inline-flex items-center gap-1 text-ink-muted hover:text-ink hover:underline"
-              >
-                <ExternalLink className="size-3" />
-                GUI Laptop
-              </button>
-            </div>
-
-            <Button
-              variant="soft"
-              size="sm"
-              icon={RefreshCw}
-              state={rescanAllBusy ? "busy" : "idle"}
-              onClick={handleRescanAll}
-              className="h-6 text-micro px-2"
-              title={t("rescan_all_title", "Rescan all directory paths")}
-            >
-              {t("rescan_all_btn", "Rescan All")}
-            </Button>
-          </div>
-        </Card>
-
-        {/* INCOMING DEVICE REQUESTS (PENDING APPROVAL) */}
-        {totalPending > 0 && (
-          <Card className="flex flex-col gap-2 border-warning-line/70 bg-warning-soft/30 p-2.5">
-            <div className="flex items-center justify-between">
-              <span className="flex items-center gap-1.5 text-label font-semibold text-warning-ink">
-                <CircleAlert className="size-4 shrink-0 text-warning" />
-                {t("pending_device_requests", "Permintaan Sambungan Perangkat")} ({totalPending})
-              </span>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              {Object.entries(locPending).map(([devId, devInfo]) => (
-                <div
-                  key={`loc-${devId}`}
-                  className="flex items-center justify-between rounded-tile border border-line bg-surface p-2 text-caption"
-                >
-                  <div className="min-w-0 flex-1 pr-2">
-                    <span className="block truncate font-semibold text-ink">
-                      {devInfo.name || t("new_device_label", "Perangkat Baru")} (Laptop)
-                    </span>
-                    <Mono className="text-micro text-ink-subtle">
-                      {devId.slice(0, 15)}…
-                    </Mono>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      className="h-6 px-2 text-micro"
-                      onClick={() => {
-                        void api
-                          .resolvePendingDevice(devId, "accept", "local", devInfo.name)
-                          .then(() => {
-                            notify("Perangkat diterima di Laptop", "success")
-                            void refreshStatus()
-                          })
-                      }}
-                    >
-                      Terima
-                    </Button>
-                    <Button
-                      variant="soft"
-                      size="sm"
-                      className="h-6 px-2 text-micro text-danger-ink"
-                      onClick={() => {
-                        void api
-                          .resolvePendingDevice(devId, "reject", "local")
-                          .then(() => {
-                            notify("Permintaan sambungan ditolak", "neutral")
-                            void refreshStatus()
-                          })
-                      }}
-                    >
-                      Tolak
-                    </Button>
-                  </div>
-                </div>
-              ))}
-
-              {Object.entries(srvPending).map(([devId, devInfo]) => (
-                <div
-                  key={`srv-${devId}`}
-                  className="flex items-center justify-between rounded-tile border border-line bg-surface p-2 text-caption"
-                >
-                  <div className="min-w-0 flex-1 pr-2">
-                    <span className="block truncate font-semibold text-ink">
-                      {devInfo.name || t("new_device_label", "Perangkat Baru")} (Server)
-                    </span>
-                    <Mono className="text-micro text-ink-subtle">
-                      {devId.slice(0, 15)}…
-                    </Mono>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      className="h-6 px-2 text-micro"
-                      onClick={() => {
-                        void api
-                          .resolvePendingDevice(devId, "accept", "server", devInfo.name)
-                          .then(() => {
-                            notify("Perangkat diterima di Server", "success")
-                            void refreshStatus()
-                          })
-                      }}
-                    >
-                      Terima
-                    </Button>
-                    <Button
-                      variant="soft"
-                      size="sm"
-                      className="h-6 px-2 text-micro text-danger-ink"
-                      onClick={() => {
-                        void api
-                          .resolvePendingDevice(devId, "reject", "server")
-                          .then(() => {
-                            notify("Permintaan sambungan ditolak", "neutral")
-                            void refreshStatus()
-                          })
-                      }}
-                    >
-                      Tolak
-                    </Button>
-                  </div>
-                </div>
-              ))}
-            </div>
           </Card>
-        )}
-
-        {/* SYNC TASKS (BACKUP FOLDERS) LIST */}
-        <Card className="flex flex-col gap-2.5 p-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="flex items-center gap-1.5 text-label font-semibold text-ink">
-                <Folder className="size-4 text-info" strokeWidth={2.2} />
-                {t("backup_paths", "Backup Paths")} ({displayedTasks.length})
-              </span>
-              {otherServerTasks.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setFilterActiveServerOnly(!filterActiveServerOnly)}
-                  className="rounded-full bg-surface-sunken border border-line px-2 py-0.5 text-micro font-medium text-ink-subtle hover:text-ink hover:border-line-strong transition cursor-pointer"
-                  title={t("filter_active_server_title", "Click to switch server path display filter")}
-                >
-                  {filterActiveServerOnly ? `${t("filter_active_server_badge", "Active Server")} (${activeServerTasks.length})` : `${t("filter_all_servers_badge", "All")} (${tasks.length})`}
-                </button>
-              )}
-            </div>
-            <Button
-              variant="secondary"
-              size="sm"
-              icon={FolderPlus}
-              state={creatingTask ? "busy" : "idle"}
-              onClick={handleOpenCreateTask}
-              className="h-6 px-2 text-micro font-medium"
-            >
-              {t("add_path_btn", "+ Add Path")}
-            </Button>
-          </div>
-
-          {/* INLINE MODAL / WIZARD: TAMBAH JALUR BACKUP BARU */}
-          {showCreateTaskModal && (
-            <div className="flex flex-col gap-2.5 rounded-tile border border-info-line bg-surface p-3 text-caption shadow-sm">
-              <div className="flex items-center justify-between border-b border-line pb-1.5">
-                <span className="flex items-center gap-1.5 font-semibold text-ink text-label">
-                  <FolderPlus className="size-4 text-info" />
-                  {t("modal_add_path_title", "Add New Backup Path")}
+        ) : (
+          <>
+            {/* Pending Devices & Pending Folders */}
+            {(activePendingDevices.length > 0 || activePendingFolders.length > 0) && (
+              <Card className="flex flex-col gap-2 border-warning-line bg-warning-soft/40 p-3">
+                <span className="text-micro font-semibold text-warning-ink">
+                  {isId ? "Permintaan Menunggu Persetujuan" : "Pending Approvals"}
                 </span>
-                <button
-                  type="button"
-                  onClick={() => setShowCreateTaskModal(false)}
-                  className="text-micro text-ink-muted hover:text-ink"
-                >
-                  ✕ {t("cancel_modal", "Cancel")}
-                </button>
-              </div>
 
-              {/* Warning if Server API key missing */}
-              {(!apiServerKey.trim() && !srvNode?.online) && (
-                <div className="flex items-start justify-between rounded-card border border-warning-line/80 bg-warning-soft/30 p-2 text-micro text-warning-ink">
-                  <div className="flex items-center gap-1.5">
-                    <CircleAlert className="size-3.5 shrink-0 text-warning" />
-                    <span>REST API Key Server belum terkonfigurasi.</span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowCreateTaskModal(false)
-                      void openApiSetup("server")
-                    }}
-                    className="font-semibold underline hover:text-ink shrink-0 ml-2"
+                {activePendingDevices.map(([devId, info]) => (
+                  <div
+                    key={devId}
+                    className="flex items-center justify-between gap-2 rounded-control border border-line bg-surface p-2"
                   >
-                    Atur Sekarang
-                  </button>
-                </div>
-              )}
-
-              {/* Target Server Selector (Multi-Server Setup) */}
-              {availableServers.length > 0 && (
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between">
-                    <label className="text-micro font-semibold text-ink-subtle">
-                      {t("sync_target_server", "Pilih Server Tujuan:")}
-                    </label>
-                    <span className="text-[10px] text-ink-muted">
-                      {t("sync_target_server_hint", "Folder cadangan akan disinkronkan langsung ke server ini")}
-                    </span>
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-micro font-semibold text-ink">
+                        {info?.name || devId.slice(0, 7)}
+                      </p>
+                      <Mono className="block truncate text-nano text-ink-subtle">
+                        {devId.slice(0, 14)} · {info?.address || ""}
+                      </Mono>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={Check}
+                        onClick={() => void handleResolvePendingDevice(devId, "accept", info?.name)}
+                        className="h-6 px-2 text-nano"
+                      >
+                        {isId ? "Terima" : "Accept"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="soft"
+                        icon={X}
+                        onClick={() => void handleResolvePendingDevice(devId, "reject")}
+                        aria-label={isId ? "Tolak perangkat" : "Dismiss device"}
+                        className="h-6 px-1.5 text-nano"
+                      />
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {availableServers.map((s) => {
-                      const isSelected = (modalTargetServerId || selectedServerId || activeServerId) === s.id
-                      const isActiveGlobal = s.active || activeServerId === s.id
-                      return (
-                        <button
-                          key={s.id}
-                          type="button"
-                          onClick={() => {
-                            setModalTargetServerId(s.id)
-                            setSelectedServerId(s.id)
-                          }}
-                          className={cx(
-                            "flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-caption font-medium transition-all cursor-pointer",
-                            isSelected
-                              ? "border-brand bg-brand/10 text-brand font-semibold shadow-xs"
-                              : "border-line bg-surface hover:border-line-strong text-ink-subtle"
-                          )}
-                        >
-                          <Server className="size-3.5" />
-                          <span>{s.name}</span>
-                          {isActiveGlobal && (
-                            <span className="text-[9px] bg-brand/20 text-brand px-1 py-0.2 rounded font-mono font-medium">
-                              {t("sync_active_server_badge", "Aktif")}
-                            </span>
-                          )}
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
+                ))}
 
-              {/* Folder Laptop (Lokal) with Browse Button */}
-              <div className="flex flex-col gap-1">
-                <label className="text-micro font-semibold text-ink-subtle">
-                  {t("laptop_local_folder", "Folder Laptop (Lokal):")}
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="text"
-                    value={newTaskPath}
-                    onChange={(e) => {
-                      const p = e.target.value
-                      setNewTaskPath(p)
-                      const parts = p.split(/[\\/]/).filter(Boolean)
-                      const name = parts.length > 0 ? parts[parts.length - 1] : ""
-                      if (name && (!newTaskLabel || newTaskLabel === "")) {
-                        setNewTaskLabel(name)
-                      }
-                      if (name && (!newTaskServerPath || newTaskServerPath.startsWith("/DATA/Backups/"))) {
-                        setNewTaskServerPath(`/DATA/Backups/${name}`)
-                      }
-                    }}
-                    placeholder="Contoh: C:\BackupData atau C:\Users\NamaUser\Documents"
-                    className="flex-1 rounded-control border border-line bg-surface-sunken px-2 py-1 text-micro font-mono text-ink outline-none focus:border-info"
-                  />
+                {activePendingFolders.map((pf) => (
+                  <div
+                    key={`${pf.folderId}-${pf.deviceId}`}
+                    data-testid={`st-pending-folder-${pf.folderId}`}
+                    className="flex items-center justify-between gap-2 rounded-control border border-line bg-surface p-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-micro font-semibold text-ink">
+                        {pf.label}
+                      </p>
+                      <p className="truncate text-nano text-ink-subtle">
+                        {isId ? "Dari" : "From"}: {pf.deviceName} · <Mono>{pf.folderId}</Mono>
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => setAcceptFolderTarget(pf)}
+                        className="h-6 px-2 text-nano"
+                      >
+                        {isId ? "Pilih Lokasi" : "Choose Path"}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="soft"
+                        icon={X}
+                        onClick={() =>
+                          void api.dismissSyncthingPendingFolder?.(pf.folderId, pf.deviceId, nodeTab)
+                            .then(() => refreshStatus())
+                            .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                        }
+                        aria-label={isId ? "Tolak folder" : "Dismiss folder"}
+                        className="h-6 px-1.5 text-nano"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </Card>
+            )}
+
+            {/* Folders List */}
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-micro font-semibold text-ink-muted">
+                  {isId ? "Folder Sinkronisasi" : "Sync Folders"} ({activeFolders.length})
+                </span>
+                <div className="flex items-center gap-1">
                   <Button
-                    variant="soft"
                     size="sm"
-                    icon={Folder}
-                    state={pickingFolder ? "busy" : "idle"}
-                    onClick={handlePickFolder}
-                    className="h-6 shrink-0 px-2 text-micro"
-                    title="Pilih folder melalui Windows Explorer"
+                    variant="soft"
+                    icon={RefreshCw}
+                    state={globalBusy ? "busy" : "idle"}
+                    onClick={() => void handleRescanAll()}
+                    className="h-6 px-2 text-nano"
                   >
-                    Pilih...
+                    {isId ? "Pindai Semua" : "Rescan All"}
                   </Button>
                 </div>
               </div>
 
-              {/* Nama Jalur & Server Target Path */}
-              <div className="grid grid-cols-2 gap-2">
-                <div>
-                  <label className="block text-micro font-semibold text-ink-subtle mb-0.5">
-                    {t("backup_label_field", "Path Label (Name):")}
-                  </label>
-                  <input
-                    type="text"
-                    value={newTaskLabel}
-                    onChange={(e) => {
-                      const val = e.target.value
-                      setNewTaskLabel(val)
-                      if (!newTaskServerPath || newTaskServerPath.startsWith("/DATA/Backups/")) {
-                        setNewTaskServerPath(`/DATA/Backups/${val}`)
-                      }
+              {activeFolders.length === 0 ? (
+                <Card className="flex flex-col items-center gap-2 p-4 text-center">
+                  <p className="text-micro font-medium text-ink">
+                    {isId ? "Belum ada folder sinkronisasi di node ini." : "No sync folders on this node yet."}
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={Plus}
+                    onClick={() => setCreateOpen(true)}
+                  >
+                    {isId ? "Tambah Folder Baru" : "Add Sync Folder"}
+                  </Button>
+                </Card>
+              ) : (
+                activeFolders.map((folder) => (
+                  <SyncthingFolderCard
+                    key={folder.id}
+                    folder={folder}
+                    nodeTab={nodeTab}
+                    isId={isId}
+                    busy={rescanBusyId === folder.id}
+                    onOpenFolder={
+                      nodeTab === "local" && folder.path
+                        ? () => void api.openSyncFolder(folder.path || "").catch((e) => notify(errorText(e), "danger"))
+                        : undefined
+                    }
+                    onRescan={() => {
+                      setRescanBusyId(folder.id)
+                      void api.rescanSyncthingTask(folder.id)
+                        .then(() => notify(isId ? "Memindai ulang folder." : "Rescanning folder.", "info"))
+                        .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                        .finally(() => setRescanBusyId(null))
                     }}
-                    placeholder="Contoh: Dokumen Kerja"
-                    className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-micro text-ink outline-none focus:border-info"
-                  />
-                </div>
-                <div>
-                  <label className="block text-micro font-semibold text-ink-subtle mb-0.5">
-                    Lokasi di Server:
-                  </label>
-                  <input
-                    type="text"
-                    value={newTaskServerPath}
-                    onChange={(e) => setNewTaskServerPath(e.target.value)}
-                    placeholder="/DATA/Backups/..."
-                    className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-micro font-mono text-ink outline-none focus:border-info"
-                  />
-                </div>
-              </div>
-
-              {/* Mode Sinkronisasi */}
-              <div className="flex flex-col gap-1">
-                <label className="text-micro font-semibold text-ink-subtle">
-                  Mode Sinkronisasi:
-                </label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setNewSyncMode("sendonly")}
-                    className={`flex flex-col gap-0.5 rounded-tile border p-2 text-left transition-all ${
-                      newSyncMode === "sendonly"
-                        ? "border-info bg-info-soft/40 text-ink"
-                        : "border-line bg-surface-sunken text-ink-muted hover:border-line-strong"
-                    }`}
-                  >
-                    <span className="text-caption font-semibold flex items-center gap-1">
-                      <Upload className="size-3 text-info" />
-                      Mirroring (Send Only)
-                    </span>
-                    <span className="text-nano text-ink-subtle">
-                      {t("mode_mirror_desc", "Send backup from Laptop to Server (safe one-way)")}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setNewSyncMode("sendreceive")}
-                    className={`flex flex-col gap-0.5 rounded-tile border p-2 text-left transition-all ${
-                      newSyncMode === "sendreceive"
-                        ? "border-success bg-success-soft/40 text-ink"
-                        : "border-line bg-surface-sunken text-ink-muted hover:border-line-strong"
-                    }`}
-                  >
-                    <span className="text-caption font-semibold flex items-center gap-1">
-                      <ArrowUpDown className="size-3 text-success" />
-                      {t("mode_twoway", "2-Way (Sync)")}
-                    </span>
-                    <span className="text-nano text-ink-subtle">
-                      {t("mode_twoway_desc", "Send & receive file changes bidirectionally")}
-                    </span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Action Buttons */}
-              <div className="flex items-center justify-end gap-1.5 pt-1 border-t border-line">
-                <Button
-                  variant="soft"
-                  size="sm"
-                  onClick={() => setShowCreateTaskModal(false)}
-                  className="h-6 px-2 text-micro"
-                >
-                  {t("cancel_modal", "Cancel")}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={FolderPlus}
-                  state={creatingTask ? "busy" : "idle"}
-                  onClick={handleConfirmCreateTask}
-                  className="h-6 px-2.5 text-micro font-medium"
-                >
-                  {t("create_path_btn", "+ Create Backup Path")}
-                </Button>
-              </div>
-            </div>
-          )}
-
-          {displayedTasks.length === 0 ? (
-            <div className="rounded-tile border border-dashed border-line p-3 text-center text-caption text-ink-subtle">
-              <p>{t("empty_backup_tasks_title", "No folder backup paths configured.")}</p>
-              <p className="text-micro text-ink-faint mt-0.5">
-                {t("empty_backup_tasks_desc", "Click '+ Add Path' to select a folder on Laptop and link it automatically to Server.")}
-              </p>
-            </div>
-          ) : (
-            <div className="flex flex-col gap-2">
-              {displayedTasks.map((task) => {
-                const isMirror = task.type === "sendonly"
-                const modeLabel = isMirror ? t("mode_mirror", "Mirroring (Send Only)") : t("mode_twoway", "2-Way (Sync)")
-                return (
-                  <div
-                    key={task.id}
-                    className="flex flex-col gap-1.5 rounded-tile border border-line bg-surface-sunken p-2.5 transition-colors hover:border-line-strong"
-                  >
-                    {/* Title & Mode */}
-                    <div className="flex items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1.5 min-w-0 flex-1 truncate">
-                        <span className="truncate text-caption font-semibold text-ink" title={task.label}>
-                          {task.label}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <Chip size="sm" tone={isMirror ? "info" : "success"}>
-                          {modeLabel}
-                        </Chip>
-                        <Chip size="sm" tone={task.paused ? "warning" : "neutral"}>
-                          {task.paused ? "Jeda" : `${task.completion}%`}
-                        </Chip>
-                      </div>
-                    </div>
-
-                    {/* Path mapping */}
-                    <div className="text-nano text-ink-muted">
-                      <div className="truncate" title={task.localPath}>
-                        💻 {task.localPath}
-                      </div>
-                      <div className="truncate text-ink-faint" title={task.serverPath || "/DATA/Backups"}>
-                        🖥️ {task.serverPath || "/DATA/Backups"}
-                      </div>
-                    </div>
-
-                    {/* Task Actions */}
-                    <div className="flex items-center justify-between gap-1.5 border-t border-line/60 pt-1.5">
-                      <div className="min-w-0 flex items-center">
-                        {task.targetServerName && (
-                          <span
-                            className={cx(
-                              "truncate rounded px-1.5 py-0.5 text-micro font-medium",
-                              task.isActiveServer ? "bg-info-soft text-info" : "bg-neutral-soft text-ink-muted",
-                            )}
-                            title={task.targetServerName}
-                          >
-                            🎯 {task.targetServerName}
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1 shrink-0">
-                        <button
-                        type="button"
-                        onClick={() => {
-                          void api
-                            .openTaskFolder(task.localPath)
-                            .then((res) => {
-                              if (!res.success) notify("Folder tidak ditemukan", "warning")
-                            })
-                            .catch((e) => notify(errorText(e), "danger"))
-                        }}
-                        className="inline-flex size-6 items-center justify-center rounded-control text-ink-muted hover:bg-surface hover:text-ink cursor-pointer"
-                        title={t("open_in_file_explorer", "Open in File Explorer")}
-                      >
-                        <Folder className="size-3.5" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void api
-                            .rescanTask(task.id)
-                            .then(() => notify(`Pemindaian ulang '${task.label}' dimulai`, "info"))
-                            .catch((e) => notify(errorText(e), "danger"))
-                        }}
-                        className="inline-flex size-6 items-center justify-center rounded-control text-ink-muted hover:bg-surface hover:text-ink cursor-pointer"
-                        title={t("rescan_folder_title", "Pindai Ulang Folder")}
-                      >
-                        <RefreshCw className="size-3.5" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void api
-                            .setTaskPaused(task.id, !task.paused)
+                    onTogglePause={() => {
+                      const nextPaused = !folder.paused
+                      void api.updateSyncthingFolder?.({
+                        target: nodeTab,
+                        folder_id: folder.id,
+                        paused: nextPaused,
+                      })
+                        .then(() => {
+                          notify(
+                            nextPaused
+                              ? (isId ? "Folder dijeda." : "Folder paused.")
+                              : (isId ? "Folder dilanjutkan." : "Folder resumed."),
+                            "neutral",
+                          )
+                          return refreshStatus()
+                        })
+                        .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                    }}
+                    onEdit={() => setEditFolder(folder)}
+                    onRemove={() =>
+                      setConfirmState({
+                        open: true,
+                        title: isId ? "Hapus folder sinkronisasi?" : "Remove sync folder?",
+                        description: isId
+                          ? `Folder "${folder.label || folder.id}" akan dihapus dari Syncthing. Berkas lokal di disk tidak akan dihapus.`
+                          : `Folder "${folder.label || folder.id}" will be removed from Syncthing. Local files on disk will not be deleted.`,
+                        confirmLabel: isId ? "Hapus" : "Remove",
+                        onConfirm: () => {
+                          setConfirmState(null)
+                          void api.deleteSyncthingTask(folder.id, nodeTab)
                             .then(() => {
-                              notify(
-                                task.paused
-                                  ? `'${task.label}' dilanjutkan`
-                                  : `'${task.label}' dijeda`,
-                                "neutral",
-                              )
-                              void refreshStatus()
+                              notify(isId ? "Folder dihapus dari Syncthing." : "Folder removed from Syncthing.", "neutral")
+                              return refreshStatus()
                             })
-                            .catch((e) => notify(errorText(e), "danger"))
-                        }}
-                        className="inline-flex size-6 items-center justify-center rounded-control text-ink-muted hover:bg-surface hover:text-ink cursor-pointer"
-                        title={task.paused ? "Lanjutkan Sinkronisasi" : "Jeda Sinkronisasi"}
-                      >
-                        {task.paused ? <Play className="size-3.5 text-success" /> : <Pause className="size-3.5" />}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (window.confirm(`Hapus jalur backup '${task.label}' dari Syncthing?`)) {
-                            void api
-                              .deleteSyncTask(task.id)
-                              .then(() => {
-                                notify(`Jalur '${task.label}' dihapus`, "neutral")
-                                void refreshStatus()
-                              })
-                              .catch((e) => notify(errorText(e), "danger"))
-                          }
-                        }}
-                        className="inline-flex size-6 items-center justify-center rounded-control text-ink-muted hover:bg-danger-soft hover:text-danger-ink cursor-pointer"
-                        title={t("delete_backup_path_title", "Delete Backup Path")}
-                      >
-                        <Trash2 className="size-3.5" />
-                      </button>
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
+                            .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                        },
+                      })
+                    }
+                    onOverride={() =>
+                      void api.overrideSyncthingFolder?.(folder.id, nodeTab)
+                        .then(() => {
+                          notify(isId ? "Perubahan lokal dikirim untuk menimpa remote." : "Local state sent to override remote.", "info")
+                          return refreshStatus()
+                        })
+                        .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                    }
+                    onRevert={() =>
+                      void api.revertSyncthingFolder?.(folder.id, nodeTab)
+                        .then(() => {
+                          notify(isId ? "Perubahan lokal dikembalikan sesuai remote." : "Local changes reverted.", "info")
+                          return refreshStatus()
+                        })
+                        .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                    }
+                  />
+                ))
+              )}
             </div>
-          )}
-        </Card>
 
-        {/* DEVICE MANAGEMENT & COPY ID CARD */}
-        <Card className="flex flex-col gap-2 p-3">
-          <div className="flex items-center justify-between">
-            <span className="text-label font-semibold text-ink">{t("connected_devices_title", "Perangkat Terhubung")}</span>
-            <button
-              type="button"
-              onClick={() => setShowAddDevice(!showAddDevice)}
-              className="inline-flex items-center gap-1 text-micro text-info font-medium hover:underline"
-            >
-              <Plus className="size-3" />
-              {showAddDevice ? t("close_form_btn", "Tutup Form") : t("add_device_btn", "Tambah Perangkat")}
-            </button>
-          </div>
-
-          {/* Form Tambah Perangkat Baru */}
-          {showAddDevice && (
-            <div className="flex flex-col gap-2 rounded-tile border border-info-line/60 bg-info-soft/20 p-2.5 text-caption">
-              <div>
-                <label className="block text-micro font-semibold text-ink-subtle mb-0.5">
-                  Device ID Syncthing:
-                </label>
-                <input
-                  type="text"
-                  placeholder="Contoh: AAAAAAA-BBBBBBB-CCCCCC..."
-                  value={newDevId}
-                  onChange={(e) => setNewDevId(e.target.value)}
-                  className="w-full rounded-control border border-line bg-surface px-2 py-1 text-micro font-mono text-ink outline-none focus:border-info"
-                />
-              </div>
-              <div>
-                <label className="block text-micro font-semibold text-ink-subtle mb-0.5">
-                  {t("device_name_optional", "Nama Perangkat (Opsional):")}
-                </label>
-                <input
-                  type="text"
-                  placeholder="Contoh: HP Android / Laptop Kantor"
-                  value={newDevName}
-                  onChange={(e) => setNewDevName(e.target.value)}
-                  className="w-full rounded-control border border-line bg-surface px-2 py-1 text-micro text-ink outline-none focus:border-info"
-                />
-              </div>
-              <div className="flex justify-end gap-1.5 pt-1">
+            {/* Paired Devices List */}
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center justify-between px-0.5">
+                <span className="text-micro font-semibold text-ink-muted">
+                  {isId ? "Perangkat Terhubung" : "Connected Devices"} ({activeDevices.length})
+                </span>
                 <Button
+                  size="sm"
                   variant="soft"
-                  size="sm"
-                  onClick={() => setShowAddDevice(false)}
-                  className="h-6 px-2 text-micro"
+                  icon={UserPlus}
+                  onClick={() => setAddDevOpen(true)}
+                  className="h-6 px-2 text-nano"
                 >
-                  {t("cancel_modal", "Cancel")}
-                </Button>
-                <Button
-                  variant="primary"
-                  size="sm"
-                  state={isAddingDev ? "busy" : "idle"}
-                  onClick={handleAddDeviceSubmit}
-                  className="h-6 px-2.5 text-micro"
-                >
-                  {t("save_device_btn", "Simpan Perangkat")}
+                  {isId ? "Tambah" : "Add"}
                 </Button>
               </div>
-            </div>
-          )}
 
-          {/* Segmented Tab Laptop / Server */}
-          <div className="flex items-center gap-1 rounded-lg border border-line bg-surface-sunken p-0.5 text-micro">
-            <button
-              type="button"
-              onClick={() => setDeviceTab("local")}
-              className={cx(
-                "flex-1 rounded-md py-1 px-2 font-medium transition-colors text-center",
-                deviceTab === "local"
-                  ? "bg-surface text-ink font-semibold shadow-xs"
-                  : "text-ink-subtle hover:text-ink"
-              )}
-            >
-              Laptop ({locDevices.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeviceTab("server")}
-              className={cx(
-                "flex-1 rounded-md py-1 px-2 font-medium transition-colors text-center",
-                deviceTab === "server"
-                  ? "bg-surface text-ink font-semibold shadow-xs"
-                  : "text-ink-subtle hover:text-ink"
-              )}
-            >
-              Server ({srvDevices.length})
-            </button>
-          </div>
-
-          {/* Device Items List */}
-          {activeDevices.length === 0 ? (
-            <div className="py-2.5 text-center text-micro text-ink-muted">
-              Belum ada perangkat terdaftar di {deviceTab === "local" ? "Laptop" : "Server"}.
-            </div>
-          ) : (
-            <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto pr-0.5">
-              {activeDevices.map((d) => {
-                const isSelf = d.is_self || (deviceTab === "local" ? d.deviceID === locId : d.deviceID === srvId)
-                const isConnected = Boolean(d.connected)
-                const isPaused = Boolean(d.paused)
-                const isBusy = deviceActionBusy === d.deviceID
-                const shortId = d.deviceID ? `${d.deviceID.slice(0, 7)}…${d.deviceID.slice(-5)}` : "—"
-
-                return (
-                  <div
-                    key={d.deviceID}
-                    className="flex items-center justify-between gap-2 rounded-tile border border-line bg-surface-sunken/60 p-2 text-caption"
-                  >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      <div
-                        className={cx(
-                          "flex size-7 shrink-0 items-center justify-center rounded-control",
-                          isConnected
-                            ? "bg-success-soft text-success-ink"
-                            : isPaused
-                              ? "bg-warning-soft text-warning-ink"
-                              : "bg-neutral-soft text-ink-subtle"
-                        )}
-                      >
-                        {deviceTab === "local" ? (
-                          isSelf ? <Laptop className="size-3.5" /> : <Server className="size-3.5" />
-                        ) : (
-                          isSelf ? <Server className="size-3.5" /> : <Laptop className="size-3.5" />
-                        )}
-                      </div>
-
-                      <div className="flex flex-col min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <span className="font-semibold text-ink text-micro truncate" title={d.name || d.deviceID}>
-                            {d.name || shortId}
-                          </span>
-
-                          {isSelf && (
-                            <span className="rounded bg-primary-soft/80 px-1 py-0.2 text-micro font-medium text-primary">
-                              {t("this_device_label", "Perangkat Ini")}
+              {activeDevices.length === 0 ? (
+                <Card className="p-3 text-center text-micro text-ink-subtle">
+                  {isId ? "Belum ada perangkat lain yang dipasangkan." : "No remote devices paired yet."}
+                </Card>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {activeDevices.map((dev) => (
+                    <Card key={dev.deviceID} className="flex flex-col gap-2 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={cx(
+                                "size-2 shrink-0 rounded-full",
+                                dev.connected ? "bg-success" : "bg-ink-faint",
+                              )}
+                              aria-hidden="true"
+                            />
+                            <span className="truncate text-label font-semibold text-ink">
+                              {dev.name || dev.deviceID.slice(0, 7)}
                             </span>
-                          )}
-
-                          {!isSelf && isConnected && (
-                            <span className="inline-flex items-center gap-1 rounded bg-success-soft px-1 py-0.2 text-micro font-medium text-success-ink">
-                              <span className="size-1.5 rounded-full bg-success" />
-                              Terhubung
-                            </span>
-                          )}
-
-                          {!isSelf && !isConnected && isPaused && (
-                            <span className="inline-flex items-center gap-1 rounded bg-warning-soft px-1 py-0.2 text-micro font-medium text-warning-ink">
-                              <span className="size-1.5 rounded-full bg-warning" />
-                              Dijeda
-                            </span>
-                          )}
-
-                          {!isSelf && !isConnected && !isPaused && (
-                            <span className="inline-flex items-center gap-1 rounded bg-neutral-soft px-1 py-0.2 text-micro font-medium text-ink-muted">
-                              <span className="size-1.5 rounded-full bg-ink-subtle" />
-                              Terputus
-                            </span>
-                          )}
+                          </div>
+                          <Mono className="block truncate text-nano text-ink-subtle">
+                            {dev.deviceID.slice(0, 14)} {dev.address ? `· ${dev.address}` : ""}
+                          </Mono>
                         </div>
-
-                        <div className="flex items-center gap-1.5 text-[11px] text-ink-subtle">
-                          <span className="font-mono text-micro text-ink-muted">{shortId}</span>
-                          {d.address && (
-                            <>
-                              <span className="text-line-strong">·</span>
-                              <span className="truncate max-w-[130px]" title={d.address}>
-                                {d.address}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => copyText(d.deviceID, "Device ID")}
-                        className="inline-flex size-6 items-center justify-center rounded-control text-ink-muted hover:bg-surface hover:text-ink"
-                        title="Salin Device ID Lengkap"
-                      >
-                        {copiedId === d.deviceID ? <Check className="size-3 text-success" /> : <Copy className="size-3" />}
-                      </button>
-
-                      {!isSelf && (
-                        <>
+                        <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
-                            disabled={isBusy}
-                            onClick={() => handleTogglePauseDevice(d.deviceID, isPaused)}
-                            className="inline-flex size-6 items-center justify-center rounded-control text-ink-muted hover:bg-surface hover:text-ink"
-                            title={isPaused ? "Lanjutkan Sinkronisasi" : "Jeda Sinkronisasi"}
+                            onClick={() => copyText(dev.deviceID, dev.name || "Device ID")}
+                            aria-label={isId ? `Salin ID ${dev.name}` : `Copy ID for ${dev.name}`}
+                            className="cursor-pointer rounded-control p-1 text-ink-subtle hover:bg-surface-sunken hover:text-ink"
                           >
-                            {isPaused ? <Play className="size-3 text-success" /> : <Pause className="size-3" />}
+                            <Copy className="size-3.5" aria-hidden="true" />
                           </button>
                           <button
                             type="button"
-                            disabled={isBusy}
-                            onClick={() => handleRemoveDevice(d.deviceID, d.name)}
-                            className="inline-flex size-6 items-center justify-center rounded-control text-ink-muted hover:bg-danger-soft hover:text-danger-ink"
-                            title={t("delete_device_title", "Hapus Perangkat")}
+                            onClick={() =>
+                              setConfirmState({
+                                open: true,
+                                title: isId ? "Hapus perangkat?" : "Remove device?",
+                                description: isId
+                                  ? `Perangkat "${dev.name || dev.deviceID.slice(0, 7)}" akan diputuskan dari node ini.`
+                                  : `Device "${dev.name || dev.deviceID.slice(0, 7)}" will be disconnected from this node.`,
+                                confirmLabel: isId ? "Hapus" : "Remove",
+                                onConfirm: () => {
+                                  setConfirmState(null)
+                                  void api.removeSyncthingDevice(dev.deviceID, nodeTab)
+                                    .then(() => {
+                                      notify(isId ? "Perangkat dihapus." : "Device removed.", "neutral")
+                                      return refreshStatus()
+                                    })
+                                    .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                                },
+                              })
+                            }
+                            aria-label={isId ? `Hapus perangkat ${dev.name}` : `Remove device ${dev.name}`}
+                            className="cursor-pointer rounded-control p-1 text-danger-ink hover:bg-danger-soft"
                           >
-                            <Trash2 className="size-3" />
+                            <Trash2 className="size-3.5" aria-hidden="true" />
                           </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+                        <span className="text-nano text-ink-subtle">
+                          {isId ? "Terima folder otomatis (Auto-Accept)" : "Auto-accept shared folders"}
+                        </span>
+                        <Toggle
+                          label={`Auto-accept folders for ${dev.name || dev.deviceID}`}
+                          checked={Boolean(dev.autoAcceptFolders)}
+                          onChange={(next) => {
+                            void api.setSyncthingDeviceAutoAccept?.(dev.deviceID, next, nodeTab)
+                              .then(() => {
+                                notify(
+                                  next
+                                    ? (isId ? "Auto-accept diaktifkan untuk perangkat ini." : "Auto-accept enabled for this device.")
+                                    : (isId ? "Auto-accept dimatikan untuk perangkat ini." : "Auto-accept disabled for this device."),
+                                  "neutral",
+                                )
+                                return refreshStatus()
+                              })
+                              .catch((e) => notify(errorText(e, settings?.language), "danger"))
+                          }}
+                        />
+                      </div>
+                    </Card>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-
-          {/* Device ID Actions */}
-          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 border-t border-line pt-2">
-            <TextAction
-              icon={copiedId === locId ? Check : Copy}
-              tone={copiedId === locId ? "success" : "info"}
-              onClick={() => copyText(locId, "Device ID Laptop")}
-            >
-              {copiedId === locId ? "Tersalin" : "Salin ID Laptop"}
-            </TextAction>
-
-            {srvId && (
-              <TextAction
-                icon={copiedId === srvId ? Check : Copy}
-                tone={copiedId === srvId ? "success" : "info"}
-                onClick={() => copyText(srvId, "Device ID Server")}
-              >
-                {copiedId === srvId ? "Tersalin" : "Salin ID Server"}
-              </TextAction>
-            )}
-          </div>
-        </Card>
+          </>
+        )}
       </ViewBody>
 
       <FooterStatus
         showNoticePill={false}
-        title={t("data_sync_footer", "Data Synchronization")}
+        title="Syncthing"
         chips={
           <>
-            <TrayChip tone={daemon?.running ? "success" : "neutral"}>
-              <span>
-                Daemon: <Mono>{daemon?.running ? "8384" : "Off"}</Mono>
-              </span>
+            <TrayChip
+              icon={Pause}
+              title={isId ? "Jeda semua sinkronisasi" : "Pause all sync"}
+              onClick={() => void handlePauseAll(true)}
+            >
+              {isId ? "Jeda" : "Pause"}
             </TrayChip>
-            <TrayChip tone={isPaired ? "success" : "warning"}>
-              {isPaired ? "Pair: Ready" : "Unpaired"}
+            <TrayChip
+              icon={Play}
+              title={isId ? "Lanjutkan semua sinkronisasi" : "Resume all sync"}
+              onClick={() => void handlePauseAll(false)}
+            >
+              {isId ? "Lanjut" : "Resume"}
             </TrayChip>
-            <TrayChip tone={isOnline ? "success" : "neutral"}>
-              <span>
-                Sync: <Mono>{isSyncActive ? `${syncPct}%` : "100%"}</Mono>
-              </span>
+            <TrayChip
+              icon={Settings}
+              title={isId ? "Pengaturan teknis Syncthing" : "Syncthing technical settings"}
+              onClick={() => go("backup_settings")}
+            >
+              {isId ? "Teknis" : "Settings"}
             </TrayChip>
           </>
         }
       />
-      {/* MODERN IN-APP MODAL: SERVER SYNCTHING DUAL-ROUTE */}
-      {apiModal === "server" && (
+
+      {/* QR Code Modal */}
+      <QrDeviceIdModal
+        open={qrOpen}
+        isId={isId}
+        localId={locId}
+        serverId={srvId}
+        onCopy={copyText}
+        onClose={() => setQrOpen(false)}
+      />
+
+      {/* Accept Pending Folder Modal */}
+      <AcceptPendingFolderModal
+        open={Boolean(acceptFolderTarget)}
+        isId={isId}
+        nodeTab={nodeTab}
+        folderId={acceptFolderTarget?.folderId || ""}
+        folderLabel={acceptFolderTarget?.label || ""}
+        deviceId={acceptFolderTarget?.deviceId || ""}
+        onPickLocalFolder={handlePickLocalFolder}
+        onSubmit={async ({ label, path, type }) => {
+          if (!acceptFolderTarget) return
+          const res = await api.acceptSyncthingPendingFolder?.({
+            target: nodeTab,
+            folder_id: acceptFolderTarget.folderId,
+            device_id: acceptFolderTarget.deviceId,
+            label,
+            path,
+            type,
+          })
+          if (res?.success) {
+            notify(isId ? "Folder diterima dan mulai disinkronkan." : "Folder accepted and syncing.", "success")
+            await refreshStatus()
+          } else {
+            notify(res?.error || (isId ? "Gagal menerima folder." : "Failed to accept folder."), "danger")
+          }
+        }}
+        onClose={() => setAcceptFolderTarget(null)}
+      />
+
+      {/* Edit Folder Modal */}
+      <EditFolderModal
+        open={Boolean(editFolder)}
+        isId={isId}
+        folder={editFolder}
+        availableDevices={activeNode?.devices || []}
+        loadIgnores={async (fid) => {
+          const res = await api.getSyncthingFolderIgnores?.(fid, nodeTab)
+          return res?.lines || []
+        }}
+        onSave={async ({ label, type, devices, versioning, ignoreLines }) => {
+          if (!editFolder) return
+          await api.updateSyncthingFolder?.({
+            target: nodeTab,
+            folder_id: editFolder.id,
+            label,
+            type,
+            devices,
+            versioning: versioning as SyncthingVersioningType,
+          })
+          await api.setSyncthingFolderIgnores?.(editFolder.id, ignoreLines, nodeTab)
+          notify(isId ? "Pengaturan folder tersimpan." : "Folder settings saved.", "success")
+          await refreshStatus()
+        }}
+        onClose={() => setEditFolder(null)}
+      />
+
+      {/* In-App Confirm Modal */}
+      <ConfirmActionModal
+        open={Boolean(confirmState?.open)}
+        title={confirmState?.title || ""}
+        description={confirmState?.description || ""}
+        confirmLabel={confirmState?.confirmLabel || (isId ? "Konfirmasi" : "Confirm")}
+        cancelLabel={isId ? "Batal" : "Cancel"}
+        onConfirm={() => confirmState?.onConfirm()}
+        onClose={() => setConfirmState(null)}
+      />
+
+      {/* Create Sync Folder Modal */}
+      {createOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/50 p-3 backdrop-blur-xs motion-safe:animate-fade-in"
-          onClick={() => setApiModal("none")}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="st-create-folder-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={() => setCreateOpen(false)}
         >
           <div
-            className="flex w-full max-w-[340px] max-h-[92vh] flex-col gap-3 rounded-card border border-line bg-surface p-4 shadow-panel overflow-y-auto motion-safe:animate-flyout-in"
+            className="w-full max-w-[330px] rounded-card border border-line bg-surface p-4 shadow-panel"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-line pb-2">
-              <div className="flex items-center gap-2">
-                <div className="flex size-7 items-center justify-center rounded-lg bg-info-soft text-info">
-                  <Server className="size-4" />
-                </div>
-                <div>
-                  <h3 className="text-caption font-bold text-ink">
-                    {t("modal_server_syncthing_title", "Pengaturan Rute Ganda Backup Server")}
-                  </h3>
-                  <p className="text-nano text-ink-subtle">
-                    {apiServerName}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setApiModal("none")}
-                className="rounded p-1 text-ink-subtle hover:bg-surface-sunken hover:text-ink cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* Route Selection Mode */}
-            <div className="flex flex-col gap-1">
-              <label className="text-micro font-semibold text-ink-subtle">
-                {t("syncthing_route_mode", "Mode Pemilihan Rute:")}
-              </label>
-              <div className="grid grid-cols-3 gap-1 rounded-tile border border-line bg-surface-sunken p-1">
-                {(["auto", "lan", "wan"] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    onClick={() => setServerRouteMode(mode)}
-                    className={cx(
-                      "rounded px-2 py-1 text-micro font-semibold transition-all cursor-pointer",
-                      serverRouteMode === mode
-                        ? "bg-surface text-ink shadow-xs"
-                        : "text-ink-subtle hover:text-ink"
-                    )}
-                  >
-                    {mode === "auto"
-                      ? t("syncthing_route_auto", "Otomatis")
-                      : mode === "lan"
-                        ? t("syncthing_route_lan_only", "Hanya LAN")
-                        : t("syncthing_route_wan_only", "Hanya WAN")}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* LAN Configuration Card */}
-            <div className="flex flex-col gap-2 rounded-tile border border-line bg-surface-sunken p-2.5">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1 text-micro font-bold text-ink">
-                  <Network className="size-3 text-info" />
-                  {t("lan_access_route", "LAN Access Route (Local)")}
-                </span>
-                <label className="flex items-center gap-1 text-nano text-ink-muted cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={serverLanHttps}
-                    onChange={(e) => setServerLanHttps(e.target.checked)}
-                    className="size-3 rounded border-line text-info"
-                  />
-                  HTTPS
+            <h3 id="st-create-folder-title" className="text-body font-bold text-ink">
+              {isId ? "Tambah Folder Sinkronisasi" : "Add Sync Folder"}
+            </h3>
+            <div className="mt-3 flex flex-col gap-2.5">
+              <div>
+                <label htmlFor={newPathId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                  {isId ? "Folder Lokal" : "Local Folder"}
                 </label>
-              </div>
-
-              {/* LAN Mode Radio */}
-              <div className="grid grid-cols-2 gap-1">
-                <button
-                  type="button"
-                  onClick={() => setServerLanMode("inherit")}
-                  className={cx(
-                    "rounded border px-1.5 py-1 text-nano font-medium transition cursor-pointer text-center",
-                    serverLanMode === "inherit"
-                      ? "border-info bg-info-soft/40 text-ink"
-                      : "border-line bg-surface text-ink-muted hover:text-ink"
-                  )}
-                >
-                  {t("syncthing_lan_inherit", "Mewarisi IP Server")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setServerLanMode("custom")}
-                  className={cx(
-                    "rounded border px-1.5 py-1 text-nano font-medium transition cursor-pointer text-center",
-                    serverLanMode === "custom"
-                      ? "border-info bg-info-soft/40 text-ink"
-                      : "border-line bg-surface text-ink-muted hover:text-ink"
-                  )}
-                >
-                  {t("syncthing_lan_manual", "IP Manual")}
-                </button>
-              </div>
-
-              {serverLanMode === "custom" && (
-                <div className="flex flex-col gap-0.5">
-                  <label className="text-nano text-ink-subtle">IP / Host LAN:</label>
+                <div className="flex gap-1.5">
                   <input
+                    id={newPathId}
                     type="text"
-                    value={serverLanIp}
-                    onChange={(e) => setServerLanIp(e.target.value)}
-                    placeholder="Contoh: zimaos.local"
-                    className="w-full rounded-control border border-line bg-surface px-2 py-1 text-micro font-mono text-ink outline-none focus:border-info"
+                    value={newPath}
+                    onChange={(e) => setNewPath(e.target.value)}
+                    placeholder="C:/Users/.../Documents"
+                    className="min-w-0 flex-1 rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={FolderOpen}
+                    onClick={() => void handleBrowseCreateFolder()}
+                    aria-label={isId ? "Pilih folder lokal" : "Browse local folder"}
                   />
                 </div>
-              )}
-
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-nano text-ink-subtle">{t("syncthing_lan_port", "Port LAN:")}</label>
-                <input
-                  type="text"
-                  value={serverLanPort}
-                  onChange={(e) => setServerLanPort(e.target.value)}
-                  placeholder="8384"
-                  className="w-20 rounded-control border border-line bg-surface px-2 py-0.5 text-micro font-mono text-ink outline-none focus:border-info text-right"
-                />
               </div>
-            </div>
-
-            {/* WAN Configuration Card */}
-            <div className="flex flex-col gap-2 rounded-tile border border-line bg-surface-sunken p-2.5">
-              <div className="flex items-center justify-between">
-                <span className="flex items-center gap-1 text-micro font-bold text-ink">
-                  <Globe className="size-3 text-info" />
-                  {t("wan_access_route", "WAN Access Route (Remote Subdomain / IP)")}
-                </span>
-                <label className="flex items-center gap-1 text-nano text-ink-muted cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={serverWanHttps}
-                    onChange={(e) => setServerWanHttps(e.target.checked)}
-                    className="size-3 rounded border-line text-info"
-                  />
-                  HTTPS
-                </label>
-              </div>
-
-              <div className="flex flex-col gap-0.5">
-                <label className="text-nano text-ink-subtle">
-                  {t("syncthing_wan_url", "URL atau IP WAN / Subdomain:")}
+              <div>
+                <label htmlFor={newLabelId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                  {isId ? "Nama Folder" : "Folder Label"}
                 </label>
                 <input
+                  id={newLabelId}
                   type="text"
-                  value={serverWanUrl}
-                  onChange={(e) => setServerWanUrl(e.target.value)}
-                  placeholder="Contoh: 192.0.2.10 atau sync.example.com"
-                  className="w-full rounded-control border border-line bg-surface px-2 py-1 text-micro font-mono text-ink outline-none focus:border-info"
+                  value={newLabel}
+                  onChange={(e) => setNewLabel(e.target.value)}
+                  placeholder={isId ? "Dokumen Kerja" : "Work Documents"}
+                  className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
                 />
               </div>
-
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-nano text-ink-subtle">{t("syncthing_wan_port", "Port WAN:")}</label>
+              <div>
+                <label htmlFor={newSrvPathId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                  {isId ? "Jalur Target di Server (Opsional)" : "Server Target Path (Optional)"}
+                </label>
                 <input
+                  id={newSrvPathId}
                   type="text"
-                  value={serverWanPort}
-                  onChange={(e) => setServerWanPort(e.target.value)}
-                  placeholder="8384"
-                  className="w-20 rounded-control border border-line bg-surface px-2 py-0.5 text-micro font-mono text-ink outline-none focus:border-info text-right"
+                  value={newServerPath}
+                  onChange={(e) => setNewServerPath(e.target.value)}
+                  placeholder="/DATA/Backups/Documents"
+                  className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
                 />
               </div>
-            </div>
-
-            {/* Syncthing REST API Key */}
-            <div className="flex flex-col gap-1">
-              <label className="text-micro font-semibold text-ink-subtle">
-                {t("syncthing_api_key", "REST API Key Syncthing:")}
-              </label>
-              <div className="relative flex items-center">
-                <input
-                  type={showPassword ? "text" : "password"}
-                  value={apiServerKey}
-                  onChange={(e) => setApiServerKey(e.target.value)}
-                  placeholder="Tempelkan API Key Syncthing Server..."
-                  className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 pr-7 text-micro font-mono text-ink outline-none focus:border-info"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-1.5 text-ink-muted hover:text-ink cursor-pointer"
+              <div>
+                <label htmlFor={newModeId} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                  {isId ? "Mode Sinkronisasi" : "Sync Mode"}
+                </label>
+                <select
+                  id={newModeId}
+                  value={newMode}
+                  onChange={(e) => setNewMode(e.target.value as "sendreceive" | "sendonly" | "receiveonly")}
+                  className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
                 >
-                  {showPassword ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                </button>
+                  <option value="sendreceive">{isId ? "2 Arah (Kirim & Terima)" : "2-Way (Send & Receive)"}</option>
+                  <option value="sendonly">{isId ? "Kirim Saja (Send Only)" : "Send Only"}</option>
+                  <option value="receiveonly">{isId ? "Terima Saja (Receive Only)" : "Receive Only"}</option>
+                </select>
               </div>
             </div>
-
-            {/* Test Connection Bar */}
-            <div className="flex items-center justify-between gap-2 rounded-tile border border-line bg-surface-sunken px-2.5 py-1.5">
-              <Button
-                variant="soft"
-                size="sm"
-                icon={Radio}
-                state={testStatus === "testing" ? "busy" : "idle"}
-                onClick={handleTestConnection}
-                className="h-6 px-2 text-nano"
-              >
-                {t("syncthing_test_btn", "Uji Koneksi Target")}
-              </Button>
-              <span
-                className={cx(
-                  "truncate text-nano font-medium",
-                  testStatus === "online" && "text-success",
-                  testStatus === "offline" && "text-danger-bright",
-                  testStatus === "testing" && "text-info",
-                  testStatus === "idle" && "text-ink-faint"
-                )}
-              >
-                {testMessage || "Belum diuji"}
-              </span>
-            </div>
-
-            {/* Modal Actions */}
-            <div className="flex items-center justify-end gap-2 border-t border-line pt-2">
-              <Button
-                variant="soft"
-                size="sm"
-                onClick={() => setApiModal("none")}
-                className="h-7 px-3 text-micro"
-              >
-                {t("syncthing_cancel_btn", "Batal")}
+            <div className="mt-4 flex justify-end gap-2">
+              <Button size="sm" variant="secondary" onClick={() => setCreateOpen(false)}>
+                {isId ? "Batal" : "Cancel"}
               </Button>
               <Button
+                size="sm"
                 variant="primary"
-                size="sm"
-                state={savingApiKey ? "busy" : "idle"}
-                onClick={handleSaveServerRoute}
-                className="h-7 px-3.5 text-micro font-semibold"
+                state={creating ? "busy" : "idle"}
+                disabled={!newPath.trim()}
+                onClick={() => void handleCreateFolder()}
               >
-                {t("syncthing_save_btn", "Simpan Konfigurasi")}
+                {isId ? "Simpan" : "Save"}
               </Button>
             </div>
           </div>
         </div>
       )}
 
-      {/* MODERN IN-APP MODAL: LOCAL SYNCTHING CONFIG */}
-      {apiModal === "local" && (
+      {/* Add Device Modal */}
+      {addDevOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/50 p-3 backdrop-blur-xs motion-safe:animate-fade-in"
-          onClick={() => setApiModal("none")}
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="st-add-dev-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={() => setAddDevOpen(false)}
         >
           <div
-            className="flex w-full max-w-[320px] max-h-[92vh] flex-col gap-3 rounded-card border border-line bg-surface p-4 shadow-panel overflow-y-auto motion-safe:animate-flyout-in"
+            className="w-full max-w-[330px] rounded-card border border-line bg-surface p-4 shadow-panel"
             onClick={(e) => e.stopPropagation()}
           >
-            {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-line pb-2">
-              <div className="flex items-center gap-2">
-                <div className="flex size-7 items-center justify-center rounded-lg bg-info-soft text-info">
-                  <Laptop className="size-4" />
-                </div>
-                <div>
-                  <h3 className="text-caption font-bold text-ink">
-                    {t("modal_local_syncthing_title", "Pengaturan Syncthing Lokal (Laptop)")}
-                  </h3>
-                  <p className="text-nano text-ink-subtle">
-                    Klien Sinkronisasi Perangkat Ini
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setApiModal("none")}
-                className="rounded p-1 text-ink-subtle hover:bg-surface-sunken hover:text-ink cursor-pointer"
-              >
-                ✕
-              </button>
-            </div>
-
-            {/* Port Lokal */}
-            <div className="flex items-center justify-between gap-2">
-              <label className="text-micro font-semibold text-ink-subtle">
-                Port Syncthing Lokal:
-              </label>
-              <input
-                type="text"
-                value={apiLocalPort}
-                onChange={(e) => setApiLocalPort(e.target.value)}
-                placeholder="8384"
-                className="w-24 rounded-control border border-line bg-surface-sunken px-2 py-1 text-micro font-mono text-ink outline-none focus:border-info text-right"
-              />
-            </div>
-
-            {/* API Key Lokal */}
-            <div className="flex flex-col gap-1">
-              <label className="text-micro font-semibold text-ink-subtle">
-                {t("syncthing_api_key", "REST API Key Syncthing:")}
-              </label>
-              <div className="relative flex items-center">
+            <h3 id="st-add-dev-title" className="text-body font-bold text-ink">
+              {isId ? "Tambah Perangkat Syncthing" : "Add Syncthing Device"}
+            </h3>
+            <div className="mt-3 flex flex-col gap-2.5">
+              <div>
+                <label htmlFor={newDevIdInput} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                  Device ID
+                </label>
                 <input
-                  type={showPassword ? "text" : "password"}
-                  value={apiLocalKey}
-                  onChange={(e) => setApiLocalKey(e.target.value)}
-                  placeholder="Tempelkan API Key Syncthing Laptop..."
-                  className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 pr-7 text-micro font-mono text-ink outline-none focus:border-info"
+                  id={newDevIdInput}
+                  type="text"
+                  value={newDevId}
+                  onChange={(e) => setNewDevId(e.target.value)}
+                  placeholder="XXXXXXX-XXXXXXX-..."
+                  className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
                 />
-                <button
-                  type="button"
-                  onClick={() => setShowPassword(!showPassword)}
-                  className="absolute right-1.5 text-ink-muted hover:text-ink cursor-pointer"
-                >
-                  {showPassword ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
-                </button>
+              </div>
+              <div>
+                <label htmlFor={newDevNameInput} className="mb-1 block text-nano font-semibold text-ink-subtle">
+                  {isId ? "Nama Perangkat" : "Device Name"}
+                </label>
+                <input
+                  id={newDevNameInput}
+                  type="text"
+                  value={newDevName}
+                  onChange={(e) => setNewDevName(e.target.value)}
+                  placeholder={isId ? "Laptop Kantor" : "Office Laptop"}
+                  className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
+                />
               </div>
             </div>
-
-            {/* Auto Start Checkbox */}
-            <label className="flex items-center gap-2 rounded-tile border border-line bg-surface-sunken p-2 text-micro text-ink cursor-pointer">
-              <input
-                type="checkbox"
-                checked={localAutoStart}
-                onChange={(e) => setLocalAutoStart(e.target.checked)}
-                className="size-3.5 rounded border-line text-info"
-              />
-              <span className="text-nano">
-                {t("syncthing_auto_start", "Jalankan Syncthing otomatis saat MyServer startup")}
-              </span>
-            </label>
-
-            {/* Local Binary Path */}
-            <div className="flex flex-col gap-1">
-              <label className="text-micro font-semibold text-ink-subtle">
-                {t("syncthing_bin_path", "Jalur Binary Syncthing Lokal:")}
-              </label>
-              <input
-                type="text"
-                value={localBinPath}
-                onChange={(e) => setLocalBinPath(e.target.value)}
-                placeholder="Otomatis / syncthing.exe"
-                className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-micro font-mono text-ink outline-none focus:border-info"
-              />
-            </div>
-
-            {/* Modal Actions */}
-            <div className="flex items-center justify-end gap-2 border-t border-line pt-2">
-              <Button
-                variant="soft"
-                size="sm"
-                onClick={() => setApiModal("none")}
-                className="h-7 px-3 text-micro"
-              >
-                {t("syncthing_cancel_btn", "Batal")}
+            <div className="mt-4 flex justify-end gap-2">
+              <Button size="sm" variant="secondary" onClick={() => setAddDevOpen(false)}>
+                {isId ? "Batal" : "Cancel"}
               </Button>
               <Button
-                variant="primary"
                 size="sm"
-                state={savingApiKey ? "busy" : "idle"}
-                onClick={handleSaveLocalConfig}
-                className="h-7 px-3.5 text-micro font-semibold"
+                variant="primary"
+                state={addingDev ? "busy" : "idle"}
+                disabled={!newDevId.trim()}
+                onClick={() => void handleAddDevice()}
               >
-                {t("syncthing_save_btn", "Simpan Konfigurasi")}
+                {isId ? "Tambahkan" : "Add Device"}
               </Button>
             </div>
           </div>

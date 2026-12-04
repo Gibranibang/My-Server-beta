@@ -19,6 +19,7 @@ import { Button, IconBadge, IconButton } from "./ui"
 import type { MiniTrayDragDropDetail, ShareErrorCode, ViewId } from "./types"
 import AppsView from "./views/AppsView"
 import BackupView from "./views/BackupView"
+import SyncthingSettingsView from "./views/SyncthingSettingsView"
 import FilesView from "./views/FilesView"
 import HomeView from "./views/HomeView"
 import PowerView from "./views/PowerView"
@@ -82,6 +83,7 @@ const VIEWS: Record<ViewId, ComponentType<ViewProps>> = {
   home: HomeView,
   files: FilesView,
   backup: BackupView,
+  backup_settings: SyncthingSettingsView,
   apps: AppsView,
   settings: SettingsView,
   power: PowerView,
@@ -99,7 +101,12 @@ function getViewHeader(view: Exclude<ViewId, "home">, t: (k: string, f?: string)
     case "backup":
       return {
         title: t("view_backup_title", "Backup & Sync"),
-        subtitle: t("view_backup_sub", "Atomic Backup & Syncthing Core"),
+        subtitle: t("view_backup_sub", "Syncthing Folders & Devices"),
+      }
+    case "backup_settings":
+      return {
+        title: t("view_backup_settings_title", "Syncthing Settings"),
+        subtitle: t("view_backup_settings_sub", "Daemon · API Keys · Routes · Policy"),
       }
     case "apps":
       return {

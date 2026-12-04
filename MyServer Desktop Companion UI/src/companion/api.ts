@@ -378,6 +378,24 @@ export interface CompanionApi {
 
   removeSyncthingDevice(deviceId: string, target?: "local" | "server" | "both"): Promise<{ success: boolean }>
 
+  setSyncthingDeviceAutoAccept?(deviceId: string, autoAccept: boolean, target?: "local" | "server" | "both"): Promise<{ success: boolean; error?: string }>
+
+  disableAllSyncthingAutoAccept?(target?: "local" | "server" | "both"): Promise<{ success: boolean; updated?: number; error?: string }>
+
+  acceptSyncthingPendingFolder?(payload: { target: "local" | "server"; folder_id: string; device_id: string; label?: string; path: string; type?: string; versioning?: string }): Promise<{ success: boolean; error?: string }>
+
+  dismissSyncthingPendingFolder?(folderId: string, deviceId?: string, target?: "local" | "server"): Promise<{ success: boolean; error?: string }>
+
+  updateSyncthingFolder?(payload: { target: "local" | "server"; folder_id: string; label?: string; path?: string; type?: string; devices?: string[]; paused?: boolean; versioning?: string }): Promise<{ success: boolean; error?: string }>
+
+  getSyncthingFolderIgnores?(folderId: string, target?: "local" | "server"): Promise<{ success: boolean; lines: string[] }>
+
+  setSyncthingFolderIgnores?(folderId: string, lines: string[], target?: "local" | "server"): Promise<{ success: boolean; error?: string }>
+
+  overrideSyncthingFolder?(folderId: string, target?: "local" | "server"): Promise<{ success: boolean; error?: string }>
+
+  revertSyncthingFolder?(folderId: string, target?: "local" | "server"): Promise<{ success: boolean; error?: string }>
+
   setDevicePaused(deviceId: string, paused: boolean, target?: "local" | "server" | "both"): Promise<{ success: boolean }>
 
   resolvePendingDevice(deviceId: string, action: "accept" | "reject", target?: "local" | "server", name?: string): Promise<{ success: boolean }>
@@ -388,7 +406,7 @@ export interface CompanionApi {
 
   executeBackupDialog(targetFile?: string): Promise<{ success: boolean; file?: string; path?: string; cancelled?: boolean; error?: string }>
 
-  executeRestoreDialog(targetFile?: string): Promise<{ success: boolean; rollbackFile?: string; restarting?: boolean; cancelled?: boolean; error?: string }>
+  executeRestoreDialog(targetFile?: string, skipConfirm?: boolean): Promise<{ success: boolean; file?: string; restoredFiles?: number; rollbackFile?: string; rolledBack?: boolean; restarting?: boolean; cancelled?: boolean; error?: string }>
 
   triggerBackendAction?(
     action: "install" | "update",
@@ -514,6 +532,10 @@ export interface UpdateInfo {
 
   currentVersion?: string
 
+  channel?: "stable" | "beta"
+
+  repoSlug?: string
+
   downloadUrl?: string
 
   htmlUrl?: string
@@ -593,6 +615,8 @@ export const DEFAULT_SETTINGS: Settings = {
   theme: "dark",
 
   autoCheckUpdate: true,
+
+  useBetaUpdates: false,
 
   explorerContextMenuEnabled: false,
 
@@ -1520,6 +1544,15 @@ export function createMockApi(): CompanionApi {
     async addSyncthingDevice() { return { success: true } },
 
     async removeSyncthingDevice() { return { success: true } },
+    async setSyncthingDeviceAutoAccept() { return { success: true } },
+    async disableAllSyncthingAutoAccept() { return { success: true, updated: 0 } },
+    async acceptSyncthingPendingFolder() { return { success: true } },
+    async dismissSyncthingPendingFolder() { return { success: true } },
+    async updateSyncthingFolder() { return { success: true } },
+    async getSyncthingFolderIgnores() { return { success: true, lines: [] } },
+    async setSyncthingFolderIgnores() { return { success: true } },
+    async overrideSyncthingFolder() { return { success: true } },
+    async revertSyncthingFolder() { return { success: true } },
 
     async setDevicePaused() { return { success: true } },
 

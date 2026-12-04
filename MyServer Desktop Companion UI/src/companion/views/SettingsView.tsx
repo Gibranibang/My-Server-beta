@@ -2,10 +2,13 @@ import { useId, useState, useEffect } from "react"
 import {
   AppWindow,
   Archive,
+  ArchiveRestore,
   Check,
   ClipboardCopy,
   Download,
+  Eraser,
   ExternalLink,
+  FileArchive,
   FileText,
   Folder,
   FolderOpen,
@@ -28,12 +31,14 @@ import { getCompanionApi, type UpdateInfo } from "../api"
 import { errorText, useAsyncAction, useCompanion, useNotice } from "../store"
 import {
   AccordionSection,
+  ActionRow,
   Button,
   Card,
   Chip,
   Mono,
   Toggle,
   cx,
+  type AsyncState,
 } from "../ui"
 import type { Settings, ServerDetails } from "../types"
 import { ViewBody } from "./shared"
@@ -97,11 +102,14 @@ export default function SettingsView() {
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(() => {
     if (typeof window !== "undefined" && window.location.search.includes("mock_update=1")) {
+      const slug = settings?.useBetaUpdates ? "Gibranibang/My-Server-beta" : "Gibranibang/My-Server-Stable"
       return {
         upToDate: false,
         version: APP_VERSION,
-        htmlUrl: "https://github.com/Gibranibang/My-Server-beta/releases/latest",
-        downloadUrl: "https://github.com/Gibranibang/My-Server-beta/releases/latest"
+        channel: settings?.useBetaUpdates ? "beta" : "stable",
+        repoSlug: slug,
+        htmlUrl: `https://github.com/${slug}/releases/latest`,
+        downloadUrl: `https://github.com/${slug}/releases/latest`
       }
     }
     return null
@@ -109,6 +117,9 @@ export default function SettingsView() {
   const [installingUpdate, setInstallingUpdate] = useState(false)
   const [downloadProgress, setDownloadProgress] = useState("")
   const [zipUpdateState, setZipUpdateState] = useState<"idle" | "busy" | "done">("idle")
+  const [backupState, setBackupState] = useState<AsyncState>("idle")
+  const [restoreState, setRestoreState] = useState<AsyncState>("idle")
+  const [restoreConfirmOpen, setRestoreConfirmOpen] = useState(false)
   const [cacheBusy, setCacheBusy] = useState(false)
   const [copyLogBusy, setCopyLogBusy] = useState(false)
   const [saveLogBusy, setSaveLogBusy] = useState(false)
@@ -121,6 +132,7 @@ export default function SettingsView() {
   const [details, setDetails] = useState<ServerDetails | null>(null)
   const explorerCtxId = useId()
   const explorerHotkeyId = useId()
+  const betaUpdatesId = useId()
   const [contextMenuBusy, setContextMenuBusy] = useState(false)
   const [contextMenuChecked, setContextMenuChecked] = useState(
     Boolean(settings.explorerContextMenuEnabled),
@@ -141,7 +153,9 @@ export default function SettingsView() {
   const t = getTranslation(settings?.language)
   const isId = settings?.language === "id"
   const activeVersion = APP_VERSION
-  const activeChannel = details?.appChannel || APP_CHANNEL
+  const useBetaUpdates = Boolean(settings?.useBetaUpdates)
+  const activeRepoSlug = useBetaUpdates ? "Gibranibang/My-Server-beta" : "Gibranibang/My-Server-Stable"
+  const activeChannel = useBetaUpdates ? t("channel_beta", "Beta") : t("channel_stable", "Stable")
 
   const handleToggleExplorerContextMenu = async (next: boolean) => {
     if (contextMenuBusy) return
@@ -268,7 +282,7 @@ export default function SettingsView() {
           notify(res.error || (isId ? "Gagal mengunduh pembaruan" : "Failed to download update"), "danger")
         }
       } else {
-        const targetUrl = updateInfo.downloadUrl || updateInfo.htmlUrl || "https://github.com/Gibranibang/My-Server-beta/releases/latest"
+        const targetUrl = updateInfo.downloadUrl || updateInfo.htmlUrl || `https://github.com/${activeRepoSlug}/releases/latest`
         await api.openExternalBrowser(targetUrl)
         notify(isId ? "Membuka link unduhan di peramban web..." : "Opening download link in browser...", "info")
       }
@@ -335,6 +349,65 @@ export default function SettingsView() {
       setSaveLogBusy(false)
     }
   }
+
+  const handleRunBackup = async () => {
+    setBackupState("busy")
+    try {
+      const res = await api.executeBackupDialog()
+      if (res && res.cancelled) {
+        setBackupState("idle")
+        return
+      }
+      if (res && res.success) {
+        setBackupState("done")
+        notify(
+          `${t("backup_saved_toast", "Backup saved")} · ${res.file || "MyServer_Backup.zip"}`,
+          "success",
+        )
+        window.setTimeout(() => setBackupState("idle"), 2500)
+      } else {
+        setBackupState("idle")
+        notify(res?.error || t("backup_failed_toast", "Failed to create backup archive."), "danger")
+      }
+    } catch (err) {
+      setBackupState("idle")
+      notify(errorText(err, settings?.language), "danger")
+    }
+  }
+
+  const handleConfirmRestore = async () => {
+    setRestoreConfirmOpen(false)
+    setRestoreState("busy")
+    try {
+      const res = await api.executeRestoreDialog("", true)
+      if (res && res.cancelled) {
+        setRestoreState("idle")
+        return
+      }
+      if (res && res.success) {
+        setRestoreState("done")
+        notify(
+          t("restore_done_toast", "Configuration restored. The application will restart."),
+          "success",
+        )
+      } else {
+        setRestoreState("idle")
+        notify(res?.error || t("restore_failed_toast", "Failed to restore backup archive."), "danger")
+      }
+    } catch (err) {
+      setRestoreState("idle")
+      notify(errorText(err, settings?.language), "danger")
+    }
+  }
+
+  useEffect(() => {
+    if (!restoreConfirmOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setRestoreConfirmOpen(false)
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [restoreConfirmOpen])
 
   const handleCleanCache = async () => {
     setCacheBusy(true)
@@ -439,7 +512,10 @@ export default function SettingsView() {
               <span className="text-ink">
                 v<Mono>{activeVersion}</Mono>
               </span>
-              <span className="rounded-full bg-info-soft px-2 py-0.5 text-micro font-bold text-info-ink">
+              <span className={cx(
+                "rounded-full px-2 py-0.5 text-micro font-bold",
+                useBetaUpdates ? "bg-warning-soft text-warning-ink" : "bg-info-soft text-info-ink",
+              )}>
                 {activeChannel}
               </span>
             </div>
@@ -505,7 +581,7 @@ export default function SettingsView() {
                     icon={ExternalLink}
                     block
                     onClick={() => {
-                      const targetUrl = updateInfo.htmlUrl || updateInfo.downloadUrl || "https://github.com/Gibranibang/My-Server-beta/releases/latest"
+                      const targetUrl = updateInfo.htmlUrl || updateInfo.downloadUrl || `https://github.com/${activeRepoSlug}/releases/latest`
                       api.openExternalBrowser(targetUrl)
                     }}
                     className="h-7 rounded-control text-nano font-medium text-ink-subtle hover:text-ink justify-center"
@@ -557,7 +633,7 @@ export default function SettingsView() {
           {/* Single Unified Auto-Check Update Row */}
           <div className="mt-2.5 flex w-full items-center justify-between gap-2 rounded-control border border-line bg-surface-sunken px-3 py-2 text-left">
             <div className="flex min-w-0 items-center gap-2">
-              <RefreshCw className="size-3.5 shrink-0 text-brand" />
+              <RefreshCw className="size-3.5 shrink-0 text-brand" aria-hidden="true" />
               <div className="min-w-0 flex flex-col">
                 <span className="truncate text-micro font-semibold text-ink">
                   {t("auto_check_update_label", "Check for Updates Automatically")}
@@ -579,6 +655,45 @@ export default function SettingsView() {
                     "neutral",
                   )
                 })
+              }}
+            />
+          </div>
+
+          {/* Beta Update Channel Toggle Row */}
+          <div className="mt-1.5 flex w-full items-center justify-between gap-2 rounded-control border border-line bg-surface-sunken px-3 py-2 text-left">
+            <label htmlFor={betaUpdatesId} className="flex min-w-0 flex-1 cursor-pointer items-center gap-2">
+              <Download className="size-3.5 shrink-0 text-ink-subtle" aria-hidden="true" />
+              <div className="min-w-0 flex flex-col">
+                <span className="flex items-center gap-1.5 text-micro font-semibold text-ink">
+                  <span className="truncate">{t("beta_updates_label", "Receive beta updates")}</span>
+                  {useBetaUpdates && (
+                    <span className="shrink-0 rounded-control bg-warning-soft px-1.5 py-0.5 text-nano font-semibold text-warning-ink">
+                      {t("channel_beta", "Beta")}
+                    </span>
+                  )}
+                </span>
+                <span className="truncate text-nano text-ink-subtle">
+                  {useBetaUpdates
+                    ? t("beta_updates_on", "Subscribed to pre-release builds from the Beta channel.")
+                    : t("beta_updates_off", "Using verified releases from the Stable channel.")}
+                </span>
+              </div>
+            </label>
+            <Toggle
+              id={betaUpdatesId}
+              data-testid="toggle-beta-updates"
+              label={t("beta_updates_label", "Receive beta updates")}
+              checked={useBetaUpdates}
+              onChange={(nextVal) => {
+                setUpdateInfo(null)
+                void setSetting("useBetaUpdates", nextVal).then(() => {
+                  notify(
+                    nextVal
+                      ? t("beta_updates_enabled_toast", "Switched to the Beta update channel.")
+                      : t("beta_updates_disabled_toast", "Switched to the Stable update channel."),
+                    nextVal ? "warning" : "success",
+                  )
+                }).catch((e) => notify(errorText(e, settings?.language), "danger"))
               }}
             />
           </div>
@@ -976,7 +1091,82 @@ export default function SettingsView() {
         </AccordionSection>
 
         {/* ========================================================= */}
-        {/* ACCORDION 4: Diagnostik, Log & Pemeliharaan (Poin 7)     */}
+        {/* ACCORDION 4: Data & Maintenance                           */}
+        {/* ========================================================= */}
+        <AccordionSection
+          title={t("sec_data_maint_title", "Data & Maintenance")}
+          subtitle={t("sec_data_maint_desc", "Configuration backup (.zip) and WebView2 cache")}
+          icon={Archive}
+        >
+          <div className="flex flex-col gap-2.5">
+            <div className="overflow-hidden rounded-tile border border-line bg-surface p-1">
+              <ActionRow
+                icon={FileArchive}
+                tone="success"
+                title={t("backup_config_title", "Backup configuration")}
+                tag=".zip"
+                caption={t("backup_config_caption", "Export settings and server profiles without browser cache")}
+                busyCaption={t("backup_config_busy", "Creating .zip archive...")}
+                doneCaption={t("backup_config_done", "Backup saved (.zip)")}
+                state={backupState}
+                onClick={() => void handleRunBackup()}
+              />
+              <div className="mx-2 h-px bg-line" />
+              <ActionRow
+                icon={ArchiveRestore}
+                tone="warning"
+                title={t("restore_config_title", "Restore configuration")}
+                tag=".zip"
+                caption={t("restore_config_caption", "Import a .zip backup with automatic rollback on error")}
+                busyCaption={t("restore_config_busy", "Validating archive and restoring...")}
+                doneCaption={t("restore_config_done", "Restored · Restarting app")}
+                state={restoreState}
+                onClick={() => setRestoreConfirmOpen(true)}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-tile border border-line bg-surface p-2.5">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <Eraser className="size-4 shrink-0 text-ink-subtle" aria-hidden="true" />
+                <div className="flex min-w-0 flex-col">
+                  <span className="truncate text-micro font-semibold text-ink">
+                    {t("clean_cache_btn")}
+                  </span>
+                  <span className="text-nano text-ink-subtle leading-snug">
+                    {t("clean_cache_desc")}
+                  </span>
+                </div>
+              </div>
+              <Button
+                size="sm"
+                variant="soft"
+                state={cacheBusy ? "busy" : "idle"}
+                busyLabel={isId ? "Membersihkan..." : "Clearing..."}
+                onClick={handleCleanCache}
+                className="h-7 shrink-0 text-micro px-2.5"
+              >
+                {t("clean_cache_btn")}
+              </Button>
+            </div>
+
+            <div className="overflow-hidden rounded-tile border border-line bg-surface">
+              <SettingToggleRow
+                icon={Eraser}
+                label={t("auto_clean_exit_title", "Auto-clean cache on exit")}
+                caption={t(
+                  settings.autoCleanOnExit ? "auto_clean_exit_on" : "auto_clean_exit_off",
+                  settings.autoCleanOnExit
+                    ? "Clears temporary WebView2 cache when closing the app"
+                    : "Keeps browser cache between sessions",
+                )}
+                settingKey="autoCleanOnExit"
+              />
+            </div>
+          </div>
+        </AccordionSection>
+
+        {/* ========================================================= */}
+        {/* ACCORDION 5: Diagnostik & Log                             */}
         {/* ========================================================= */}
         <AccordionSection
           title={t("sec_diag_logs_title")}
@@ -1071,34 +1261,50 @@ export default function SettingsView() {
                 <span className="truncate">{t("open_log_folder")}</span>
               </Button>
             </div>
-
-            {/* Maintenance & Cache Cleanup */}
-            <div className="flex items-center justify-between gap-2 rounded-tile border border-line bg-surface p-2.5">
-              <div className="flex min-w-0 flex-1 items-center gap-2">
-                <Sparkles className="size-4 shrink-0 text-brand" />
-                <div className="flex min-w-0 flex-col">
-                  <span className="truncate text-micro font-semibold text-ink">
-                    {t("clean_cache_btn")}
-                  </span>
-                  <span className="text-nano text-ink-subtle leading-snug">
-                    {t("clean_cache_desc")}
-                  </span>
-                </div>
-              </div>
-              <Button
-                size="sm"
-                variant="soft"
-                state={cacheBusy ? "busy" : "idle"}
-                busyLabel="Membersihkan..."
-                onClick={handleCleanCache}
-                className="h-7 shrink-0 text-micro px-2.5"
-              >
-                {t("clean_cache_btn")}
-              </Button>
-            </div>
           </div>
         </AccordionSection>
       </ViewBody>
+
+      {restoreConfirmOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="restore-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={() => setRestoreConfirmOpen(false)}
+        >
+          <div
+            className="w-full max-w-[320px] rounded-card border border-line bg-surface p-4 shadow-panel"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 id="restore-confirm-title" className="text-body font-bold text-ink">
+              {t("restore_confirm_title", "Restore configuration from .zip?")}
+            </h3>
+            <p className="mt-1.5 text-micro leading-relaxed text-ink-subtle">
+              {t(
+                "restore_confirm_desc",
+                "Current server settings and profiles will be replaced. A rollback copy is saved automatically if restore fails.",
+              )}
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setRestoreConfirmOpen(false)}
+              >
+                {t("cancel", "Cancel")}
+              </Button>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void handleConfirmRestore()}
+              >
+                {t("restore_confirm_action", "Select .zip & Restore")}
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <FooterStatus
         showNoticePill={false}

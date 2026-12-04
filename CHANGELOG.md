@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v4.10.0 - Beta] - 2026-12-04
+- Pemisahan Jalur OTA & Toggle Beta: Desktop mendukung kanal Stable (`Gibranibang/My-Server-Stable`) dan Beta (`Gibranibang/My-Server-beta`), sedangkan OTA Backend diarahkan ke repo mandiri `Gibranibang/My-Server-Backend` (bundled Backend v2.5.0).
+- Perbaikan Backup & Restore `.zip` serta relokasi Data & Pemeliharaan ke Settings dengan rollback otomatis.
+- Perombakan Syncthing Essentials 80/20 (tab Lokal/Server, default `autoAcceptFolders` nonaktif, pending folders path picker, versioning, `.stignore`, QR Device ID) dan pemisahan pengaturan teknis ke tombol `(...)` kartu Backup.
+- Penyatuan identitas perangkat multi-channel (`X-MyServer-Device-Id`, `known_ips`, rich heartbeat) dan SSE handoff (`desktop_open_explorer`, `device_revoked`, `acl_changed`).
+
 ## [v4.9.6 - Beta] - 2026-11-27
 
 - Perbaikan Target Klik File Manager -> Backend File Manager (`myserver_core_service.py`): Memperbaiki `/api/open_file_manager` agar ketika Options diatur ke **Backend File Manager**, klik kartu File Manager membuka URL Backend alih-alih Windows File Explorer.

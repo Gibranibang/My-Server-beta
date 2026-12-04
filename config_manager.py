@@ -18,7 +18,10 @@ if sys.platform == "win32":
     from ctypes import wintypes
 
 SALT_KEY = b'MyServer_ZimaOS_Vault_Salt_2026'
-DEFAULT_GITHUB_REPO = "Gibranibang/My-Server-beta"
+DEFAULT_DESKTOP_STABLE_REPO = "Gibranibang/My-Server-Stable"
+DEFAULT_DESKTOP_BETA_REPO = "Gibranibang/My-Server-beta"
+DEFAULT_BACKEND_GITHUB_REPO = "Gibranibang/My-Server-Backend"
+DEFAULT_GITHUB_REPO = DEFAULT_DESKTOP_STABLE_REPO
 _config_lock = threading.RLock()
 
 if sys.platform == "win32":
@@ -477,7 +480,9 @@ def get_default_config():
         },
         "web_apps": [],
         "first_run_setup": True,
-        "github_repo": DEFAULT_GITHUB_REPO,
+        "github_repo": DEFAULT_DESKTOP_STABLE_REPO,
+        "use_beta_updates": False,
+        "backend_github_repo": DEFAULT_BACKEND_GITHUB_REPO,
         "language": "en",
         "notifications_enabled": True,
         "popup_alerts_enabled": False,
@@ -732,7 +737,15 @@ def migrate_config_schema(cfg):
         modified = True
 
     if not str(cfg.get("github_repo") or "").strip():
-        cfg["github_repo"] = DEFAULT_GITHUB_REPO
+        cfg["github_repo"] = DEFAULT_DESKTOP_STABLE_REPO
+        modified = True
+
+    if "use_beta_updates" not in cfg:
+        cfg["use_beta_updates"] = False
+        modified = True
+
+    if not str(cfg.get("backend_github_repo") or "").strip():
+        cfg["backend_github_repo"] = DEFAULT_BACKEND_GITHUB_REPO
         modified = True
 
     if "first_run_setup" not in cfg or cfg.get("first_run_setup") is None:
@@ -754,6 +767,13 @@ def migrate_config_schema(cfg):
 _config_mem_cache = None
 _dynamic_remote_info_lock = threading.Lock()
 _dynamic_remote_info_cache = {}  # cache_key -> (ts_mono, result_dict_or_none)
+
+
+def invalidate_cache():
+    """Clear in-memory config cache so subsequent reads reload from disk."""
+    global _config_mem_cache
+    with _config_lock:
+        _config_mem_cache = None
 
 
 def _is_native_config_io():

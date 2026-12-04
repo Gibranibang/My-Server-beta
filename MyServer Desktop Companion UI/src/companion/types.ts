@@ -1,4 +1,4 @@
-export type ViewId = "home" | "files" | "backup" | "apps" | "settings" | "power" | "server" | "vm"
+export type ViewId = "home" | "files" | "backup" | "backup_settings" | "apps" | "settings" | "power" | "server" | "vm"
 
 export interface VmAutoRestartSchedule {
   enabled: boolean
@@ -195,6 +195,7 @@ export interface Settings {
   dpapiActive?: boolean
   theme?: "dark" | "light"
   autoCheckUpdate?: boolean
+  useBetaUpdates?: boolean
   firstRunSetup?: boolean
   explorerContextMenuEnabled?: boolean
   explorerHotkeyEnabled?: boolean
@@ -310,6 +311,8 @@ export interface SyncthingSyncMetrics {
   state: string
 }
 
+export type SyncthingVersioningType = "none" | "trashcan" | "simple" | "staggered"
+
 export interface SyncthingDeviceItem {
   deviceID: string
   name: string
@@ -322,6 +325,7 @@ export interface SyncthingDeviceItem {
   address?: string
   client_version?: string
   is_self?: boolean
+  autoAcceptFolders?: boolean
 }
 
 export interface SyncthingPendingDeviceItem {
@@ -329,12 +333,32 @@ export interface SyncthingPendingDeviceItem {
   address?: string
 }
 
+export interface SyncthingNodeFolderItem {
+  id: string
+  label?: string
+  path?: string
+  type?: "sendreceive" | "sendonly" | "receiveonly" | string
+  paused?: boolean
+  state?: string
+  error?: string
+  pullErrors?: number
+  needFiles?: number
+  needBytes?: number
+  inSyncFiles?: number
+  globalFiles?: number
+  receiveOnlyTotalItems?: number
+  percentage?: number
+  devices?: Array<{ deviceID: string }>
+  versioning?: { type?: string; params?: Record<string, string> }
+}
+
 export interface SyncthingNodeStatus {
   online: boolean
   device_id: string
   devices: SyncthingDeviceItem[]
-  folders: any[]
+  folders: SyncthingNodeFolderItem[]
   pending_devices: Record<string, SyncthingPendingDeviceItem>
+  pending_folders?: Record<string, any>
   metrics: SyncthingSyncMetrics
 }
 

@@ -253,18 +253,21 @@ export function Toggle({
   label,
   id,
   disabled,
+  "data-testid": testId,
 }: {
   checked: boolean
   onChange: (next: boolean) => void
   label: string
   id?: string
   disabled?: boolean
+  "data-testid"?: string
 }) {
   return (
     <button
       type="button"
       role="switch"
       id={id}
+      data-testid={testId}
       aria-checked={checked}
       aria-label={label}
       disabled={disabled}

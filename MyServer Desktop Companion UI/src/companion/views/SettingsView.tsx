@@ -15,6 +15,7 @@ import {
   HardDrive,
   Info,
   Languages,
+  LoaderCircle,
   Lock,
   Network,
   PanelTopOpen,
@@ -31,21 +32,74 @@ import { getCompanionApi, type UpdateInfo } from "../api"
 import { errorText, useAsyncAction, useCompanion, useNotice } from "../store"
 import {
   AccordionSection,
-  ActionRow,
   Button,
   Card,
   Chip,
+  IconBadge,
   Mono,
   Toggle,
   cx,
-  type AsyncState,
 } from "../ui"
-import type { Settings, ServerDetails } from "../types"
+import type { Settings, ServerDetails, Tone } from "../types"
 import { ViewBody } from "./shared"
 import { APP_VERSION, APP_CHANNEL } from "../version"
 import { getTranslation, type I18N } from "../i18n"
 
 type TranslationKey = keyof (typeof I18N)["en"]
+type AsyncState = "idle" | "busy" | "done"
+
+function ActionRow({
+  icon: Icon,
+  tone = "neutral",
+  title,
+  tag,
+  caption,
+  busyCaption,
+  doneCaption,
+  state = "idle",
+  onClick,
+}: {
+  icon: LucideIcon
+  tone?: Tone
+  title: string
+  tag?: string
+  caption: string
+  busyCaption?: string
+  doneCaption?: string
+  state?: AsyncState
+  onClick: () => void
+}) {
+  const isBusy = state === "busy"
+  const isDone = state === "done"
+  const subtext = isBusy && busyCaption ? busyCaption : isDone && doneCaption ? doneCaption : caption
+  return (
+    <button
+      type="button"
+      disabled={isBusy}
+      aria-busy={isBusy || undefined}
+      onClick={onClick}
+      className="flex w-full items-center gap-2.5 rounded-control px-2 py-2 text-left transition-colors duration-150 hover:bg-surface-sunken disabled:opacity-60 cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-info/45"
+    >
+      <IconBadge
+        icon={isBusy ? LoaderCircle : isDone ? Check : Icon}
+        tone={isDone ? "success" : tone}
+        size="sm"
+        className={isBusy ? "[&_svg]:animate-spin" : undefined}
+      />
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-1.5">
+          <span className="truncate text-label font-semibold text-ink">{title}</span>
+          {tag && (
+            <span className="shrink-0 rounded-full bg-surface-muted px-1.5 py-0.5 font-mono text-nano font-medium text-ink-subtle">
+              {tag}
+            </span>
+          )}
+        </div>
+        <span className="block truncate text-micro text-ink-subtle">{subtext}</span>
+      </div>
+    </button>
+  )
+}
 
 function SettingToggleRow({
   icon: Icon,

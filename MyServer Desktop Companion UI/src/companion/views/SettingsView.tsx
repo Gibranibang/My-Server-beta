@@ -853,6 +853,42 @@ export default function SettingsView() {
         </AccordionSection>
 
         {/* ========================================================= */}
+        {/* ACCORDION 1.5: Universal Clipboard & Screenshot Sync      */}
+        {/* ========================================================= */}
+        <AccordionSection
+          title={t("sec_clipboard_title", "Universal Clipboard & Screenshot")}
+          subtitle={t("sec_clipboard_desc", "2-way text and screenshot sync between Desktop and Android")}
+          icon={ClipboardCopy}
+        >
+          <div className="divide-y divide-line overflow-hidden rounded-tile border border-line bg-surface">
+            <SettingToggleRow
+              icon={ClipboardCopy}
+              label={t("clip_send_text_label", "Send Text Automatically (Laptop to HP)")}
+              caption={t("clip_send_text_desc", "Push Windows Ctrl+C text automatically to Android")}
+              settingKey="clipboardSendText"
+            />
+            <SettingToggleRow
+              icon={ClipboardCopy}
+              label={t("clip_receive_text_label", "Receive Text Automatically (HP to Laptop)")}
+              caption={t("clip_receive_text_desc", "Write copied Android text into Windows clipboard")}
+              settingKey="clipboardReceiveText"
+            />
+            <SettingToggleRow
+              icon={FileText}
+              label={t("clip_send_image_label", "Send Screenshots Automatically (Laptop to HP)")}
+              caption={t("clip_send_image_desc", "Push Win+Shift+S / PrtScn screenshots to Android")}
+              settingKey="clipboardSendImage"
+            />
+            <SettingToggleRow
+              icon={FileText}
+              label={t("clip_receive_image_label", "Receive Screenshots Automatically (HP to Laptop)")}
+              caption={t("clip_receive_image_desc", "Write incoming Android screenshots into Windows clipboard")}
+              settingKey="clipboardReceiveImage"
+            />
+          </div>
+        </AccordionSection>
+
+        {/* ========================================================= */}
         {/* ACCORDION 2: Tampilan, Bahasa & Keamanan Vault            */}
         {/* ========================================================= */}
         <AccordionSection

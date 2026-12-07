@@ -658,6 +658,14 @@ export const DEFAULT_SETTINGS: Settings = {
 
   useBetaUpdates: false,
 
+  clipboardSendText: true,
+
+  clipboardReceiveText: true,
+
+  clipboardSendImage: true,
+
+  clipboardReceiveImage: true,
+
   explorerContextMenuEnabled: false,
 
   explorerHotkeyEnabled: true,

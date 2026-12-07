@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.3"
+APP_VERSION_NUMBER = "4.11.4"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2427,6 +2427,10 @@ def _build_load_settings_payload() -> dict:
         "autoCleanOnExit": bool(cfg.get("auto_clean_cache", True)),
         "autoCheckUpdate": bool(cfg.get("auto_check_update", True)),
         "useBetaUpdates": bool(cfg.get("use_beta_updates", False)),
+        "clipboardSendText": bool(cfg.get("clipboard_send_text", True)),
+        "clipboardReceiveText": bool(cfg.get("clipboard_receive_text", True)),
+        "clipboardSendImage": bool(cfg.get("clipboard_send_image", True)),
+        "clipboardReceiveImage": bool(cfg.get("clipboard_receive_image", True)),
         "appEntryOpen": str(cfg.get("app_entry_open", "window")),
         "showTraffic": bool(cfg.get("show_traffic", True)),
         "autoOpenMiniTray": bool(cfg.get("auto_open_mini_tray", True)),
@@ -32851,6 +32855,15 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                 if "autoCheckUpdate" in settings:
                     cfg["auto_check_update"] = bool(settings["autoCheckUpdate"])
 
+                if "clipboardSendText" in settings:
+                    cfg["clipboard_send_text"] = bool(settings["clipboardSendText"])
+                if "clipboardReceiveText" in settings:
+                    cfg["clipboard_receive_text"] = bool(settings["clipboardReceiveText"])
+                if "clipboardSendImage" in settings:
+                    cfg["clipboard_send_image"] = bool(settings["clipboardSendImage"])
+                if "clipboardReceiveImage" in settings:
+                    cfg["clipboard_receive_image"] = bool(settings["clipboardReceiveImage"])
+
                 if "useBetaUpdates" in settings:
                     global _latest_github_update_cache
                     want_beta = bool(settings["useBetaUpdates"])
@@ -38861,7 +38874,14 @@ if __name__ == "__main__":
                 urls = _get_backend_url_candidates(cfg, srv=srv) or []
                 url = str(urls[0]).strip().rstrip("/") if urls else ""
                 tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/vms", force_refresh=False) if url else ""
-                return {"backend_url": url, "token": tok or ""}
+                return {
+                    "backend_url": url,
+                    "token": tok or "",
+                    "send_text": bool(cfg.get("clipboard_send_text", True)),
+                    "receive_text": bool(cfg.get("clipboard_receive_text", True)),
+                    "send_image": bool(cfg.get("clipboard_send_image", True)),
+                    "receive_image": bool(cfg.get("clipboard_receive_image", True)),
+                }
             except Exception:
                 return {}
         clipboard_sync_manager.start_clipboard_sync_worker(_get_clip_conn)

@@ -22,6 +22,8 @@ _WATCHER_THREAD = None
 _LAST_CLIP_ID = None
 _LAST_WRITTEN_TEXT = ""
 _LAST_WRITTEN_IMAGE_HASH = ""
+_LAST_WRITTEN_SEQ = 0
+_WORKER_START_TS = int(time.time())
 
 _CF_BITMAP = 2
 _CF_DIB = 8
@@ -69,7 +71,11 @@ def _set_windows_clipboard_text(text: str) -> bool:
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return proc.returncode == 0
+        if proc.returncode == 0:
+            global _LAST_WRITTEN_SEQ
+            _LAST_WRITTEN_SEQ = _get_clipboard_seq_num()
+            return True
+        return False
     except Exception:
         return False
     finally:
@@ -108,7 +114,11 @@ def _set_windows_clipboard_image(image_bytes: bytes) -> bool:
             env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        return proc.returncode == 0
+        if proc.returncode == 0:
+            global _LAST_WRITTEN_SEQ
+            _LAST_WRITTEN_SEQ = _get_clipboard_seq_num()
+            return True
+        return False
     except Exception:
         return False
     finally:
@@ -218,7 +228,7 @@ def _push_image_to_backend(backend_url: str, token: str, png_bytes: bytes) -> bo
         return False
 
 
-def _handle_clipboard_event(backend_url: str, token: str, item: dict) -> None:
+def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict = None) -> None:
     global _LAST_CLIP_ID, _LAST_WRITTEN_TEXT
     if not isinstance(item, dict):
         return
@@ -227,15 +237,27 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict) -> None:
         return
     if str(item.get("device_name") or "").strip().lower() == "desktop":
         return
-    _LAST_CLIP_ID = clip_id
 
+    # Skip stale history items older than worker startup so booting Desktop never overwrites clipboard.
+    if _LAST_CLIP_ID is None:
+        created_at = int(item.get("created_at") or 0)
+        if created_at and created_at < (_WORKER_START_TS - 5):
+            _LAST_CLIP_ID = clip_id
+            return
+
+    _LAST_CLIP_ID = clip_id
+    cfg_conn = conn or {}
     kind = item.get("kind")
     if kind == "text":
+        if not cfg_conn.get("receive_text", True):
+            return
         text = str(item.get("text") or "")
         if text:
             _LAST_WRITTEN_TEXT = text
             _set_windows_clipboard_text(text)
     elif kind == "image":
+        if not cfg_conn.get("receive_image", True):
+            return
         img_url = str(item.get("image_url") or "")
         if img_url:
             full_url = f"{backend_url.rstrip('/')}{img_url}"
@@ -278,7 +300,7 @@ def _poll_latest_loop(get_connection_fn):
                 data = json.loads(resp.read().decode("utf-8", errors="replace"))
             item = _extract_clip_item(data)
             if item:
-                _handle_clipboard_event(backend_url, token, item)
+                _handle_clipboard_event(backend_url, token, item, conn)
         except Exception:
             pass
 
@@ -314,7 +336,7 @@ def _sse_loop(get_connection_fn):
                             payload = json.loads(payload_str)
                             item = _extract_clip_item(payload)
                             if item:
-                                _handle_clipboard_event(backend_url, token, item)
+                                _handle_clipboard_event(backend_url, token, item, conn)
                         except Exception:
                             pass
                         event_type = ""
@@ -332,7 +354,7 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
             continue
         try:
             seq = _get_clipboard_seq_num()
-            if seq != 0 and seq == last_seq:
+            if seq != 0 and (seq == last_seq or seq == _LAST_WRITTEN_SEQ):
                 continue
             last_seq = seq
 
@@ -343,6 +365,8 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
                 continue
 
             if _clipboard_has_format(_CF_UNICODETEXT):
+                if not conn.get("send_text", True):
+                    continue
                 cur = _get_windows_clipboard_text()
                 if cur and cur != last_seen_text and cur != _LAST_WRITTEN_TEXT:
                     last_seen_text = cur
@@ -361,6 +385,8 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
                     with urllib.request.urlopen(req, timeout=8):
                         pass
             elif _clipboard_has_format(_CF_DIB) or _clipboard_has_format(_CF_BITMAP):
+                if not conn.get("send_image", True):
+                    continue
                 png_bytes = _get_windows_clipboard_image_png()
                 if png_bytes:
                     h = hashlib.sha256(png_bytes).hexdigest()

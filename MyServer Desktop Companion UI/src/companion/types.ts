@@ -196,6 +196,10 @@ export interface Settings {
   theme?: "dark" | "light"
   autoCheckUpdate?: boolean
   useBetaUpdates?: boolean
+  clipboardSendText?: boolean
+  clipboardReceiveText?: boolean
+  clipboardSendImage?: boolean
+  clipboardReceiveImage?: boolean
   firstRunSetup?: boolean
   explorerContextMenuEnabled?: boolean
   explorerHotkeyEnabled?: boolean

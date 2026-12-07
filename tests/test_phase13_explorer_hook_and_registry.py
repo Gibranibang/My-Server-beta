@@ -196,7 +196,7 @@ class TestPhase13RegistryAndTabReaderContract(unittest.TestCase):
         import myserver_core_service as core
 
         targets = {row[0]: row for row in core._EXPLORER_CTX_SHELL_TARGETS}
-        self.assertEqual(len(targets), 8)
+        self.assertEqual(len(targets), 9)
         bg_key = r"Software\Classes\Directory\Background\shell\MyServerHttpPaste"
         self.assertIn(bg_key, targets)
         self.assertEqual(targets[bg_key], (bg_key, "Paste via MyServer", "--explorer-paste", "%V"))

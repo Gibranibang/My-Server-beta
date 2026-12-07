@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "4.11.5"
+version = "4.11.6"
 description = "MyServer Companion"
 authors = ["Algitha Project"]
 license = "MIT"

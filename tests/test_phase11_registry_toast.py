@@ -542,6 +542,7 @@ class TestExplorerRegistryAndInstaller(_BaseRegistryToastTestCase):
                 (r"Software\Classes\Directory\shell\MyServerHttpCopy", "Copy via MyServer", "--explorer-copy", "%1"),
                 (r"Software\Classes\Directory\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%1"),
                 (r"Software\Classes\Directory\Background\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%V"),
+                (r"Software\Classes\*\shell\MyServerSendMobile", "Share to Mobile (MyServer)", "--send-mobile", "%1"),
             ]
             for subkey, display_name, flag, arg_placeholder in expected:
                 self.assertEqual(hive.keys[subkey][""][1], display_name)
@@ -702,6 +703,7 @@ class TestExplorerRegistryAndInstaller(_BaseRegistryToastTestCase):
             r"Software\Classes\Directory\shell\MyServerHttpCopy",
             r"Software\Classes\Directory\shell\MyServerHttpPaste",
             r"Software\Classes\Directory\Background\shell\MyServerHttpPaste",
+            r"Software\Classes\*\shell\MyServerSendMobile",
         ):
             self.assertIn(f'Root: HKCU; Subkey: "{subkey}"', iss_text)
             self.assertIn(f'Root: HKCU; Subkey: "{subkey}\\command"', iss_text)
@@ -716,6 +718,7 @@ class TestExplorerRegistryAndInstaller(_BaseRegistryToastTestCase):
         self.assertIn('--explorer-copy ""%1""', iss_text)
         self.assertIn('--explorer-paste ""%1""', iss_text)
         self.assertIn('--explorer-paste ""%V""', iss_text)
+        self.assertIn('--send-mobile ""%1""', iss_text)
 
 
 if __name__ == "__main__":

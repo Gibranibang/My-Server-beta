@@ -921,6 +921,7 @@ pub struct TransferWindowState(std::sync::Mutex<Option<serde_json::Value>>);
 enum ExplorerTransferCliAction {
     Copy(String),
     Paste(String),
+    SendMobile(String),
 }
 
 fn parse_explorer_cli_action(args: &[String]) -> Option<ExplorerTransferCliAction> {
@@ -940,6 +941,13 @@ fn parse_explorer_cli_action(args: &[String]) -> Option<ExplorerTransferCliActio
         if arg == "--explorer-paste" {
             let next = args.get(i + 1).map(|s| s.as_str()).unwrap_or("");
             return sanitize_cli_share_path(next).map(ExplorerTransferCliAction::Paste);
+        }
+        if let Some(val) = arg.strip_prefix("--send-mobile=") {
+            return sanitize_cli_share_path(val).map(ExplorerTransferCliAction::SendMobile);
+        }
+        if arg == "--send-mobile" {
+            let next = args.get(i + 1).map(|s| s.as_str()).unwrap_or("");
+            return sanitize_cli_share_path(next).map(ExplorerTransferCliAction::SendMobile);
         }
         i += 1;
     }
@@ -1020,6 +1028,10 @@ async fn handle_explorer_transfer_cli_action(
         ExplorerTransferCliAction::Paste(path) => (
             "transfer/paste".to_string(),
             serde_json::json!({ "source": "context_menu", "dest_path": path }),
+        ),
+        ExplorerTransferCliAction::SendMobile(path) => (
+            "clipboard/send_file".to_string(),
+            serde_json::json!({ "path": path }),
         ),
     };
 

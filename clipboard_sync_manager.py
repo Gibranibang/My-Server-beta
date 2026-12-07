@@ -35,8 +35,42 @@ _WORKER_START_TS = int(time.time())
 _CF_BITMAP = 2
 _CF_DIB = 8
 _CF_UNICODETEXT = 13
+_CF_DIBV5 = 17
+_CF_PNG_CACHE = None
 _GMEM_MOVEABLE = 0x0002
 _MAX_IMAGE_BYTES = 15 * 1024 * 1024
+
+_IMAGE_EXT_MIME = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+
+
+def _get_png_clipboard_format() -> int:
+    global _CF_PNG_CACHE
+    if sys.platform != "win32":
+        return 0
+    if _CF_PNG_CACHE is None:
+        try:
+            _CF_PNG_CACHE = int(ctypes.windll.user32.RegisterClipboardFormatW("PNG"))
+        except Exception:
+            _CF_PNG_CACHE = 0
+    return _CF_PNG_CACHE
+
+
+def _has_windows_clipboard_image() -> bool:
+    png_fmt = _get_png_clipboard_format()
+    if png_fmt and _clipboard_has_format(png_fmt):
+        return True
+    return (
+        _clipboard_has_format(_CF_DIBV5)
+        or _clipboard_has_format(_CF_DIB)
+        or _clipboard_has_format(_CF_BITMAP)
+    )
 
 
 def _get_clipboard_seq_num() -> int:
@@ -279,11 +313,19 @@ def _get_windows_clipboard_image_png() -> bytes:
         ps_cmd = (
             "Add-Type -AssemblyName System.Windows.Forms; "
             "Add-Type -AssemblyName System.Drawing; "
-            "if ([System.Windows.Forms.Clipboard]::ContainsImage()) { "
-            "$img = [System.Windows.Forms.Clipboard]::GetImage(); "
-            "if ($img -ne $null) { "
-            "$img.Save($env:MYSERVER_CLIP_OUT, [System.Drawing.Imaging.ImageFormat]::Png); "
-            "$img.Dispose() } }"
+            "$saved = $false; "
+            "if ([System.Windows.Forms.Clipboard]::ContainsData('PNG')) { "
+            "  $raw = [System.Windows.Forms.Clipboard]::GetData('PNG'); "
+            "  if ($raw -is [System.IO.MemoryStream]) { [System.IO.File]::WriteAllBytes($env:MYSERVER_CLIP_OUT, $raw.ToArray()); $saved = $true } "
+            "  elseif ($raw -is [byte[]]) { [System.IO.File]::WriteAllBytes($env:MYSERVER_CLIP_OUT, $raw); $saved = $true } "
+            "} "
+            "if (-not $saved -and [System.Windows.Forms.Clipboard]::ContainsImage()) { "
+            "  $img = [System.Windows.Forms.Clipboard]::GetImage(); "
+            "  if ($img -ne $null) { "
+            "    $img.Save($env:MYSERVER_CLIP_OUT, [System.Drawing.Imaging.ImageFormat]::Png); "
+            "    $img.Dispose() "
+            "  } "
+            "}"
         )
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", ps_cmd],
@@ -307,7 +349,7 @@ def _get_windows_clipboard_image_png() -> bytes:
     return b""
 
 
-def _build_multipart_image(image_bytes: bytes, filename: str, device_name: str = "Desktop"):
+def _build_multipart_image(image_bytes: bytes, filename: str, device_name: str = "Desktop", mime_type: str = "image/png"):
     boundary = f"----MyServerDesktopClip{uuid.uuid4().hex}"
     parts = [
         f"--{boundary}\r\n".encode("utf-8"),
@@ -316,18 +358,24 @@ def _build_multipart_image(image_bytes: bytes, filename: str, device_name: str =
         b"\r\n",
         f"--{boundary}\r\n".encode("utf-8"),
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'.encode("utf-8"),
-        b"Content-Type: image/png\r\n\r\n",
+        f"Content-Type: {mime_type}\r\n\r\n".encode("utf-8"),
         image_bytes,
         f"\r\n--{boundary}--\r\n".encode("utf-8"),
     ]
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
-def _push_image_to_backend(backend_url: str, token: str, png_bytes: bytes) -> bool:
-    if not png_bytes or len(png_bytes) > _MAX_IMAGE_BYTES:
+def _push_image_to_backend(
+    backend_url: str,
+    token: str,
+    image_bytes: bytes,
+    filename: str = "",
+    mime_type: str = "image/png",
+) -> bool:
+    if not image_bytes or len(image_bytes) > _MAX_IMAGE_BYTES:
         return False
-    fname = f"desktop_screenshot_{int(time.time())}.png"
-    body, ctype = _build_multipart_image(png_bytes, fname, device_name="Desktop")
+    fname = filename or f"desktop_screenshot_{int(time.time())}.png"
+    body, ctype = _build_multipart_image(image_bytes, fname, device_name="Desktop", mime_type=mime_type)
     req = urllib.request.Request(
         f"{backend_url}/api/v1/clipboard/push",
         data=body,
@@ -342,6 +390,35 @@ def _push_image_to_backend(backend_url: str, token: str, png_bytes: bytes) -> bo
             return 200 <= getattr(resp, "status", 200) < 300
     except Exception:
         return False
+
+
+def push_image_file_to_backend(get_connection_fn, file_path: str):
+    """Uploads an image file selected from Windows Explorer ('Share to Mobile') to MyServer Backend."""
+    clean_path = str(file_path or "").strip().strip('"')
+    if not clean_path or not os.path.isfile(clean_path):
+        return False, "File not found."
+    ext = os.path.splitext(clean_path)[1].lower()
+    mime = _IMAGE_EXT_MIME.get(ext)
+    if not mime:
+        return False, "Only image files (PNG, JPG, WEBP, GIF, BMP) can be sent to Mobile."
+    size = os.path.getsize(clean_path)
+    if size <= 0 or size > _MAX_IMAGE_BYTES:
+        return False, "Image file is empty or exceeds 15 MB limit."
+    conn = get_connection_fn() or {}
+    backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
+    token = str(conn.get("token") or "").strip()
+    if not backend_url or not token:
+        return False, "MyServer Backend is not connected."
+    try:
+        with open(clean_path, "rb") as f:
+            raw = f.read(_MAX_IMAGE_BYTES + 1)
+        if not raw or len(raw) > _MAX_IMAGE_BYTES:
+            return False, "Image exceeds 15 MB limit."
+        fname = os.path.basename(clean_path)
+        ok = _push_image_to_backend(backend_url, token, raw, filename=fname, mime_type=mime)
+        return (True, fname) if ok else (False, "Failed to upload image to MyServer Backend.")
+    except Exception as exc:
+        return False, str(exc)
 
 
 def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict = None) -> None:
@@ -499,7 +576,16 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
             if not backend_url or not token:
                 continue
 
-            if _clipboard_has_format(_CF_UNICODETEXT):
+            if _has_windows_clipboard_image():
+                if not conn.get("send_image", True):
+                    continue
+                png_bytes = _get_windows_clipboard_image_png()
+                if png_bytes:
+                    h = hashlib.sha256(png_bytes).hexdigest()
+                    if h != last_seen_img_hash and h != _LAST_WRITTEN_IMAGE_HASH:
+                        last_seen_img_hash = h
+                        _push_image_to_backend(backend_url, token, png_bytes)
+            elif _clipboard_has_format(_CF_UNICODETEXT):
                 if not conn.get("send_text", True):
                     continue
                 cur = _get_windows_clipboard_text()
@@ -519,15 +605,6 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
                     )
                     with urllib.request.urlopen(req, timeout=8):
                         pass
-            elif _clipboard_has_format(_CF_DIB) or _clipboard_has_format(_CF_BITMAP):
-                if not conn.get("send_image", True):
-                    continue
-                png_bytes = _get_windows_clipboard_image_png()
-                if png_bytes:
-                    h = hashlib.sha256(png_bytes).hexdigest()
-                    if h != last_seen_img_hash and h != _LAST_WRITTEN_IMAGE_HASH:
-                        last_seen_img_hash = h
-                        _push_image_to_backend(backend_url, token, png_bytes)
         except Exception:
             pass
 

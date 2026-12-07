@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.5"
+APP_VERSION_NUMBER = "4.11.6"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2300,6 +2300,7 @@ _EXPLORER_CTX_SHELL_TARGETS = (
     (r"Software\Classes\Directory\shell\MyServerHttpCopy", "Copy via MyServer", "--explorer-copy", "%1"),
     (r"Software\Classes\Directory\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%1"),
     (r"Software\Classes\Directory\Background\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%V"),
+    (r"Software\Classes\*\shell\MyServerSendMobile", "Share to Mobile (MyServer)", "--send-mobile", "%1"),
 )
 
 
@@ -33468,6 +33469,26 @@ class CoreApiHandler(BaseHTTPRequestHandler):
         if path == "/api/settings/explorer_context_menu":
             status_code, res = _handle_explorer_context_menu_setting(body)
             self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/clipboard/send_file":
+            try:
+                import clipboard_sync_manager
+                def _get_clip_conn_req():
+                    cfg = config_manager.load_or_create_config()
+                    srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
+                    urls = _get_backend_url_candidates(cfg, srv=srv) or []
+                    url = str(urls[0]).strip().rstrip("/") if urls else ""
+                    tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/vms", force_refresh=False) if url else ""
+                    return {"backend_url": url, "token": tok or ""}
+                file_path = str((body or {}).get("path") or "").strip()
+                ok, msg = clipboard_sync_manager.push_image_file_to_backend(_get_clip_conn_req, file_path)
+                if ok:
+                    self._send_json({"success": True, "filename": msg}, status=200)
+                else:
+                    self._send_json({"success": False, "error": msg}, status=400)
+            except Exception as exc:
+                self._send_json({"success": False, "error": str(exc)}, status=500)
             return
 
         if path == "/api/settings/explorer_hotkey":

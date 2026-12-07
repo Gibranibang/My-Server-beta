@@ -22,7 +22,7 @@ import zipfile
 BASE_BETA = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(BASE_BETA, "dist")
 STAGING_DIR = os.path.join(DIST_DIR, "staging_payload")
-VERSION = "4.11.5"
+VERSION = "4.11.6"
 APP_NAME = "My-Server by algitha BETA"
 
 ZEROTIER_MSI_FILENAME = "ZeroTier One.msi"
@@ -380,6 +380,10 @@ Root: HKCU; Subkey: "Software\\Classes\\Directory\\Background\\shell\\MyServerHt
 Root: HKCU; Subkey: "Software\\Classes\\Directory\\Background\\shell\\MyServerHttpPaste"; ValueType: string; ValueName: "Icon"; ValueData: "{{app}}\\app_icon.ico"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\\Classes\\Directory\\Background\\shell\\MyServerHttpPaste"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\\Classes\\Directory\\Background\\shell\\MyServerHttpPaste\\command"; ValueType: string; ValueName: ""; ValueData: \"\"\"{{app}}\\{{#MyAppExeName}}\"\" --explorer-paste \"\"%V\"\"\"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\MyServerSendMobile"; ValueType: string; ValueName: ""; ValueData: "Share to Mobile (MyServer)"; Flags: uninsdeletekey; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\MyServerSendMobile"; ValueType: string; ValueName: "Icon"; ValueData: "{{app}}\\app_icon.ico"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\MyServerSendMobile"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\\Classes\\*\\shell\\MyServerSendMobile\\command"; ValueType: string; ValueName: ""; ValueData: \"\"\"{{app}}\\{{#MyAppExeName}}\"\" --send-mobile \"\"%1\"\"\"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\\Classes\\AppUserModelId\\com.algithaproject.myserver.companion.beta"; ValueType: string; ValueName: "DisplayName"; ValueData: "MyServer"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\\Classes\\AppUserModelId\\com.algithaproject.myserver.companion.beta"; ValueType: string; ValueName: "IconUri"; ValueData: "{{app}}\\app_icon.ico"
 

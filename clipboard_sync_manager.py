@@ -1,7 +1,8 @@
 """
-Universal Clipboard & Screenshot Auto-Sync Worker for MyServer Desktop (v4.11.3 Beta).
-Subscribes to the active MyServer Backend SSE stream (/api/v1/events/stream) and
-automatically syncs text and screenshots 2-way between Windows Clipboard and Android.
+Clipboard & Screenshot Sync Worker for MyServer Desktop (v4.11.5 Beta).
+Uses native Win32 ctypes for zero-overhead text clipboard access, PowerShell -STA
+only for PNG image conversion, thread-safe event locks, adaptive fallback polling,
+and exponential SSE reconnect backoff.
 """
 
 import ctypes
@@ -17,8 +18,14 @@ import urllib.request
 import uuid
 
 _STOP_EVENT = threading.Event()
+_SSE_CONNECTED = threading.Event()
+_START_LOCK = threading.Lock()
+_EVENT_LOCK = threading.Lock()
+
 _WORKER_THREAD = None
+_POLL_THREAD = None
 _WATCHER_THREAD = None
+
 _LAST_CLIP_ID = None
 _LAST_WRITTEN_TEXT = ""
 _LAST_WRITTEN_IMAGE_HASH = ""
@@ -28,6 +35,7 @@ _WORKER_START_TS = int(time.time())
 _CF_BITMAP = 2
 _CF_DIB = 8
 _CF_UNICODETEXT = 13
+_GMEM_MOVEABLE = 0x0002
 _MAX_IMAGE_BYTES = 15 * 1024 * 1024
 
 
@@ -49,9 +57,115 @@ def _clipboard_has_format(fmt: int) -> bool:
         return False
 
 
-def _set_windows_clipboard_text(text: str) -> bool:
+def _win32_get_clipboard_text():
+    """Fast, zero-subprocess Win32 Unicode clipboard reader. Returns str or None on failure."""
+    if sys.platform != "win32":
+        return ""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+
+    opened = False
+    try:
+        for _ in range(3):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.02)
+        if not opened:
+            return None
+        if not user32.IsClipboardFormatAvailable(_CF_UNICODETEXT):
+            return ""
+        handle = user32.GetClipboardData(_CF_UNICODETEXT)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    except Exception:
+        return None
+    finally:
+        if opened:
+            try:
+                user32.CloseClipboard()
+            except Exception:
+                pass
+
+
+def _win32_set_clipboard_text(text: str) -> bool:
+    """Fast, zero-subprocess Win32 Unicode clipboard writer."""
     if sys.platform != "win32":
         return False
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+
+    raw = (text + "\0").encode("utf-16-le")
+    opened = False
+    hglob = None
+    try:
+        for _ in range(3):
+            if user32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.02)
+        if not opened:
+            return False
+        user32.EmptyClipboard()
+        hglob = kernel32.GlobalAlloc(_GMEM_MOVEABLE, len(raw))
+        if not hglob:
+            return False
+        ptr = kernel32.GlobalLock(hglob)
+        if not ptr:
+            kernel32.GlobalFree(hglob)
+            hglob = None
+            return False
+        try:
+            ctypes.memmove(ptr, raw, len(raw))
+        finally:
+            kernel32.GlobalUnlock(hglob)
+        if not user32.SetClipboardData(_CF_UNICODETEXT, hglob):
+            kernel32.GlobalFree(hglob)
+            hglob = None
+            return False
+        hglob = None  # Ownership transferred to Windows clipboard
+        return True
+    except Exception:
+        if hglob:
+            try:
+                kernel32.GlobalFree(hglob)
+            except Exception:
+                pass
+        return False
+    finally:
+        if opened:
+            try:
+                user32.CloseClipboard()
+            except Exception:
+                pass
+
+
+def _set_windows_clipboard_text(text: str) -> bool:
+    global _LAST_WRITTEN_SEQ
+    if sys.platform != "win32":
+        return False
+    if _win32_set_clipboard_text(text):
+        _LAST_WRITTEN_SEQ = _get_clipboard_seq_num()
+        return True
     tmp_path = None
     try:
         fd, tmp_path = tempfile.mkstemp(prefix="myserver_clip_txt_", suffix=".txt")
@@ -72,7 +186,6 @@ def _set_windows_clipboard_text(text: str) -> bool:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0:
-            global _LAST_WRITTEN_SEQ
             _LAST_WRITTEN_SEQ = _get_clipboard_seq_num()
             return True
         return False
@@ -87,8 +200,8 @@ def _set_windows_clipboard_text(text: str) -> bool:
 
 
 def _set_windows_clipboard_image(image_bytes: bytes) -> bool:
-    global _LAST_WRITTEN_IMAGE_HASH
-    if sys.platform != "win32" or not image_bytes:
+    global _LAST_WRITTEN_IMAGE_HASH, _LAST_WRITTEN_SEQ
+    if sys.platform != "win32" or not image_bytes or len(image_bytes) > _MAX_IMAGE_BYTES:
         return False
     _LAST_WRITTEN_IMAGE_HASH = hashlib.sha256(image_bytes).hexdigest()
     tmp_path = None
@@ -115,7 +228,6 @@ def _set_windows_clipboard_image(image_bytes: bytes) -> bool:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0:
-            global _LAST_WRITTEN_SEQ
             _LAST_WRITTEN_SEQ = _get_clipboard_seq_num()
             return True
         return False
@@ -132,6 +244,9 @@ def _set_windows_clipboard_image(image_bytes: bytes) -> bool:
 def _get_windows_clipboard_text() -> str:
     if sys.platform != "win32":
         return ""
+    res = _win32_get_clipboard_text()
+    if res is not None:
+        return res
     try:
         ps_cmd = (
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
@@ -178,8 +293,9 @@ def _get_windows_clipboard_image_png() -> bytes:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0 and os.path.isfile(tmp_path):
-            with open(tmp_path, "rb") as f:
-                return f.read()
+            if os.path.getsize(tmp_path) <= _MAX_IMAGE_BYTES:
+                with open(tmp_path, "rb") as f:
+                    return f.read()
     except Exception:
         pass
     finally:
@@ -232,42 +348,43 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict
     global _LAST_CLIP_ID, _LAST_WRITTEN_TEXT
     if not isinstance(item, dict):
         return
-    clip_id = str(item.get("id") or "")
-    if not clip_id or clip_id == _LAST_CLIP_ID:
-        return
-    if str(item.get("device_name") or "").strip().lower() == "desktop":
-        return
-
-    # Skip stale history items older than worker startup so booting Desktop never overwrites clipboard.
-    if _LAST_CLIP_ID is None:
-        created_at = int(item.get("created_at") or 0)
-        if created_at and created_at < (_WORKER_START_TS - 5):
-            _LAST_CLIP_ID = clip_id
+    with _EVENT_LOCK:
+        clip_id = str(item.get("id") or "")
+        if not clip_id or clip_id == _LAST_CLIP_ID:
+            return
+        if str(item.get("device_name") or "").strip().lower() == "desktop":
             return
 
-    _LAST_CLIP_ID = clip_id
-    cfg_conn = conn or {}
-    kind = item.get("kind")
-    if kind == "text":
-        if not cfg_conn.get("receive_text", True):
-            return
-        text = str(item.get("text") or "")
-        if text:
-            _LAST_WRITTEN_TEXT = text
-            _set_windows_clipboard_text(text)
-    elif kind == "image":
-        if not cfg_conn.get("receive_image", True):
-            return
-        img_url = str(item.get("image_url") or "")
-        if img_url:
-            full_url = f"{backend_url.rstrip('/')}{img_url}"
-            req = urllib.request.Request(full_url, headers={"Authorization": f"Bearer {token}"})
-            try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    raw = resp.read()
-                _set_windows_clipboard_image(raw)
-            except Exception:
-                pass
+        if _LAST_CLIP_ID is None:
+            created_at = int(item.get("created_at") or 0)
+            if created_at and created_at < (_WORKER_START_TS - 5):
+                _LAST_CLIP_ID = clip_id
+                return
+
+        _LAST_CLIP_ID = clip_id
+        cfg_conn = conn or {}
+        kind = item.get("kind")
+        if kind == "text":
+            if not cfg_conn.get("receive_text", True):
+                return
+            text = str(item.get("text") or "")
+            if text and not text.startswith("content://"):
+                _LAST_WRITTEN_TEXT = text
+                _set_windows_clipboard_text(text)
+        elif kind == "image":
+            if not cfg_conn.get("receive_image", True):
+                return
+            img_url = str(item.get("image_url") or "")
+            if img_url:
+                full_url = f"{backend_url.rstrip('/')}{img_url}"
+                req = urllib.request.Request(full_url, headers={"Authorization": f"Bearer {token}"})
+                try:
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        raw = resp.read(_MAX_IMAGE_BYTES + 1)
+                    if raw and len(raw) <= _MAX_IMAGE_BYTES:
+                        _set_windows_clipboard_image(raw)
+                except Exception:
+                    pass
 
 
 def _extract_clip_item(payload):
@@ -283,11 +400,14 @@ def _extract_clip_item(payload):
 
 def _poll_latest_loop(get_connection_fn):
     while not _STOP_EVENT.is_set():
-        _STOP_EVENT.wait(3.0)
+        wait_s = 20.0 if _SSE_CONNECTED.is_set() else 5.0
+        _STOP_EVENT.wait(wait_s)
         if _STOP_EVENT.is_set():
             break
         try:
             conn = get_connection_fn() or {}
+            if not conn.get("receive_text", True) and not conn.get("receive_image", True):
+                continue
             backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
             token = str(conn.get("token") or "").strip()
             if not backend_url or not token:
@@ -297,7 +417,7 @@ def _poll_latest_loop(get_connection_fn):
                 headers={"Authorization": f"Bearer {token}"},
             )
             with urllib.request.urlopen(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                data = json.loads(resp.read(262144).decode("utf-8", errors="replace"))
             item = _extract_clip_item(data)
             if item:
                 _handle_clipboard_event(backend_url, token, item, conn)
@@ -306,12 +426,18 @@ def _poll_latest_loop(get_connection_fn):
 
 
 def _sse_loop(get_connection_fn):
+    backoff = 4.0
     while not _STOP_EVENT.is_set():
         try:
             conn = get_connection_fn() or {}
+            if not conn.get("receive_text", True) and not conn.get("receive_image", True):
+                _SSE_CONNECTED.clear()
+                _STOP_EVENT.wait(8.0)
+                continue
             backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
             token = str(conn.get("token") or "").strip()
             if not backend_url or not token:
+                _SSE_CONNECTED.clear()
                 _STOP_EVENT.wait(5.0)
                 continue
 
@@ -323,6 +449,8 @@ def _sse_loop(get_connection_fn):
                 },
             )
             with urllib.request.urlopen(req, timeout=45) as resp:
+                _SSE_CONNECTED.set()
+                backoff = 4.0
                 event_type = ""
                 for raw_line in resp:
                     if _STOP_EVENT.is_set():
@@ -336,12 +464,17 @@ def _sse_loop(get_connection_fn):
                             payload = json.loads(payload_str)
                             item = _extract_clip_item(payload)
                             if item:
-                                _handle_clipboard_event(backend_url, token, item, conn)
+                                fresh_conn = get_connection_fn() or conn
+                                _handle_clipboard_event(backend_url, token, item, fresh_conn)
                         except Exception:
                             pass
                         event_type = ""
         except Exception:
-            _STOP_EVENT.wait(6.0)
+            _SSE_CONNECTED.clear()
+            _STOP_EVENT.wait(backoff)
+            backoff = min(backoff * 2.0, 30.0)
+        finally:
+            _SSE_CONNECTED.clear()
 
 
 def _desktop_clipboard_watch_loop(get_connection_fn):
@@ -359,6 +492,8 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
             last_seq = seq
 
             conn = get_connection_fn() or {}
+            if not conn.get("send_text", True) and not conn.get("send_image", True):
+                continue
             backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
             token = str(conn.get("token") or "").strip()
             if not backend_url or not token:
@@ -398,31 +533,36 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
 
 
 def start_clipboard_sync_worker(get_connection_fn) -> None:
-    global _WORKER_THREAD, _WATCHER_THREAD
-    _STOP_EVENT.clear()
-    if _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
-        _WORKER_THREAD = threading.Thread(
-            target=_sse_loop,
-            args=(get_connection_fn,),
-            name="myserver-clipboard-sync",
-            daemon=True,
-        )
-        _WORKER_THREAD.start()
-        threading.Thread(
-            target=_poll_latest_loop,
-            args=(get_connection_fn,),
-            name="myserver-clipboard-poll",
-            daemon=True,
-        ).start()
-    if sys.platform == "win32" and (_WATCHER_THREAD is None or not _WATCHER_THREAD.is_alive()):
-        _WATCHER_THREAD = threading.Thread(
-            target=_desktop_clipboard_watch_loop,
-            args=(get_connection_fn,),
-            name="myserver-clipboard-watch",
-            daemon=True,
-        )
-        _WATCHER_THREAD.start()
+    global _WORKER_THREAD, _POLL_THREAD, _WATCHER_THREAD, _WORKER_START_TS
+    with _START_LOCK:
+        _STOP_EVENT.clear()
+        _WORKER_START_TS = int(time.time())
+        if _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
+            _WORKER_THREAD = threading.Thread(
+                target=_sse_loop,
+                args=(get_connection_fn,),
+                name="myserver-clipboard-sync",
+                daemon=True,
+            )
+            _WORKER_THREAD.start()
+        if _POLL_THREAD is None or not _POLL_THREAD.is_alive():
+            _POLL_THREAD = threading.Thread(
+                target=_poll_latest_loop,
+                args=(get_connection_fn,),
+                name="myserver-clipboard-poll",
+                daemon=True,
+            )
+            _POLL_THREAD.start()
+        if sys.platform == "win32" and (_WATCHER_THREAD is None or not _WATCHER_THREAD.is_alive()):
+            _WATCHER_THREAD = threading.Thread(
+                target=_desktop_clipboard_watch_loop,
+                args=(get_connection_fn,),
+                name="myserver-clipboard-watch",
+                daemon=True,
+            )
+            _WATCHER_THREAD.start()
 
 
 def stop_clipboard_sync_worker() -> None:
     _STOP_EVENT.set()
+    _SSE_CONNECTED.clear()

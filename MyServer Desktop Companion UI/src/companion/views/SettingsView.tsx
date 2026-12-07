@@ -856,33 +856,33 @@ export default function SettingsView() {
         {/* ACCORDION 1.5: Universal Clipboard & Screenshot Sync      */}
         {/* ========================================================= */}
         <AccordionSection
-          title={t("sec_clipboard_title", "Universal Clipboard & Screenshot")}
-          subtitle={t("sec_clipboard_desc", "2-way text and screenshot sync between Desktop and Android")}
+          title={t("sec_clipboard_title", "Clipboard Sync")}
+          subtitle={t("sec_clipboard_desc", "Sync copied text and screenshots with Android")}
           icon={ClipboardCopy}
         >
           <div className="divide-y divide-line overflow-hidden rounded-tile border border-line bg-surface">
             <SettingToggleRow
               icon={ClipboardCopy}
-              label={t("clip_send_text_label", "Send Text Automatically (Laptop to HP)")}
-              caption={t("clip_send_text_desc", "Push Windows Ctrl+C text automatically to Android")}
+              label={t("clip_send_text_label", "Send copied text")}
+              caption={t("clip_send_text_desc", "Send text copied on Windows to Android")}
               settingKey="clipboardSendText"
             />
             <SettingToggleRow
               icon={ClipboardCopy}
-              label={t("clip_receive_text_label", "Receive Text Automatically (HP to Laptop)")}
-              caption={t("clip_receive_text_desc", "Write copied Android text into Windows clipboard")}
+              label={t("clip_receive_text_label", "Receive copied text")}
+              caption={t("clip_receive_text_desc", "Copy incoming text from Android to Windows")}
               settingKey="clipboardReceiveText"
             />
             <SettingToggleRow
               icon={FileText}
-              label={t("clip_send_image_label", "Send Screenshots Automatically (Laptop to HP)")}
-              caption={t("clip_send_image_desc", "Push Win+Shift+S / PrtScn screenshots to Android")}
+              label={t("clip_send_image_label", "Send screenshots")}
+              caption={t("clip_send_image_desc", "Send Windows screenshots to Android")}
               settingKey="clipboardSendImage"
             />
             <SettingToggleRow
               icon={FileText}
-              label={t("clip_receive_image_label", "Receive Screenshots Automatically (HP to Laptop)")}
-              caption={t("clip_receive_image_desc", "Write incoming Android screenshots into Windows clipboard")}
+              label={t("clip_receive_image_label", "Receive screenshots")}
+              caption={t("clip_receive_image_desc", "Copy incoming Android screenshots to Windows")}
               settingKey="clipboardReceiveImage"
             />
           </div>

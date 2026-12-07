@@ -38857,10 +38857,11 @@ if __name__ == "__main__":
         def _get_clip_conn():
             try:
                 cfg = config_manager.load_config() if hasattr(config_manager, "load_config") else {}
-                srv = cfg.get("active_server") or {}
-                url = srv.get("backend_url") or cfg.get("backend_url") or ""
-                tok = srv.get("auth_token") or cfg.get("auth_token") or ""
-                return {"backend_url": url, "token": tok}
+                srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
+                urls = _get_backend_url_candidates(cfg, srv=srv) or []
+                url = str(urls[0]).strip() if urls else ""
+                tok = _resolve_backend_bearer_token_for_url(url, force_refresh=False) if url else ""
+                return {"backend_url": url, "token": tok or ""}
             except Exception:
                 return {}
         clipboard_sync_manager.start_clipboard_sync_worker(_get_clip_conn)

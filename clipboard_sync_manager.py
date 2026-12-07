@@ -16,7 +16,9 @@ import urllib.request
 
 _STOP_EVENT = threading.Event()
 _WORKER_THREAD = None
+_WATCHER_THREAD = None
 _LAST_CLIP_ID = None
+_LAST_WRITTEN_TEXT = ""
 
 
 def _set_windows_clipboard_text(text: str) -> bool:
@@ -82,6 +84,8 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict) -> None:
     if kind == "text":
         text = str(item.get("text") or "")
         if text:
+            global _LAST_WRITTEN_TEXT
+            _LAST_WRITTEN_TEXT = text
             _set_windows_clipboard_text(text)
     elif kind == "image":
         img_url = str(item.get("image_url") or "")
@@ -135,18 +139,75 @@ def _sse_loop(get_connection_fn):
             _STOP_EVENT.wait(6.0)
 
 
+def _get_windows_clipboard_text() -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        proc = subprocess.run(
+            ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", "Get-Clipboard -Raw"],
+            capture_output=True,
+            timeout=4,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            return proc.stdout.decode("utf-8", errors="replace").rstrip("\r\n")
+    except Exception:
+        pass
+    return ""
+
+
+def _desktop_clipboard_watch_loop(get_connection_fn):
+    global _LAST_WRITTEN_TEXT
+    last_seen = _get_windows_clipboard_text()
+    while not _STOP_EVENT.is_set():
+        _STOP_EVENT.wait(1.2)
+        if _STOP_EVENT.is_set() or sys.platform != "win32":
+            continue
+        try:
+            cur = _get_windows_clipboard_text()
+            if not cur or cur == last_seen or cur == _LAST_WRITTEN_TEXT:
+                continue
+            last_seen = cur
+            conn = get_connection_fn() or {}
+            backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
+            token = str(conn.get("token") or "").strip()
+            if not backend_url or not token:
+                continue
+            payload = json.dumps({"kind": "text", "text": cur[:100000], "device_name": "Desktop"}).encode("utf-8")
+            req = urllib.request.Request(
+                f"{backend_url}/api/v1/clipboard/push",
+                data=payload,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8):
+                pass
+        except Exception:
+            pass
+
+
 def start_clipboard_sync_worker(get_connection_fn) -> None:
-    global _WORKER_THREAD
-    if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
-        return
+    global _WORKER_THREAD, _WATCHER_THREAD
     _STOP_EVENT.clear()
-    _WORKER_THREAD = threading.Thread(
-        target=_sse_loop,
-        args=(get_connection_fn,),
-        name="myserver-clipboard-sync",
-        daemon=True,
-    )
-    _WORKER_THREAD.start()
+    if _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
+        _WORKER_THREAD = threading.Thread(
+            target=_sse_loop,
+            args=(get_connection_fn,),
+            name="myserver-clipboard-sync",
+            daemon=True,
+        )
+        _WORKER_THREAD.start()
+    if sys.platform == "win32" and (_WATCHER_THREAD is None or not _WATCHER_THREAD.is_alive()):
+        _WATCHER_THREAD = threading.Thread(
+            target=_desktop_clipboard_watch_loop,
+            args=(get_connection_fn,),
+            name="myserver-clipboard-watch",
+            daemon=True,
+        )
+        _WATCHER_THREAD.start()
 
 
 def stop_clipboard_sync_worker() -> None:

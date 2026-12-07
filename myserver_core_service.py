@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.1"
+APP_VERSION_NUMBER = "4.11.2"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -38856,11 +38856,11 @@ if __name__ == "__main__":
         import clipboard_sync_manager
         def _get_clip_conn():
             try:
-                cfg = config_manager.load_config() if hasattr(config_manager, "load_config") else {}
+                cfg = config_manager.load_or_create_config()
                 srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
                 urls = _get_backend_url_candidates(cfg, srv=srv) or []
-                url = str(urls[0]).strip() if urls else ""
-                tok = _resolve_backend_bearer_token_for_url(url, force_refresh=False) if url else ""
+                url = str(urls[0]).strip().rstrip("/") if urls else ""
+                tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/vms", force_refresh=False) if url else ""
                 return {"backend_url": url, "token": tok or ""}
             except Exception:
                 return {}

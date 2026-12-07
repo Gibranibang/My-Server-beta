@@ -100,6 +100,41 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict) -> None:
                 pass
 
 
+def _extract_clip_item(payload):
+    if not isinstance(payload, dict):
+        return None
+    data_obj = payload.get("data")
+    if isinstance(data_obj, dict) and isinstance(data_obj.get("item"), dict):
+        return data_obj.get("item")
+    if isinstance(payload.get("item"), dict):
+        return payload.get("item")
+    return None
+
+
+def _poll_latest_loop(get_connection_fn):
+    while not _STOP_EVENT.is_set():
+        _STOP_EVENT.wait(3.0)
+        if _STOP_EVENT.is_set():
+            break
+        try:
+            conn = get_connection_fn() or {}
+            backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
+            token = str(conn.get("token") or "").strip()
+            if not backend_url or not token:
+                continue
+            req = urllib.request.Request(
+                f"{backend_url}/api/v1/clipboard/latest",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            item = _extract_clip_item(data)
+            if item:
+                _handle_clipboard_event(backend_url, token, item)
+        except Exception:
+            pass
+
+
 def _sse_loop(get_connection_fn):
     while not _STOP_EVENT.is_set():
         try:
@@ -129,7 +164,7 @@ def _sse_loop(get_connection_fn):
                         payload_str = line[5:].strip()
                         try:
                             payload = json.loads(payload_str)
-                            item = payload.get("item") if isinstance(payload, dict) else None
+                            item = _extract_clip_item(payload)
                             if item:
                                 _handle_clipboard_event(backend_url, token, item)
                         except Exception:
@@ -200,6 +235,12 @@ def start_clipboard_sync_worker(get_connection_fn) -> None:
             daemon=True,
         )
         _WORKER_THREAD.start()
+        threading.Thread(
+            target=_poll_latest_loop,
+            args=(get_connection_fn,),
+            name="myserver-clipboard-poll",
+            daemon=True,
+        ).start()
     if sys.platform == "win32" and (_WATCHER_THREAD is None or not _WATCHER_THREAD.is_alive()):
         _WATCHER_THREAD = threading.Thread(
             target=_desktop_clipboard_watch_loop,

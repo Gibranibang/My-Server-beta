@@ -38852,6 +38852,21 @@ if __name__ == "__main__":
 
 
 
+    try:
+        import clipboard_sync_manager
+        def _get_clip_conn():
+            try:
+                cfg = config_manager.load_config() if hasattr(config_manager, "load_config") else {}
+                srv = cfg.get("active_server") or {}
+                url = srv.get("backend_url") or cfg.get("backend_url") or ""
+                tok = srv.get("auth_token") or cfg.get("auth_token") or ""
+                return {"backend_url": url, "token": tok}
+            except Exception:
+                return {}
+        clipboard_sync_manager.start_clipboard_sync_worker(_get_clip_conn)
+    except Exception:
+        pass
+
     start_server(args.port, args.parent_pid)
 
 

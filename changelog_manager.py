@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.7",
+        "channel": "Beta",
+        "date": "2026-10-30",
+        "highlights": [
+            "Dekopel total arsitektur loading skeleton: Telemetri Monitoring (TrayDock) vs Menu Utama (HomeView) berjalan mandiri & paralel berbasis Data-Ready Trigger nyata.",
+            "Perbaikan hilangnya animated skeleton pada cold-start (TrayDock scanning wave aktif sejak milidetik pertama).",
+            "Penyelarasan tipografi font chip rute (WAN) dengan chip akun (Marcom) secara konsisten.",
+            "Sinkronisasi nomor versi tunggal (Single Source of Truth) di seluruh lapisan sistem MyServer."
+        ]
+    },
+    {
         "version": "4.11.6",
         "channel": "Beta",
         "date": "2026-10-30",

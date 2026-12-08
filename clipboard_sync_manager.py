@@ -9,6 +9,7 @@ import ctypes
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,9 +29,48 @@ _WATCHER_THREAD = None
 
 _LAST_CLIP_ID = None
 _LAST_WRITTEN_TEXT = ""
+_LAST_WRITTEN_TEXT_HASH = ""
 _LAST_WRITTEN_IMAGE_HASH = ""
+_LAST_SENT_TEXT_HASH = ""
+_LAST_SENT_IMAGE_HASH = ""
 _LAST_WRITTEN_SEQ = 0
+_LAST_REMOTE_WRITE_TS = 0.0
 _WORKER_START_TS = int(time.time())
+_CACHED_DEVICE_ID = None
+
+
+def _get_device_id() -> str:
+    global _CACHED_DEVICE_ID
+    if _CACHED_DEVICE_ID:
+        return _CACHED_DEVICE_ID
+    id_path = os.path.join(os.path.expanduser("~"), ".myserver_clipboard_device_id")
+    try:
+        if os.path.isfile(id_path):
+            with open(id_path, "r", encoding="utf-8") as f:
+                existing = f.read().strip()
+            if existing:
+                _CACHED_DEVICE_ID = existing[:64]
+                return _CACHED_DEVICE_ID
+    except OSError:
+        pass
+    generated = uuid.uuid4().hex
+    try:
+        with open(id_path, "w", encoding="utf-8") as f:
+            f.write(generated)
+    except OSError:
+        pass
+    _CACHED_DEVICE_ID = generated
+    return _CACHED_DEVICE_ID
+
+
+def _get_device_name() -> str:
+    try:
+        host = socket.gethostname().strip()
+        if host:
+            return host[:64]
+    except Exception:
+        pass
+    return "Desktop"
 
 _CF_BITMAP = 2
 _CF_DIB = 8
@@ -322,7 +362,9 @@ def _get_windows_clipboard_image_png() -> bytes:
             "if (-not $saved -and [System.Windows.Forms.Clipboard]::ContainsImage()) { "
             "  $img = [System.Windows.Forms.Clipboard]::GetImage(); "
             "  if ($img -ne $null) { "
-            "    $img.Save($env:MYSERVER_CLIP_OUT, [System.Drawing.Imaging.ImageFormat]::Png); "
+            "    if (($img.Width * $img.Height) -le 40000000) { "
+            "      $img.Save($env:MYSERVER_CLIP_OUT, [System.Drawing.Imaging.ImageFormat]::Png); "
+            "    } "
             "    $img.Dispose() "
             "  } "
             "}"
@@ -349,12 +391,22 @@ def _get_windows_clipboard_image_png() -> bytes:
     return b""
 
 
-def _build_multipart_image(image_bytes: bytes, filename: str, device_name: str = "Desktop", mime_type: str = "image/png"):
+def _build_multipart_image(
+    image_bytes: bytes,
+    filename: str,
+    device_name: str = "Desktop",
+    mime_type: str = "image/png",
+    device_id: str = "",
+):
     boundary = f"----MyServerDesktopClip{uuid.uuid4().hex}"
     parts = [
         f"--{boundary}\r\n".encode("utf-8"),
         b'Content-Disposition: form-data; name="device_name"\r\n\r\n',
         device_name.encode("utf-8"),
+        b"\r\n",
+        f"--{boundary}\r\n".encode("utf-8"),
+        b'Content-Disposition: form-data; name="device_id"\r\n\r\n',
+        (device_id or _get_device_id()).encode("utf-8"),
         b"\r\n",
         f"--{boundary}\r\n".encode("utf-8"),
         f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'.encode("utf-8"),
@@ -372,10 +424,18 @@ def _push_image_to_backend(
     filename: str = "",
     mime_type: str = "image/png",
 ) -> bool:
+    global _LAST_SENT_IMAGE_HASH
     if not image_bytes or len(image_bytes) > _MAX_IMAGE_BYTES:
         return False
+    _LAST_SENT_IMAGE_HASH = hashlib.sha256(image_bytes).hexdigest()
     fname = filename or f"desktop_screenshot_{int(time.time())}.png"
-    body, ctype = _build_multipart_image(image_bytes, fname, device_name="Desktop", mime_type=mime_type)
+    body, ctype = _build_multipart_image(
+        image_bytes,
+        fname,
+        device_name=_get_device_name(),
+        mime_type=mime_type,
+        device_id=_get_device_id(),
+    )
     req = urllib.request.Request(
         f"{backend_url}/api/v1/clipboard/push",
         data=body,
@@ -422,14 +482,18 @@ def push_image_file_to_backend(get_connection_fn, file_path: str):
 
 
 def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict = None) -> None:
-    global _LAST_CLIP_ID, _LAST_WRITTEN_TEXT
+    global _LAST_CLIP_ID, _LAST_WRITTEN_TEXT, _LAST_WRITTEN_TEXT_HASH, _LAST_REMOTE_WRITE_TS
     if not isinstance(item, dict):
         return
     with _EVENT_LOCK:
         clip_id = str(item.get("id") or "")
         if not clip_id or clip_id == _LAST_CLIP_ID:
             return
-        if str(item.get("device_name") or "").strip().lower() == "desktop":
+        remote_dev_id = str(item.get("device_id") or "").strip()
+        if remote_dev_id:
+            if remote_dev_id == _get_device_id():
+                return
+        elif str(item.get("device_name") or "").strip().lower() == "desktop":
             return
 
         if _LAST_CLIP_ID is None:
@@ -441,15 +505,22 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict
         _LAST_CLIP_ID = clip_id
         cfg_conn = conn or {}
         kind = item.get("kind")
+        remote_hash = str(item.get("content_hash") or "").strip()
         if kind == "text":
             if not cfg_conn.get("receive_text", True):
+                return
+            if remote_hash and remote_hash == _LAST_SENT_TEXT_HASH:
                 return
             text = str(item.get("text") or "")
             if text and not text.startswith("content://"):
                 _LAST_WRITTEN_TEXT = text
+                _LAST_WRITTEN_TEXT_HASH = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                _LAST_REMOTE_WRITE_TS = time.monotonic()
                 _set_windows_clipboard_text(text)
         elif kind == "image":
             if not cfg_conn.get("receive_image", True):
+                return
+            if remote_hash and remote_hash == _LAST_SENT_IMAGE_HASH:
                 return
             img_url = str(item.get("image_url") or "")
             if img_url:
@@ -459,6 +530,7 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict
                     with urllib.request.urlopen(req, timeout=15) as resp:
                         raw = resp.read(_MAX_IMAGE_BYTES + 1)
                     if raw and len(raw) <= _MAX_IMAGE_BYTES:
+                        _LAST_REMOTE_WRITE_TS = time.monotonic()
                         _set_windows_clipboard_image(raw)
                 except Exception:
                     pass
@@ -555,6 +627,7 @@ def _sse_loop(get_connection_fn):
 
 
 def _desktop_clipboard_watch_loop(get_connection_fn):
+    global _LAST_SENT_TEXT_HASH
     last_seq = _get_clipboard_seq_num()
     last_seen_text = _get_windows_clipboard_text()
     last_seen_img_hash = ""
@@ -565,6 +638,9 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
         try:
             seq = _get_clipboard_seq_num()
             if seq != 0 and (seq == last_seq or seq == _LAST_WRITTEN_SEQ):
+                continue
+            if (time.monotonic() - _LAST_REMOTE_WRITE_TS) < 4.0:
+                last_seq = seq
                 continue
             last_seq = seq
 
@@ -590,9 +666,18 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
                     continue
                 cur = _get_windows_clipboard_text()
                 if cur and cur != last_seen_text and cur != _LAST_WRITTEN_TEXT:
+                    cur_hash = hashlib.sha256(cur[:100000].encode("utf-8")).hexdigest()
+                    if cur_hash == _LAST_WRITTEN_TEXT_HASH:
+                        continue
                     last_seen_text = cur
+                    _LAST_SENT_TEXT_HASH = cur_hash
                     payload = json.dumps(
-                        {"kind": "text", "text": cur[:100000], "device_name": "Desktop"}
+                        {
+                            "kind": "text",
+                            "text": cur[:100000],
+                            "device_id": _get_device_id(),
+                            "device_name": _get_device_name(),
+                        }
                     ).encode("utf-8")
                     req = urllib.request.Request(
                         f"{backend_url}/api/v1/clipboard/push",

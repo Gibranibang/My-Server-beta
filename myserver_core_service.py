@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.6"
+APP_VERSION_NUMBER = "4.11.7"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 

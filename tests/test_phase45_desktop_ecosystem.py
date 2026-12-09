@@ -225,6 +225,52 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
                 core._PENDING_CROSS_OPEN_QUEUE[0]["expires_at"] = now - 5
             self.assertEqual(core._handle_cross_open_pending()[1]["requests"], [])
 
+    def test_wan_normal_video_open_downloads_native_not_browser(self):
+        srv = {"id": "srv_1", "name": "Zima"}
+        launched = []
+
+        class _FakeThread:
+            def __init__(self, target=None, args=(), **kwargs):
+                launched.append((target, args))
+            def start(self):
+                pass
+
+        with mock.patch.object(core.sys, "platform", "win32"), \
+             mock.patch.object(core.config_manager, "get_server_smb_source_config", return_value={"username": "admin", "source": "backend", "access_token": "tok"}), \
+             mock.patch.object(core, "_resolve_mounted_smb_path_for_relative", return_value=""), \
+             mock.patch.object(core, "_get_active_server_backend_url", return_value="https://myserver.example"), \
+             mock.patch.object(core.os, "startfile", create=True) as m_startfile, \
+             mock.patch.object(core.threading, "Thread", _FakeThread):
+            local_id = core._get_desktop_device_identity()["device_id"]
+            ok = core._process_backend_sse_event(
+                "desktop_open_explorer",
+                json.dumps({"username": "admin", "device_id": local_id, "relative_path": "DATA/Videos/clip.mp4", "is_dir": False, "start_seconds": 0}),
+                srv,
+            )
+            self.assertTrue(ok)
+            m_startfile.assert_not_called()
+            self.assertEqual(len(launched), 1)
+            self.assertIs(launched[0][0], core._remote_open_file_via_http)
+
+        with mock.patch.object(core.sys, "platform", "win32"), \
+             mock.patch.object(core.config_manager, "get_server_smb_source_config", return_value={"username": "admin", "source": "backend", "access_token": "tok"}), \
+             mock.patch.object(core, "_resolve_mounted_smb_path_for_relative", return_value=""), \
+             mock.patch.object(core, "_get_active_server_backend_url", return_value="https://myserver.example"), \
+             mock.patch.object(core, "_detect_seekable_video_player", return_value=("vlc", "C:\\Program Files\\VideoLAN\\VLC\\vlc.exe")), \
+             mock.patch.object(core.subprocess, "Popen") as m_popen, \
+             mock.patch.object(core.os, "startfile", create=True) as m_startfile2, \
+             mock.patch.object(core, "_show_transfer_toast"):
+            local_id = core._get_desktop_device_identity()["device_id"]
+            ok2 = core._process_backend_sse_event(
+                "desktop_open_explorer",
+                json.dumps({"username": "admin", "device_id": local_id, "relative_path": "DATA/Videos/clip.mp4", "is_dir": False, "start_seconds": 95, "stream_token": "st123"}),
+                srv,
+            )
+            self.assertTrue(ok2)
+            m_popen.assert_called_once()
+            self.assertIn("--start-time=95", m_popen.call_args[0][0])
+            m_startfile2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

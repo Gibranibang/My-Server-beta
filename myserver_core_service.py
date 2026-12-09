@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.12"
+APP_VERSION_NUMBER = "4.11.13"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -5061,7 +5061,7 @@ _BACKEND_HTTP_POOL = {}  # key: (scheme, netloc) -> {"conn": HTTPConnection, "ts
 _BACKEND_HTTP_POOL_IDLE_SEC = 55.0
 _BACKEND_JWT_CACHE_LOCK = threading.Lock()
 _BACKEND_JWT_CACHE = {}  # key: (server_id, base_url) -> {"token": str, "fail_until": float}
-_PROTECTED_CONTROL_PREFIXES = ("/api/v1/vms", "/api/v1/devices", "/api/v1/tasks", "/api/v1/system/", "/api/v1/events/")
+_PROTECTED_CONTROL_PREFIXES = ("/api/v1/vms", "/api/v1/devices", "/api/v1/tasks", "/api/v1/system/", "/api/v1/events/", "/api/v1/remote/", "/api/v1/storage/", "/api/v1/clipboard/")
 
 
 def _clear_backend_http_pool():
@@ -19380,34 +19380,82 @@ def _format_hms(seconds: int) -> str:
     return f"{h:02d}:{m:02d}:{sec:02d}"
 
 
+def _lookup_win_player_registry_paths() -> list:
+    """Resolve installed Windows player executables via Registry InstallDir / App Paths."""
+    found = []
+    if sys.platform != "win32":
+        return found
+    try:
+        import winreg
+        reg_specs = [
+            ("vlc", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\VideoLAN\VLC", "InstallDir", "vlc.exe"),
+            ("vlc", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\VideoLAN\VLC", "InstallDir", "vlc.exe"),
+            ("vlc", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\vlc.exe", "", ""),
+            ("vlc", winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\vlc.exe", "", ""),
+            ("potplayer", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\PotPlayerMini64.exe", "", ""),
+            ("potplayer", winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\PotPlayerMini64.exe", "", ""),
+            ("mpc", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\mpc-hc64.exe", "", ""),
+            ("mpc", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\mpc-be64.exe", "", ""),
+            ("mpv", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\mpv.exe", "", ""),
+        ]
+        for kind, hive, subkey, val_name, join_exe in reg_specs:
+            try:
+                with winreg.OpenKey(hive, subkey) as k:
+                    raw_val, _ = winreg.QueryValueEx(k, val_name)
+                    val = str(raw_val or "").strip().strip('"')
+                    if val:
+                        exe = os.path.join(val, join_exe) if join_exe else val
+                        found.append((kind, exe))
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return found
+
+
 def _detect_seekable_video_player():
     """Detect installed Windows video player supporting CLI timestamp seek (VLC, mpv, PotPlayer, MPC)."""
     if sys.platform != "win32":
         return None
+    for kind, reg_exe in _lookup_win_player_registry_paths():
+        if reg_exe and os.path.isfile(reg_exe):
+            return (kind, reg_exe)
     pf = os.environ.get("ProgramFiles", r"C:\Program Files")
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     la = os.environ.get("LOCALAPPDATA", "")
+    up = os.environ.get("USERPROFILE", "")
     candidates = [
         ("vlc", [
             os.path.join(pf, "VideoLAN", "VLC", "vlc.exe"),
             os.path.join(pf86, "VideoLAN", "VLC", "vlc.exe"),
+            os.path.join(la, "Programs", "VideoLAN", "VLC", "vlc.exe") if la else "",
+            os.path.join(up, "scoop", "shims", "vlc.exe") if up else "",
             shutil.which("vlc") or "",
         ]),
         ("mpv", [
             shutil.which("mpv") or "",
+            os.path.join(up, "scoop", "shims", "mpv.exe") if up else "",
             os.path.join(pf, "mpv", "mpv.exe"),
             os.path.join(la, "Programs", "mpv", "mpv.exe") if la else "",
+            os.path.join(la, "mpv.net", "mpvnet.exe") if la else "",
         ]),
         ("potplayer", [
             os.path.join(pf, "DAUM", "PotPlayer", "PotPlayerMini64.exe"),
+            os.path.join(pf, "Kakao", "PotPlayer", "PotPlayerMini64.exe"),
             os.path.join(pf86, "DAUM", "PotPlayer", "PotPlayerMini.exe"),
+            os.path.join(pf86, "Kakao", "PotPlayer", "PotPlayerMini.exe"),
             shutil.which("PotPlayerMini64") or "",
+            shutil.which("PotPlayerMini") or "",
         ]),
         ("mpc", [
             os.path.join(pf, "MPC-HC", "mpc-hc64.exe"),
             os.path.join(pf86, "MPC-HC", "mpc-hc.exe"),
+            os.path.join(pf, "K-Lite Codec Pack", "MPC-HC64", "mpc-hc64.exe"),
+            os.path.join(pf86, "K-Lite Codec Pack", "MPC-HC64", "mpc-hc64.exe"),
+            os.path.join(pf86, "K-Lite Codec Pack", "Media Player Classic", "mpc-hc.exe"),
             os.path.join(pf, "MPC-BE x64", "mpc-be64.exe"),
             shutil.which("mpc-hc64") or "",
+            shutil.which("mpc-be64") or "",
         ]),
     ]
     for kind, paths in candidates:
@@ -19888,7 +19936,7 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
                 logger_manager.log_info(f"[SSE] Membuka folder di browser (SMB tidak ter-mount): {folder_url}")
             return True
 
-        if is_video_file and b_url:
+        if is_video_file and start_seconds > 0 and b_url:
             player = _detect_seekable_video_player()
             if player and stream_token and sys.platform == "win32":
                 stream_url = f"{b_url.rstrip('/')}/api/v1/storage/stream?path={urllib.parse.quote(rel_path)}&token={urllib.parse.quote(stream_token)}"
@@ -19896,10 +19944,10 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
                 try:
                     subprocess.Popen(cmd)
                     _show_transfer_toast(
-                        "Streaming Video di Desktop",
-                        f"Memutar {os.path.basename(rel_path)}" + (f" dari {_format_hms(start_seconds)}" if start_seconds > 0 else ""),
-                        "Streaming Video on Desktop",
-                        f"Playing {os.path.basename(rel_path)}" + (f" from {_format_hms(start_seconds)}" if start_seconds > 0 else ""),
+                        "Melanjutkan Video di Desktop",
+                        f"Memutar {os.path.basename(rel_path)} dari {_format_hms(start_seconds)}",
+                        "Resuming Video on Desktop",
+                        f"Playing {os.path.basename(rel_path)} from {_format_hms(start_seconds)}",
                         level="info",
                     )
                     logger_manager.log_info(f"[SSE] Streaming video WAN via {player[0]}: {rel_path} @{start_seconds}s")
@@ -19910,9 +19958,16 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
                 web_url = f"{b_url.rstrip('/')}/#view=explorer&open={urllib.parse.quote(rel_path)}&t={start_seconds}"
                 try:
                     os.startfile(web_url)
+                    _show_transfer_toast(
+                        "Melanjutkan Video di Browser",
+                        f"VLC/mpv tidak terpasang. Membuka {os.path.basename(rel_path)} di {_format_hms(start_seconds)}.",
+                        "Resuming Video in Browser",
+                        f"VLC/mpv not installed. Opening {os.path.basename(rel_path)} at {_format_hms(start_seconds)}.",
+                        level="info",
+                    )
                 except Exception:
                     pass
-                logger_manager.log_info(f"[SSE] Membuka video WAN di browser: {web_url}")
+                logger_manager.log_info(f"[SSE] Membuka resume video WAN di browser: {web_url}")
                 return True
 
         if b_url and sys.platform == "win32":
@@ -33653,18 +33708,45 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     cfg["clipboard_receive_image"] = bool(settings["clipboardReceiveImage"])
                 if "remoteInputEnabled" in settings:
                     cfg["remote_input_enabled"] = bool(settings["remoteInputEnabled"])
-                    if not cfg["remote_input_enabled"]:
-                        try:
-                            import remote_input_manager
+                    try:
+                        import remote_input_manager
+                        if cfg["remote_input_enabled"]:
+                            remote_input_manager.wake_remote_input_worker()
+                        else:
                             remote_input_manager.disconnect_active_remote_session()
-                        except Exception:
-                            pass
+                    except Exception:
+                        pass
                 if "allowCrossAccountOpen" in settings:
                     cfg["allow_cross_account_open"] = bool(settings["allowCrossAccountOpen"])
                     _SSE_CONFIG_RECONNECT_NEEDED.set()
                     if not cfg["allow_cross_account_open"]:
                         with _PENDING_CROSS_OPEN_LOCK:
                             _PENDING_CROSS_OPEN_QUEUE.clear()
+                    try:
+                        b_pref_url = _get_active_server_backend_url(cfg)
+                        pref_dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
+                        if b_pref_url and pref_dev_id:
+                            pref_endpoint = f"{b_pref_url.rstrip('/')}/api/v1/storage/desktop-cross-open-pref"
+                            pref_tok = _resolve_backend_bearer_token_for_url(pref_endpoint, force_refresh=False) or ""
+                            if not pref_tok:
+                                pref_srv = _select_target_server(cfg)
+                                pref_smb = config_manager.get_server_smb_source_config(pref_srv) if (pref_srv and hasattr(config_manager, "get_server_smb_source_config")) else {}
+                                pref_tok = str((pref_smb or {}).get("access_token") or "").strip()
+                            if pref_tok:
+                                def _sync_pref_bg(ep=pref_endpoint, tk=pref_tok, did=pref_dev_id, en=cfg["allow_cross_account_open"]):
+                                    try:
+                                        rq = urllib.request.Request(
+                                            ep,
+                                            data=json.dumps({"device_id": did, "allow_cross_open": en}).encode("utf-8"),
+                                            headers={"Content-Type": "application/json", "Authorization": f"Bearer {tk}"},
+                                            method="POST",
+                                        )
+                                        urllib.request.urlopen(rq, timeout=5)
+                                    except Exception:
+                                        pass
+                                threading.Thread(target=_sync_pref_bg, daemon=True).start()
+                    except Exception:
+                        pass
 
                 if "useBetaUpdates" in settings:
                     global _latest_github_update_cache
@@ -39748,16 +39830,21 @@ if __name__ == "__main__":
 
     try:
         import remote_input_manager
-        def _get_remote_conn():
+        def _get_remote_conn(force_refresh: bool = False):
             try:
                 cfg = config_manager.load_or_create_config()
                 enabled = bool(cfg.get("remote_input_enabled", False))
                 if not enabled:
                     return {"enabled": False}
                 srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
-                urls = _get_backend_url_candidates(cfg, srv=srv) or []
-                url = str(urls[0]).strip().rstrip("/") if urls else ""
-                tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/remote/targets", force_refresh=False) if url else ""
+                url = str(_get_active_server_backend_url(cfg) or "").strip().rstrip("/")
+                if not url:
+                    urls = _get_backend_url_candidates(cfg, srv=srv) or []
+                    url = str(urls[0]).strip().rstrip("/") if urls else ""
+                tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/remote/targets", force_refresh=force_refresh) if url else ""
+                if not tok and srv and hasattr(config_manager, "get_server_smb_source_config"):
+                    smb_cfg = config_manager.get_server_smb_source_config(srv) or {}
+                    tok = str(smb_cfg.get("access_token") or "").strip()
                 ident = _get_desktop_device_identity()
                 return {
                     "enabled": True,
@@ -39772,7 +39859,7 @@ if __name__ == "__main__":
         def _on_remote_toast(title, msg):
             _show_transfer_toast(title, msg, title, msg, level="info")
 
-        remote_input_manager.start_remote_input_worker(_get_remote_conn, _on_remote_toast)
+        remote_input_manager.start_remote_input_worker(_get_remote_conn, _on_remote_toast, log_fn=logger_manager.log_info)
     except Exception:
         pass
 

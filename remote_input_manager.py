@@ -20,10 +20,16 @@ import urllib.parse
 from typing import Any, Callable, Dict, Optional
 
 _WORKER_STOP = threading.Event()
+_WORKER_WAKE = threading.Event()
 _WORKER_LOCK = threading.Lock()
 _WORKER_THREAD: Optional[threading.Thread] = None
 _ACTIVE_WS_LOCK = threading.Lock()
 _ACTIVE_WS: Optional["_SimpleWsClient"] = None
+
+
+def wake_remote_input_worker() -> None:
+    """Wake the worker loop immediately when remote input is toggled ON."""
+    _WORKER_WAKE.set()
 
 _NAV_VK_MAP = {
     "enter": 0x0D,
@@ -123,9 +129,12 @@ class _SimpleWsClient:
         self.sock = raw_sock
 
         sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        origin_scheme = "https" if scheme == "wss" else "http"
+        host_hdr = f"{host}:{port}" if parsed.port else host
         req_lines = [
             f"GET {path_q} HTTP/1.1",
-            f"Host: {host}:{port}" if parsed.port else f"Host: {host}",
+            f"Host: {host_hdr}",
+            f"Origin: {origin_scheme}://{host_hdr}",
             "Upgrade: websocket",
             "Connection: Upgrade",
             f"Sec-WebSocket-Key: {sec_key}",
@@ -379,15 +388,25 @@ def disconnect_active_remote_session() -> None:
         ws.close()
 
 
-def _worker_loop(get_conn_fn: Callable[[], Dict[str, Any]], on_toast_fn: Optional[Callable] = None) -> None:
+def _worker_loop(
+    get_conn_fn: Callable[..., Dict[str, Any]],
+    on_toast_fn: Optional[Callable] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+) -> None:
     global _ACTIVE_WS
     backoff = 2.0
+    force_refresh_next = False
     while not _WORKER_STOP.is_set():
+        _WORKER_WAKE.clear()
         info = {}
         try:
-            info = get_conn_fn() or {}
+            try:
+                info = get_conn_fn(force_refresh=force_refresh_next) or {}
+            except TypeError:
+                info = get_conn_fn() or {}
         except Exception:
             info = {}
+        force_refresh_next = False
         enabled = bool(info.get("enabled", False))
         backend_url = str(info.get("backend_url") or "").strip().rstrip("/")
         token = str(info.get("token") or "").strip()
@@ -396,7 +415,7 @@ def _worker_loop(get_conn_fn: Callable[[], Dict[str, Any]], on_toast_fn: Optiona
 
         if not enabled or not backend_url or not token or not device_id:
             disconnect_active_remote_session()
-            _WORKER_STOP.wait(3.0)
+            _WORKER_WAKE.wait(3.0)
             continue
 
         ws_base = backend_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
@@ -411,6 +430,11 @@ def _worker_loop(get_conn_fn: Callable[[], Dict[str, Any]], on_toast_fn: Optiona
             with _ACTIVE_WS_LOCK:
                 _ACTIVE_WS = ws
             backoff = 2.0
+            if log_fn:
+                try:
+                    log_fn(f"[RemoteInput] Agen WebSocket terhubung ke {backend_url} sebagai '{device_name}' ({device_id})")
+                except Exception:
+                    pass
             last_ping = time.time()
             while not _WORKER_STOP.is_set():
                 cur_cfg = {}
@@ -442,29 +466,38 @@ def _worker_loop(get_conn_fn: Callable[[], Dict[str, Any]], on_toast_fn: Optiona
                     on_toast_fn("Remote Touchpad Terputus", "Sesi kontrol jarak jauh selesai.")
                 elif mtype not in ("pong", "ping"):
                     dispatch_remote_input_event(parsed)
-        except Exception:
-            pass
+        except Exception as exc:
+            err_s = str(exc)
+            if any(k in err_s for k in ("401", "403", "4401")):
+                force_refresh_next = True
+            if log_fn:
+                try:
+                    log_fn(f"[RemoteInput] Koneksi WebSocket terputus ({ws_base}): {exc}")
+                except Exception:
+                    pass
         finally:
             with _ACTIVE_WS_LOCK:
                 if _ACTIVE_WS is ws:
                     _ACTIVE_WS = None
             ws.close()
-        _WORKER_STOP.wait(backoff)
+        _WORKER_WAKE.wait(backoff)
         backoff = min(20.0, backoff * 1.5)
 
 
 def start_remote_input_worker(
-    get_conn_fn: Callable[[], Dict[str, Any]],
+    get_conn_fn: Callable[..., Dict[str, Any]],
     on_toast_fn: Optional[Callable] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
 ) -> None:
     global _WORKER_THREAD
     with _WORKER_LOCK:
         if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
             return
         _WORKER_STOP.clear()
+        _WORKER_WAKE.clear()
         _WORKER_THREAD = threading.Thread(
             target=_worker_loop,
-            args=(get_conn_fn, on_toast_fn),
+            args=(get_conn_fn, on_toast_fn, log_fn),
             name="RemoteInputWorker",
             daemon=True,
         )
@@ -474,6 +507,7 @@ def start_remote_input_worker(
 def stop_remote_input_worker() -> None:
     global _WORKER_THREAD
     _WORKER_STOP.set()
+    _WORKER_WAKE.set()
     disconnect_active_remote_session()
     with _WORKER_LOCK:
         _WORKER_THREAD = None

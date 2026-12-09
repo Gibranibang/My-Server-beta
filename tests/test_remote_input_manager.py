@@ -45,6 +45,10 @@ class TestRemoteInputManager(unittest.TestCase):
             if isinstance(st, dict):
                 self.assertFalse(st["remoteInputEnabled"])
 
+    def test_protected_control_prefixes_include_remote_and_storage(self):
+        self.assertIn("/api/v1/remote/", core._PROTECTED_CONTROL_PREFIXES)
+        self.assertIn("/api/v1/storage/", core._PROTECTED_CONTROL_PREFIXES)
+
 
 if __name__ == "__main__":
     unittest.main()

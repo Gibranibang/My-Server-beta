@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.13",
+        "channel": "Beta",
+        "date": "2026-12-09",
+        "highlights": [
+            "Perbaikan Remote Touchpad: _PROTECTED_CONTROL_PREFIXES kini menyertakan /api/v1/remote/ & /api/v1/storage/ sehingga token JWT Desktop selalu terkirim.",
+            "Open on Desktop normal kini selalu membuka file asli secara native (bukan link browser), dan deteksi VLC/mpv/PotPlayer/MPC diperluas lewat Registry Windows untuk resume timeline video."
+        ]
+    },
+    {
         "version": "4.11.12",
         "channel": "Beta",
         "date": "2026-12-09",

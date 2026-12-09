@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.7"
+APP_VERSION_NUMBER = "4.11.8"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -19054,6 +19054,154 @@ def _handle_explorer_hotkey_setting(body=None):
     return 200, {"success": True, "enabled": bool((cfg or {}).get("explorer_hotkey_enabled", True))}
 
 
+_DANGEROUS_REMOTE_OPEN_EXTS = {
+    ".exe", ".bat", ".cmd", ".ps1", ".msi", ".vbs", ".js", ".jse",
+    ".wsf", ".wsh", ".scr", ".pif", ".com", ".lnk", ".reg", ".hta",
+}
+
+
+def _resolve_mounted_smb_path_for_relative(rel_path: str) -> str:
+    """Resolve a backend relative_path to an existing file/folder on a mounted Windows SMB drive."""
+    if sys.platform != "win32" or not rel_path:
+        return ""
+    parts = [p for p in rel_path.replace("\\", "/").strip("/").split("/") if p]
+    if not parts:
+        return ""
+    drive_letters = []
+    try:
+        for drv in list(globals().get("cached_drives_data") or []):
+            dl = str((drv or {}).get("drive_letter") or "").strip().rstrip("\\").upper()
+            if len(dl) == 2 and dl[1] == ":" and dl not in drive_letters:
+                drive_letters.append(dl)
+    except Exception:
+        pass
+    for dl in drive_letters:
+        candidates = [os.path.join(f"{dl}\\", *parts)]
+        if len(parts) > 1:
+            candidates.append(os.path.join(f"{dl}\\", *parts[1:]))
+        for cand in candidates:
+            try:
+                if os.path.exists(cand):
+                    return cand
+            except Exception:
+                pass
+    return ""
+
+
+def _open_local_path_safely(local_path: str, is_dir: bool = False) -> bool:
+    """Open a file in its default Windows app or a folder in Explorer; never auto-execute dangerous extensions."""
+    if sys.platform != "win32" or not local_path:
+        return False
+    try:
+        if is_dir:
+            try:
+                os.startfile(local_path)
+            except Exception:
+                subprocess.Popen(["explorer.exe", local_path])
+            return True
+        ext = os.path.splitext(local_path)[1].lower()
+        if ext in _DANGEROUS_REMOTE_OPEN_EXTS:
+            subprocess.Popen(["explorer.exe", f"/select,{local_path}"])
+            return True
+        os.startfile(local_path)
+        return True
+    except Exception as exc:
+        logger_manager.log_warning(f"[SSE] Gagal membuka path lokal '{local_path}': {exc}")
+        return False
+
+
+def _prune_remote_open_cache(cache_dir: str, max_age_sec: int = 86400) -> None:
+    """Remove cached remote-opened files older than max_age_sec."""
+    try:
+        if not os.path.isdir(cache_dir):
+            return
+        now = time.time()
+        for root_d, _, files in os.walk(cache_dir):
+            for fname in files:
+                fpath = os.path.join(root_d, fname)
+                try:
+                    if now - os.path.getmtime(fpath) > max_age_sec:
+                        os.remove(fpath)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _remote_open_file_via_http(backend_url: str, auth_token: str, rel_path: str, device_id: str) -> bool:
+    """Stream-download a file from Backend into local cache and open it in the default Windows app."""
+    if not backend_url or not rel_path:
+        return False
+    fname = os.path.basename(rel_path.replace("\\", "/").rstrip("/")) or "file"
+    try:
+        _show_transfer_toast(
+            "Membuka di Desktop",
+            f"Mengunduh dan membuka {fname}...",
+            "Opening on Desktop",
+            f"Downloading and opening {fname}...",
+            level="info",
+        )
+    except Exception:
+        pass
+
+    base_cache = os.path.join(
+        os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+        "MyServer",
+        "RemoteOpen",
+    )
+    _prune_remote_open_cache(base_cache)
+
+    safe_parts = [
+        re.sub(r'[<>:"|?*\x00-\x1f]', "_", p)
+        for p in rel_path.replace("\\", "/").strip("/").split("/")
+        if p and p not in (".", "..")
+    ]
+    if not safe_parts:
+        return False
+    dest_path = os.path.join(base_cache, *safe_parts)
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    part_path = dest_path + ".part"
+
+    dl_url = f"{backend_url.rstrip('/')}/api/v1/storage/download?path={urllib.parse.quote(rel_path)}"
+    headers = {"User-Agent": "MyServer-Desktop-Companion"}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+    if device_id:
+        headers["X-MyServer-Device-Id"] = device_id
+
+    try:
+        req = urllib.request.Request(dl_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            with open(part_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+        os.replace(part_path, dest_path)
+        logger_manager.log_info(f"[SSE] File diunduh dan dibuka di Desktop: {dest_path}")
+        _open_local_path_safely(dest_path, is_dir=False)
+        return True
+    except Exception as exc:
+        try:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        except Exception:
+            pass
+        logger_manager.log_warning(f"[SSE] Gagal mengunduh/membuka file '{rel_path}': {exc}")
+        try:
+            _show_transfer_toast(
+                "Gagal Membuka File",
+                f"Tidak dapat mengunduh {fname} dari server.",
+                "Failed to Open File",
+                f"Could not download {fname} from server.",
+                level="error",
+            )
+        except Exception:
+            pass
+        return False
+
+
 def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -> bool:
     """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, device_revoked, acl_changed)."""
     supported = ("desktop_clipboard_copy", "desktop_open_explorer", "device_revoked", "acl_changed")
@@ -19119,25 +19267,41 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         if not rel_path or ".." in rel_path.split("/") or "\x00" in rel_path:
             return False
         is_dir = bool(inner.get("is_dir", False))
-        # Resolve UNC or mounted drive path
-        target_host = ""
+        # Path 1: Instant open via mounted Windows SMB drive (editable in-place)
+        local_smb = _resolve_mounted_smb_path_for_relative(rel_path)
+        if local_smb:
+            _open_local_path_safely(local_smb, is_dir=is_dir)
+            logger_manager.log_info(f"[SSE] Membuka langsung dari SMB: {local_smb}")
+            return True
+
+        # Path 2: Universal HTTP fallback (works over WAN, Cloudflare Tunnel, EasyTier, or unmounted SMB)
+        b_url = ""
         try:
-            b_url = _get_active_server_backend_url(cfg_s or config_manager.load_or_create_config(), target_server_id=srv_s.get("id"))
-            if b_url:
-                target_host = urllib.parse.urlsplit(b_url).hostname or ""
+            b_url = _get_active_server_backend_url(
+                cfg_s or config_manager.load_or_create_config(),
+                target_server_id=srv_s.get("id"),
+            ) or ""
         except Exception:
-            pass
-        win_sub = rel_path.replace("/", "\\")
-        target_unc = f"\\\\{target_host}\\{win_sub}" if target_host else win_sub
-        try:
-            if sys.platform == "win32":
-                if is_dir:
-                    subprocess.Popen(["explorer.exe", target_unc])
-                else:
-                    subprocess.Popen(["explorer.exe", f"/select,{target_unc}"])
-            logger_manager.log_info(f"[SSE] Membuka di Windows Explorer: {target_unc}")
-        except Exception as exc:
-            logger_manager.log_warning(f"[SSE] Gagal membuka Windows Explorer: {exc}")
+            b_url = ""
+        auth_token = str((smb_cfg or {}).get("access_token") or "").strip()
+
+        if is_dir:
+            if b_url and sys.platform == "win32":
+                folder_url = f"{b_url.rstrip('/')}/#view=explorer&path={urllib.parse.quote(rel_path)}"
+                try:
+                    os.startfile(folder_url)
+                except Exception:
+                    pass
+                logger_manager.log_info(f"[SSE] Membuka folder di browser (SMB tidak ter-mount): {folder_url}")
+            return True
+
+        if b_url and sys.platform == "win32":
+            threading.Thread(
+                target=_remote_open_file_via_http,
+                args=(b_url, auth_token, rel_path, local_dev_id),
+                daemon=True,
+            ).start()
+            logger_manager.log_info(f"[SSE] Memulai unduh & buka file via HTTP: {rel_path}")
         return True
 
     # Default: desktop_clipboard_copy

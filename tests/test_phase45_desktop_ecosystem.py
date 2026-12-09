@@ -70,6 +70,41 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
             self.assertTrue(ok_rev)
             save_smb.assert_called_once()
 
+    def test_open_local_path_safely_blocks_exe_auto_exec(self):
+        with mock.patch.object(core.sys, "platform", "win32"), \
+             mock.patch.object(core.os, "startfile", create=True) as m_start, \
+             mock.patch.object(core.subprocess, "Popen") as m_popen:
+            self.assertTrue(core._open_local_path_safely("Z:\\Docs\\report.pdf", is_dir=False))
+            m_start.assert_called_once_with("Z:\\Docs\\report.pdf")
+            m_popen.assert_not_called()
+
+            m_start.reset_mock()
+            self.assertTrue(core._open_local_path_safely("Z:\\Tools\\setup.exe", is_dir=False))
+            m_start.assert_not_called()
+            m_popen.assert_called_once_with(["explorer.exe", "/select,Z:\\Tools\\setup.exe"])
+
+    def test_remote_open_file_via_http_downloads_and_opens(self):
+        import io
+        import tempfile
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(core.os.environ, {"LOCALAPPDATA": td}), \
+                 mock.patch.object(core.urllib.request, "urlopen", return_value=_FakeResp(b"hello-pdf")), \
+                 mock.patch.object(core, "_open_local_path_safely") as m_open, \
+                 mock.patch.object(core, "_show_transfer_toast"):
+                ok = core._remote_open_file_via_http("https://myserver.example", "jwt-tok", "Docs/test.pdf", "desktop-1")
+                self.assertTrue(ok)
+                m_open.assert_called_once()
+                opened_path = m_open.call_args[0][0]
+                self.assertTrue(opened_path.endswith("test.pdf"))
+                self.assertEqual(Path(opened_path).read_bytes(), b"hello-pdf")
+
 
 if __name__ == "__main__":
     unittest.main()

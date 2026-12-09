@@ -666,6 +666,8 @@ export const DEFAULT_SETTINGS: Settings = {
 
   clipboardReceiveImage: true,
 
+  remoteInputEnabled: false,
+
   explorerContextMenuEnabled: false,
 
   explorerHotkeyEnabled: true,

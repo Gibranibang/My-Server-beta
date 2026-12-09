@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.10"
+APP_VERSION_NUMBER = "4.11.11"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2432,6 +2432,7 @@ def _build_load_settings_payload() -> dict:
         "clipboardReceiveText": bool(cfg.get("clipboard_receive_text", True)),
         "clipboardSendImage": bool(cfg.get("clipboard_send_image", True)),
         "clipboardReceiveImage": bool(cfg.get("clipboard_receive_image", True)),
+        "remoteInputEnabled": bool(cfg.get("remote_input_enabled", False)),
         "appEntryOpen": str(cfg.get("app_entry_open", "window")),
         "showTraffic": bool(cfg.get("show_traffic", True)),
         "autoOpenMiniTray": bool(cfg.get("auto_open_mini_tray", True)),
@@ -19494,6 +19495,11 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
             if smb_mount_manager and hasattr(smb_mount_manager, "clear_smb_share_cache"):
                 smb_mount_manager.clear_smb_share_cache()
             _wipe_remote_open_account_cache(str(srv_s.get("id") or ""), event_user or active_user)
+            try:
+                import remote_input_manager
+                remote_input_manager.disconnect_active_remote_session()
+            except Exception:
+                pass
             logger_manager.log_warning(f"[SSE] Perangkat ini ({ev_dev_id}) dicabut dari Backend. Sesi dan cache dibersihkan.")
         except Exception:
             pass
@@ -33340,6 +33346,14 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     cfg["clipboard_send_image"] = bool(settings["clipboardSendImage"])
                 if "clipboardReceiveImage" in settings:
                     cfg["clipboard_receive_image"] = bool(settings["clipboardReceiveImage"])
+                if "remoteInputEnabled" in settings:
+                    cfg["remote_input_enabled"] = bool(settings["remoteInputEnabled"])
+                    if not cfg["remote_input_enabled"]:
+                        try:
+                            import remote_input_manager
+                            remote_input_manager.disconnect_active_remote_session()
+                        except Exception:
+                            pass
 
                 if "useBetaUpdates" in settings:
                     global _latest_github_update_cache
@@ -37625,6 +37639,11 @@ def shutdown_background_daemons():
         _prune_remote_open_cache()
     except Exception:
         pass
+    try:
+        import remote_input_manager
+        remote_input_manager.stop_remote_input_worker()
+    except Exception:
+        pass
 
     try:
         _unmount_myserver_smb_drives(
@@ -39393,6 +39412,36 @@ if __name__ == "__main__":
             except Exception:
                 return {}
         clipboard_sync_manager.start_clipboard_sync_worker(_get_clip_conn)
+    except Exception:
+        pass
+
+    try:
+        import remote_input_manager
+        def _get_remote_conn():
+            try:
+                cfg = config_manager.load_or_create_config()
+                enabled = bool(cfg.get("remote_input_enabled", False))
+                if not enabled:
+                    return {"enabled": False}
+                srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
+                urls = _get_backend_url_candidates(cfg, srv=srv) or []
+                url = str(urls[0]).strip().rstrip("/") if urls else ""
+                tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/remote/targets", force_refresh=False) if url else ""
+                ident = _get_desktop_device_identity()
+                return {
+                    "enabled": True,
+                    "backend_url": url,
+                    "token": tok or "",
+                    "device_id": str(ident.get("device_id") or "").strip(),
+                    "device_name": str(ident.get("device_name") or socket.gethostname() or "").strip(),
+                }
+            except Exception:
+                return {"enabled": False}
+
+        def _on_remote_toast(title, msg):
+            _show_transfer_toast(title, msg, title, msg, level="info")
+
+        remote_input_manager.start_remote_input_worker(_get_remote_conn, _on_remote_toast)
     except Exception:
         pass
 

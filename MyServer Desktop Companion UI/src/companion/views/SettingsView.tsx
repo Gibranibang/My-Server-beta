@@ -885,6 +885,12 @@ export default function SettingsView() {
               caption={t("clip_receive_image_desc", "Copy incoming Android screenshots to Windows")}
               settingKey="clipboardReceiveImage"
             />
+            <SettingToggleRow
+              icon={ClipboardCopy}
+              label={t("remote_input_label", "Allow Remote Touchpad & Media Control")}
+              caption={t("remote_input_desc", "Off by default. Allow your phone on the same account to control mouse, keyboard, and media on this PC.")}
+              settingKey="remoteInputEnabled"
+            />
           </div>
         </AccordionSection>
 

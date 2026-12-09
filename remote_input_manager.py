@@ -1,0 +1,479 @@
+"""
+Zero-dependency RFC 6455 WebSocket Agent + Win32 SendInput Remote Touchpad/Keyboard/Media Driver
+(MyServer Desktop Companion)
+- Opt-in only (default OFF in settings).
+- Strictly executes allowlisted pointer, wheel, media key, nav key, and Unicode text events.
+"""
+
+import base64
+import ctypes
+import hashlib
+import json
+import os
+import socket
+import ssl
+import struct
+import sys
+import threading
+import time
+import urllib.parse
+from typing import Any, Callable, Dict, Optional
+
+_WORKER_STOP = threading.Event()
+_WORKER_LOCK = threading.Lock()
+_WORKER_THREAD: Optional[threading.Thread] = None
+_ACTIVE_WS_LOCK = threading.Lock()
+_ACTIVE_WS: Optional["_SimpleWsClient"] = None
+
+_NAV_VK_MAP = {
+    "enter": 0x0D,
+    "backspace": 0x08,
+    "escape": 0x1B,
+    "tab": 0x09,
+    "space": 0x20,
+    "up": 0x26,
+    "down": 0x28,
+    "left": 0x25,
+    "right": 0x27,
+    "home": 0x24,
+    "end": 0x23,
+    "pageup": 0x21,
+    "pagedown": 0x22,
+}
+
+_MEDIA_VK_MAP = {
+    "play_pause": 0xB3,
+    "vol_up": 0xAF,
+    "vol_down": 0xAE,
+    "mute": 0xAD,
+    "next": 0xB0,
+    "prev": 0xB1,
+    "seek_back": 0x25,  # Left arrow (universal seek back in VLC/mpv/YouTube)
+    "seek_fwd": 0x27,   # Right arrow (universal seek forward)
+    "fullscreen": 0x46,  # 'F' key (VLC/mpv/PotPlayer/YouTube fullscreen)
+}
+
+
+def build_ws_frame(opcode: int, payload: bytes, masked: bool = True) -> bytes:
+    """Encode an RFC 6455 WebSocket frame."""
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    mask_bit = 0x80 if masked else 0x00
+    if n < 126:
+        header.append(mask_bit | n)
+    elif n < 65536:
+        header.append(mask_bit | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(mask_bit | 127)
+        header.extend(struct.pack("!Q", n))
+    if not masked:
+        return bytes(header) + payload
+    mask_key = os.urandom(4)
+    header.extend(mask_key)
+    masked_payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return bytes(header) + masked_payload
+
+
+def decode_ws_frame_from_stream(read_exact_fn: Callable[[int], bytes]):
+    """Decode a single RFC 6455 WebSocket frame using read_exact_fn(n)."""
+    hdr = read_exact_fn(2)
+    b1, b2 = hdr[0], hdr[1]
+    opcode = b1 & 0x0F
+    is_masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", read_exact_fn(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", read_exact_fn(8))[0]
+    if length > 65536:
+        raise ValueError("WebSocket frame too large")
+    mask_key = read_exact_fn(4) if is_masked else b""
+    payload = read_exact_fn(length) if length > 0 else b""
+    if is_masked and length > 0:
+        payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+    return opcode, payload
+
+
+class _SimpleWsClient:
+    """Minimal blocking RFC 6455 WebSocket client over ws:// or wss://."""
+
+    def __init__(self, url: str, timeout: float = 20.0):
+        self.url = url
+        self.timeout = timeout
+        self.sock: Optional[socket.socket] = None
+        self._send_lock = threading.Lock()
+
+    def connect(self) -> None:
+        parsed = urllib.parse.urlsplit(self.url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("ws", "wss"):
+            raise ValueError(f"Unsupported scheme: {scheme}")
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "wss" else 80)
+        path_q = parsed.path or "/"
+        if parsed.query:
+            path_q = f"{path_q}?{parsed.query}"
+
+        raw_sock = socket.create_connection((host, port), timeout=self.timeout)
+        if scheme == "wss":
+            ctx = ssl.create_default_context()
+            raw_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+        raw_sock.settimeout(self.timeout)
+        self.sock = raw_sock
+
+        sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        req_lines = [
+            f"GET {path_q} HTTP/1.1",
+            f"Host: {host}:{port}" if parsed.port else f"Host: {host}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {sec_key}",
+            "Sec-WebSocket-Version: 13",
+            "User-Agent: MyServer-Desktop-Companion",
+            "",
+            "",
+        ]
+        self.sock.sendall("\r\n".join(req_lines).encode("ascii"))
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.sock.recv(2048)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed")
+            buf += chunk
+            if len(buf) > 16384:
+                raise ConnectionError("Handshake headers too large")
+        status_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+        if "101" not in status_line:
+            raise ConnectionError(f"WebSocket rejected: {status_line}")
+
+    def _read_exact(self, n: int) -> bytes:
+        assert self.sock is not None
+        out = bytearray()
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            out.extend(chunk)
+        return bytes(out)
+
+    def send_text(self, text: str) -> None:
+        if not self.sock:
+            return
+        with self._send_lock:
+            self.sock.sendall(build_ws_frame(0x1, text.encode("utf-8"), masked=True))
+
+    def send_pong(self, data: bytes = b"") -> None:
+        if not self.sock:
+            return
+        with self._send_lock:
+            self.sock.sendall(build_ws_frame(0xA, data, masked=True))
+
+    def recv_text(self) -> Optional[str]:
+        while True:
+            opcode, payload = decode_ws_frame_from_stream(self._read_exact)
+            if opcode == 0x8:  # Close
+                return None
+            if opcode == 0x9:  # Ping
+                self.send_pong(payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode == 0x1:  # Text
+                return payload.decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        s = self.sock
+        self.sock = None
+        if s is not None:
+            try:
+                s.sendall(build_ws_frame(0x8, b"", masked=True))
+            except Exception:
+                pass
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+class _Win32InputDriver:
+    """Safe Win32 SendInput dispatcher for mouse, scroll, keyboard, and media keys."""
+
+    INPUT_MOUSE = 0
+    INPUT_KEYBOARD = 1
+    MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_RIGHTDOWN = 0x0008
+    MOUSEEVENTF_RIGHTUP = 0x0010
+    MOUSEEVENTF_MIDDLEDOWN = 0x0020
+    MOUSEEVENTF_MIDDLEUP = 0x0040
+    MOUSEEVENTF_WHEEL = 0x0800
+    MOUSEEVENTF_HWHEEL = 0x01000
+    KEYEVENTF_KEYUP = 0x0002
+    KEYEVENTF_UNICODE = 0x0004
+
+    def __init__(self):
+        self._initialized = False
+        self._send_input = None
+        self._INPUT = None
+        self._MOUSEINPUT = None
+        self._KEYBDINPUT = None
+
+    def _ensure_init(self) -> bool:
+        if self._initialized:
+            return self._send_input is not None
+        self._initialized = True
+        if sys.platform != "win32":
+            return False
+        try:
+            ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
+
+            class MOUSEINPUT(ctypes.Structure):
+                _fields_ = [
+                    ("dx", ctypes.c_long),
+                    ("dy", ctypes.c_long),
+                    ("mouseData", ctypes.c_ulong),
+                    ("dwFlags", ctypes.c_ulong),
+                    ("time", ctypes.c_ulong),
+                    ("dwExtraInfo", ULONG_PTR),
+                ]
+
+            class KEYBDINPUT(ctypes.Structure):
+                _fields_ = [
+                    ("wVk", ctypes.c_ushort),
+                    ("wScan", ctypes.c_ushort),
+                    ("dwFlags", ctypes.c_ulong),
+                    ("time", ctypes.c_ulong),
+                    ("dwExtraInfo", ULONG_PTR),
+                ]
+
+            class HARDWAREINPUT(ctypes.Structure):
+                _fields_ = [
+                    ("uMsg", ctypes.c_ulong),
+                    ("wParamL", ctypes.c_ushort),
+                    ("wParamH", ctypes.c_ushort),
+                ]
+
+            class _INPUT_UNION(ctypes.Union):
+                _fields_ = [
+                    ("mi", MOUSEINPUT),
+                    ("ki", KEYBDINPUT),
+                    ("hi", HARDWAREINPUT),
+                ]
+
+            class INPUT(ctypes.Structure):
+                _anonymous_ = ("u",)
+                _fields_ = [
+                    ("type", ctypes.c_ulong),
+                    ("u", _INPUT_UNION),
+                ]
+
+            self._INPUT = INPUT
+            self._MOUSEINPUT = MOUSEINPUT
+            self._KEYBDINPUT = KEYBDINPUT
+            self._send_input = ctypes.windll.user32.SendInput
+            return True
+        except Exception:
+            self._send_input = None
+            return False
+
+    def _emit_mouse(self, dx: int = 0, dy: int = 0, data: int = 0, flags: int = 0) -> None:
+        if not self._ensure_init():
+            return
+        inp = self._INPUT(type=self.INPUT_MOUSE)
+        inp.mi = self._MOUSEINPUT(dx=dx, dy=dy, mouseData=ctypes.c_ulong(data & 0xFFFFFFFF), dwFlags=flags, time=0, dwExtraInfo=0)
+        self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+    def _emit_vk(self, vk: int, up: bool = False) -> None:
+        if not self._ensure_init():
+            return
+        inp = self._INPUT(type=self.INPUT_KEYBOARD)
+        inp.ki = self._KEYBDINPUT(wVk=vk, wScan=0, dwFlags=(self.KEYEVENTF_KEYUP if up else 0), time=0, dwExtraInfo=0)
+        self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+    def _emit_unicode_char(self, code_unit: int) -> None:
+        if not self._ensure_init():
+            return
+        for flags in (self.KEYEVENTF_UNICODE, self.KEYEVENTF_UNICODE | self.KEYEVENTF_KEYUP):
+            inp = self._INPUT(type=self.INPUT_KEYBOARD)
+            inp.ki = self._KEYBDINPUT(wVk=0, wScan=code_unit, dwFlags=flags, time=0, dwExtraInfo=0)
+            self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+    def dispatch(self, ev: Dict[str, Any]) -> bool:
+        ev_type = str(ev.get("type") or "").lower()
+        if ev_type == "move":
+            dx = max(-200, min(200, int(ev.get("dx", 0))))
+            dy = max(-200, min(200, int(ev.get("dy", 0))))
+            self._emit_mouse(dx=dx, dy=dy, flags=self.MOUSEEVENTF_MOVE)
+            return True
+        if ev_type == "click":
+            btn = str(ev.get("button") or "left").lower()
+            act = str(ev.get("action") or "click").lower()
+            down_f, up_f = {
+                "left": (self.MOUSEEVENTF_LEFTDOWN, self.MOUSEEVENTF_LEFTUP),
+                "right": (self.MOUSEEVENTF_RIGHTDOWN, self.MOUSEEVENTF_RIGHTUP),
+                "middle": (self.MOUSEEVENTF_MIDDLEDOWN, self.MOUSEEVENTF_MIDDLEUP),
+            }.get(btn, (self.MOUSEEVENTF_LEFTDOWN, self.MOUSEEVENTF_LEFTUP))
+            if act == "down":
+                self._emit_mouse(flags=down_f)
+            elif act == "up":
+                self._emit_mouse(flags=up_f)
+            elif act == "dblclick":
+                self._emit_mouse(flags=down_f | up_f)
+                self._emit_mouse(flags=down_f | up_f)
+            else:
+                self._emit_mouse(flags=down_f)
+                self._emit_mouse(flags=up_f)
+            return True
+        if ev_type == "scroll":
+            dy = max(-240, min(240, int(ev.get("dy", 0))))
+            dx = max(-240, min(240, int(ev.get("dx", 0))))
+            if dy != 0:
+                self._emit_mouse(data=dy, flags=self.MOUSEEVENTF_WHEEL)
+            if dx != 0:
+                self._emit_mouse(data=dx, flags=self.MOUSEEVENTF_HWHEEL)
+            return True
+        if ev_type == "media":
+            vk = _MEDIA_VK_MAP.get(str(ev.get("action") or "").lower())
+            if not vk:
+                return False
+            self._emit_vk(vk, up=False)
+            self._emit_vk(vk, up=True)
+            return True
+        if ev_type == "key":
+            vk = _NAV_VK_MAP.get(str(ev.get("name") or "").lower())
+            if not vk:
+                return False
+            self._emit_vk(vk, up=False)
+            self._emit_vk(vk, up=True)
+            return True
+        if ev_type == "text":
+            txt = str(ev.get("text") or "")[:120]
+            if not txt:
+                return False
+            for ch in txt:
+                if ord(ch) < 32:
+                    continue
+                utf16 = ch.encode("utf-16-le")
+                for i in range(0, len(utf16), 2):
+                    self._emit_unicode_char(int.from_bytes(utf16[i:i+2], "little"))
+            return True
+        return False
+
+
+_DRIVER = _Win32InputDriver()
+
+
+def dispatch_remote_input_event(ev: Dict[str, Any]) -> bool:
+    """Public dispatcher entry point (easy to mock in unit tests)."""
+    return _DRIVER.dispatch(ev)
+
+
+def disconnect_active_remote_session() -> None:
+    """Immediately drop any active controller/agent WebSocket (e.g. on toggle-off or revoke)."""
+    with _ACTIVE_WS_LOCK:
+        ws = _ACTIVE_WS
+    if ws is not None:
+        ws.close()
+
+
+def _worker_loop(get_conn_fn: Callable[[], Dict[str, Any]], on_toast_fn: Optional[Callable] = None) -> None:
+    global _ACTIVE_WS
+    backoff = 2.0
+    while not _WORKER_STOP.is_set():
+        info = {}
+        try:
+            info = get_conn_fn() or {}
+        except Exception:
+            info = {}
+        enabled = bool(info.get("enabled", False))
+        backend_url = str(info.get("backend_url") or "").strip().rstrip("/")
+        token = str(info.get("token") or "").strip()
+        device_id = str(info.get("device_id") or "").strip()
+        device_name = str(info.get("device_name") or device_id).strip()
+
+        if not enabled or not backend_url or not token or not device_id:
+            disconnect_active_remote_session()
+            _WORKER_STOP.wait(3.0)
+            continue
+
+        ws_base = backend_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+        qs = urllib.parse.urlencode(
+            {"token": token, "device_id": device_id, "device_name": device_name}
+        )
+        ws_url = f"{ws_base}/api/v1/remote/ws/agent?{qs}"
+
+        ws = _SimpleWsClient(ws_url, timeout=30.0)
+        try:
+            ws.connect()
+            with _ACTIVE_WS_LOCK:
+                _ACTIVE_WS = ws
+            backoff = 2.0
+            last_ping = time.time()
+            while not _WORKER_STOP.is_set():
+                cur_cfg = {}
+                try:
+                    cur_cfg = get_conn_fn() or {}
+                except Exception:
+                    pass
+                if not bool(cur_cfg.get("enabled", False)):
+                    break
+                if time.time() - last_ping > 20.0:
+                    ws.send_text("ping")
+                    last_ping = time.time()
+                try:
+                    raw_msg = ws.recv_text()
+                except socket.timeout:
+                    continue
+                if raw_msg is None:
+                    break
+                try:
+                    parsed = json.loads(raw_msg)
+                except Exception:
+                    continue
+                if not isinstance(parsed, dict):
+                    continue
+                mtype = str(parsed.get("type") or "").lower()
+                if mtype == "session_start" and on_toast_fn:
+                    on_toast_fn("Remote Touchpad Aktif", "Ponsel terhubung untuk kontrol jarak jauh.")
+                elif mtype == "session_end" and on_toast_fn:
+                    on_toast_fn("Remote Touchpad Terputus", "Sesi kontrol jarak jauh selesai.")
+                elif mtype not in ("pong", "ping"):
+                    dispatch_remote_input_event(parsed)
+        except Exception:
+            pass
+        finally:
+            with _ACTIVE_WS_LOCK:
+                if _ACTIVE_WS is ws:
+                    _ACTIVE_WS = None
+            ws.close()
+        _WORKER_STOP.wait(backoff)
+        backoff = min(20.0, backoff * 1.5)
+
+
+def start_remote_input_worker(
+    get_conn_fn: Callable[[], Dict[str, Any]],
+    on_toast_fn: Optional[Callable] = None,
+) -> None:
+    global _WORKER_THREAD
+    with _WORKER_LOCK:
+        if _WORKER_THREAD is not None and _WORKER_THREAD.is_alive():
+            return
+        _WORKER_STOP.clear()
+        _WORKER_THREAD = threading.Thread(
+            target=_worker_loop,
+            args=(get_conn_fn, on_toast_fn),
+            name="RemoteInputWorker",
+            daemon=True,
+        )
+        _WORKER_THREAD.start()
+
+
+def stop_remote_input_worker() -> None:
+    global _WORKER_THREAD
+    _WORKER_STOP.set()
+    disconnect_active_remote_session()
+    with _WORKER_LOCK:
+        _WORKER_THREAD = None

@@ -200,6 +200,7 @@ export interface Settings {
   clipboardReceiveText?: boolean
   clipboardSendImage?: boolean
   clipboardReceiveImage?: boolean
+  remoteInputEnabled?: boolean
   firstRunSetup?: boolean
   explorerContextMenuEnabled?: boolean
   explorerHotkeyEnabled?: boolean

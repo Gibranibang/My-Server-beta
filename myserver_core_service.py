@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.8"
+APP_VERSION_NUMBER = "4.11.9"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -19054,10 +19054,82 @@ def _handle_explorer_hotkey_setting(body=None):
     return 200, {"success": True, "enabled": bool((cfg or {}).get("explorer_hotkey_enabled", True))}
 
 
-_DANGEROUS_REMOTE_OPEN_EXTS = {
-    ".exe", ".bat", ".cmd", ".ps1", ".msi", ".vbs", ".js", ".jse",
-    ".wsf", ".wsh", ".scr", ".pif", ".com", ".lnk", ".reg", ".hta",
+import hashlib
+
+_SAFE_DIRECT_OPEN_EXTS = {
+    ".pdf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".rtf", ".epub",
+    ".txt", ".md", ".csv", ".json", ".xml", ".log",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".heic", ".tif", ".tiff",
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v",
+    ".mp3", ".wav", ".flac", ".m4a", ".ogg",
 }
+_EDITABLE_DOC_EXTS = {
+    ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".rtf",
+    ".txt", ".md", ".csv", ".json", ".xml",
+}
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+_REMOTE_OPEN_MAX_AGE_SEC = 86400
+_REMOTE_OPEN_MAX_BYTES = 1024 * 1024 * 1024  # 1 GB
+_REMOTE_OPEN_INFLIGHT_LOCK = threading.Lock()
+_REMOTE_OPEN_INFLIGHT = set()
+_REMOTE_OPEN_LAST_PRUNE_TS = 0.0
+
+
+def _get_remote_open_base_dir() -> str:
+    return os.path.join(
+        os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
+        "MyServer",
+        "RemoteOpen",
+    )
+
+
+def _get_remote_open_account_dir(server_id: str, username: str) -> str:
+    acct_key = f"{str(server_id or 'default').strip()}:{str(username or 'anon').strip().lower()}"
+    acct_hash = hashlib.sha256(acct_key.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    return os.path.join(_get_remote_open_base_dir(), acct_hash)
+
+
+def _sanitize_win_basename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", str(name or "").strip()).strip(". ")
+    if not cleaned:
+        cleaned = "file"
+    stem, ext = os.path.splitext(cleaned)
+    if stem.upper() in _WIN_RESERVED_NAMES:
+        stem = f"_{stem}"
+    if len(stem) > 120:
+        stem = stem[:120]
+    if len(ext) > 20:
+        ext = ext[:20]
+    return f"{stem}{ext}"
+
+
+def _wipe_remote_open_account_cache(server_id: str, username: str) -> None:
+    """Immediately delete all cached RemoteOpen files for a revoked/logged-out account."""
+    acct_dir = _get_remote_open_account_dir(server_id, username)
+    try:
+        if not os.path.isdir(acct_dir):
+            return
+        for root_d, dirs, files in os.walk(acct_dir, topdown=False):
+            for fname in files:
+                try:
+                    os.remove(os.path.join(root_d, fname))
+                except Exception:
+                    pass
+            for dname in dirs:
+                try:
+                    os.rmdir(os.path.join(root_d, dname))
+                except Exception:
+                    pass
+        try:
+            os.rmdir(acct_dir)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 
 def _resolve_mounted_smb_path_for_relative(rel_path: str) -> str:
@@ -19088,8 +19160,8 @@ def _resolve_mounted_smb_path_for_relative(rel_path: str) -> str:
     return ""
 
 
-def _open_local_path_safely(local_path: str, is_dir: bool = False) -> bool:
-    """Open a file in its default Windows app or a folder in Explorer; never auto-execute dangerous extensions."""
+def _open_local_path_safely(local_path: str, is_dir: bool = False, from_wan_cache: bool = False) -> bool:
+    """Open safe passive docs/media in default Windows app; reveal all other extensions in Explorer."""
     if sys.platform != "win32" or not local_path:
         return False
     try:
@@ -19100,106 +19172,224 @@ def _open_local_path_safely(local_path: str, is_dir: bool = False) -> bool:
                 subprocess.Popen(["explorer.exe", local_path])
             return True
         ext = os.path.splitext(local_path)[1].lower()
-        if ext in _DANGEROUS_REMOTE_OPEN_EXTS:
-            subprocess.Popen(["explorer.exe", f"/select,{local_path}"])
+        fname = os.path.basename(local_path) or "file"
+        if ext in _SAFE_DIRECT_OPEN_EXTS:
+            os.startfile(local_path)
+            if from_wan_cache and ext in _EDITABLE_DOC_EXTS:
+                try:
+                    _show_transfer_toast(
+                        "Salinan Sementara (WAN)",
+                        f"Membuka salinan lokal {fname}. Perubahan tidak otomatis tersimpan ke server.",
+                        "Temporary Copy (WAN)",
+                        f"Opened temporary copy of {fname}. Local edits are not saved back to server.",
+                        level="info",
+                    )
+                except Exception:
+                    pass
             return True
-        os.startfile(local_path)
+        subprocess.Popen(["explorer.exe", f"/select,{local_path}"])
+        try:
+            _show_transfer_toast(
+                "Ditampilkan di Explorer",
+                f"{fname} ditampilkan di File Explorer (tidak dijalankan otomatis demi keamanan).",
+                "Revealed in File Explorer",
+                f"{fname} shown in File Explorer (not auto-executed for security).",
+                level="info",
+            )
+        except Exception:
+            pass
         return True
     except Exception as exc:
         logger_manager.log_warning(f"[SSE] Gagal membuka path lokal '{local_path}': {exc}")
         return False
 
 
-def _prune_remote_open_cache(cache_dir: str, max_age_sec: int = 86400) -> None:
-    """Remove cached remote-opened files older than max_age_sec."""
+def _prune_remote_open_cache(
+    cache_dir: str = "",
+    max_age_sec: int = _REMOTE_OPEN_MAX_AGE_SEC,
+    max_total_bytes: int = _REMOTE_OPEN_MAX_BYTES,
+) -> None:
+    """Enforce 24h TTL + 1 GB LRU quota and remove empty subdirectories in RemoteOpen cache."""
+    global _REMOTE_OPEN_LAST_PRUNE_TS
+    target_dir = cache_dir or _get_remote_open_base_dir()
+    _REMOTE_OPEN_LAST_PRUNE_TS = time.time()
     try:
-        if not os.path.isdir(cache_dir):
+        if not os.path.isdir(target_dir):
             return
         now = time.time()
-        for root_d, _, files in os.walk(cache_dir):
+        remaining = []
+        total_bytes = 0
+        for root_d, _, files in os.walk(target_dir):
             for fname in files:
                 fpath = os.path.join(root_d, fname)
                 try:
-                    if now - os.path.getmtime(fpath) > max_age_sec:
+                    st = os.stat(fpath)
+                    if now - st.st_mtime > max_age_sec:
                         os.remove(fpath)
+                    else:
+                        remaining.append((st.st_mtime, st.st_size, fpath))
+                        total_bytes += st.st_size
+                except Exception:
+                    pass
+        if max_total_bytes > 0 and total_bytes > max_total_bytes:
+            remaining.sort(key=lambda x: x[0])
+            for _, fsize, fpath in remaining:
+                if total_bytes <= max_total_bytes:
+                    break
+                try:
+                    os.remove(fpath)
+                    total_bytes -= fsize
+                except Exception:
+                    pass
+        for root_d, dirs, _ in os.walk(target_dir, topdown=False):
+            for dname in dirs:
+                dpath = os.path.join(root_d, dname)
+                try:
+                    if not os.listdir(dpath):
+                        os.rmdir(dpath)
                 except Exception:
                     pass
     except Exception:
         pass
 
 
-def _remote_open_file_via_http(backend_url: str, auth_token: str, rel_path: str, device_id: str) -> bool:
-    """Stream-download a file from Backend into local cache and open it in the default Windows app."""
+def _remote_open_file_via_http(
+    backend_url: str,
+    auth_token: str,
+    rel_path: str,
+    device_id: str,
+    server_id: str = "",
+    username: str = "",
+) -> bool:
+    """Stream-download a file from Backend into account-isolated cache (<=1 GB) and open safely."""
     if not backend_url or not rel_path:
         return False
-    fname = os.path.basename(rel_path.replace("\\", "/").rstrip("/")) or "file"
-    try:
-        _show_transfer_toast(
-            "Membuka di Desktop",
-            f"Mengunduh dan membuka {fname}...",
-            "Opening on Desktop",
-            f"Downloading and opening {fname}...",
-            level="info",
-        )
-    except Exception:
-        pass
-
-    base_cache = os.path.join(
-        os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(),
-        "MyServer",
-        "RemoteOpen",
-    )
-    _prune_remote_open_cache(base_cache)
-
-    safe_parts = [
-        re.sub(r'[<>:"|?*\x00-\x1f]', "_", p)
-        for p in rel_path.replace("\\", "/").strip("/").split("/")
-        if p and p not in (".", "..")
-    ]
-    if not safe_parts:
+    parsed_u = urllib.parse.urlsplit(backend_url)
+    if parsed_u.scheme not in ("http", "https"):
         return False
-    dest_path = os.path.join(base_cache, *safe_parts)
-    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
-    part_path = dest_path + ".part"
 
-    dl_url = f"{backend_url.rstrip('/')}/api/v1/storage/download?path={urllib.parse.quote(rel_path)}"
-    headers = {"User-Agent": "MyServer-Desktop-Companion"}
-    if auth_token:
-        headers["Authorization"] = f"Bearer {auth_token}"
-    if device_id:
-        headers["X-MyServer-Device-Id"] = device_id
+    inflight_key = (str(server_id or ""), str(username or "").lower(), rel_path)
+    with _REMOTE_OPEN_INFLIGHT_LOCK:
+        if inflight_key in _REMOTE_OPEN_INFLIGHT:
+            return True
+        _REMOTE_OPEN_INFLIGHT.add(inflight_key)
 
+    tmp_path = ""
     try:
-        req = urllib.request.Request(dl_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            with open(part_path, "wb") as out_f:
+        norm_rel = rel_path.replace("\\", "/").strip("/")
+        fname = _sanitize_win_basename(os.path.basename(norm_rel) or "file")
+        parent_dir = os.path.dirname(norm_rel)
+        dir_hash = hashlib.sha256(parent_dir.encode("utf-8", errors="ignore")).hexdigest()[:12]
+
+        try:
+            _show_transfer_toast(
+                "Membuka di Desktop",
+                f"Mengunduh dan membuka {fname}...",
+                "Opening on Desktop",
+                f"Downloading and opening {fname}...",
+                level="info",
+            )
+        except Exception:
+            pass
+
+        base_cache = _get_remote_open_base_dir()
+        _prune_remote_open_cache(base_cache)
+
+        acct_dir = _get_remote_open_account_dir(server_id, username)
+        dest_dir = os.path.join(acct_dir, dir_hash)
+        os.makedirs(dest_dir, exist_ok=True)
+        dest_path = os.path.join(dest_dir, fname)
+
+        real_base = os.path.realpath(base_cache)
+        real_dest = os.path.realpath(dest_path)
+        if not (real_dest == real_base or real_dest.startswith(real_base + os.sep)):
+            return False
+
+        dl_url = f"{backend_url.rstrip('/')}/api/v1/storage/download?path={urllib.parse.quote(rel_path)}"
+
+        def _fetch_stream(force_refresh: bool = False):
+            tok = ""
+            try:
+                tok = _resolve_backend_bearer_token_for_url(dl_url, force_refresh=force_refresh) or ""
+            except Exception:
+                tok = ""
+            if not tok:
+                tok = auth_token
+            headers = {"User-Agent": "MyServer-Desktop-Companion"}
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+            if device_id:
+                headers["X-MyServer-Device-Id"] = device_id
+            req = urllib.request.Request(dl_url, headers=headers, method="GET")
+            return urllib.request.urlopen(req, timeout=60)
+
+        try:
+            resp = _fetch_stream(force_refresh=False)
+        except urllib.error.HTTPError as he:
+            if getattr(he, "code", None) == 401:
+                resp = _fetch_stream(force_refresh=True)
+            else:
+                raise
+
+        with resp:
+            cl_raw = None
+            try:
+                cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+            except Exception:
+                cl_raw = None
+            if cl_raw and str(cl_raw).isdigit() and int(cl_raw) > _REMOTE_OPEN_MAX_BYTES:
+                try:
+                    _show_transfer_toast(
+                        "File Terlalu Besar (> 1 GB)",
+                        f"{fname} melebihi batas 1 GB untuk dibuka lewat WAN. Gunakan SMB LAN atau unduh manual.",
+                        "File Too Large (> 1 GB)",
+                        f"{fname} exceeds the 1 GB WAN open limit. Use SMB LAN or download manually.",
+                        level="error",
+                    )
+                except Exception:
+                    pass
+                return False
+
+            fd, tmp_path = tempfile.mkstemp(prefix=".dl_", suffix=".part", dir=dest_dir)
+            written = 0
+            with os.fdopen(fd, "wb") as out_f:
                 while True:
                     chunk = resp.read(65536)
                     if not chunk:
                         break
+                    written += len(chunk)
+                    if written > _REMOTE_OPEN_MAX_BYTES:
+                        raise ValueError("File exceeds 1 GB WAN cache limit")
                     out_f.write(chunk)
-        os.replace(part_path, dest_path)
+
+        os.replace(tmp_path, dest_path)
+        tmp_path = ""
         logger_manager.log_info(f"[SSE] File diunduh dan dibuka di Desktop: {dest_path}")
-        _open_local_path_safely(dest_path, is_dir=False)
+        _open_local_path_safely(dest_path, is_dir=False, from_wan_cache=True)
+        _prune_remote_open_cache(base_cache)
         return True
     except Exception as exc:
-        try:
-            if os.path.exists(part_path):
-                os.remove(part_path)
-        except Exception:
-            pass
+        if tmp_path:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
         logger_manager.log_warning(f"[SSE] Gagal mengunduh/membuka file '{rel_path}': {exc}")
         try:
             _show_transfer_toast(
                 "Gagal Membuka File",
-                f"Tidak dapat mengunduh {fname} dari server.",
+                f"Tidak dapat mengunduh {os.path.basename(rel_path) or 'file'} dari server.",
                 "Failed to Open File",
-                f"Could not download {fname} from server.",
+                f"Could not download {os.path.basename(rel_path) or 'file'} from server.",
                 level="error",
             )
         except Exception:
             pass
         return False
+    finally:
+        with _REMOTE_OPEN_INFLIGHT_LOCK:
+            _REMOTE_OPEN_INFLIGHT.discard(inflight_key)
 
 
 def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -> bool:
@@ -19241,7 +19431,8 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
                     )
             if smb_mount_manager and hasattr(smb_mount_manager, "clear_smb_share_cache"):
                 smb_mount_manager.clear_smb_share_cache()
-            logger_manager.log_warning(f"[SSE] Perangkat ini ({ev_dev_id}) dicabut dari Backend. Sesi dibersihkan.")
+            _wipe_remote_open_account_cache(str(srv_s.get("id") or ""), event_user or active_user)
+            logger_manager.log_warning(f"[SSE] Perangkat ini ({ev_dev_id}) dicabut dari Backend. Sesi dan cache dibersihkan.")
         except Exception:
             pass
         return True
@@ -19298,7 +19489,7 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         if b_url and sys.platform == "win32":
             threading.Thread(
                 target=_remote_open_file_via_http,
-                args=(b_url, auth_token, rel_path, local_dev_id),
+                args=(b_url, auth_token, rel_path, local_dev_id, str(srv_s.get("id") or ""), event_user or active_user),
                 daemon=True,
             ).start()
             logger_manager.log_info(f"[SSE] Memulai unduh & buka file via HTTP: {rel_path}")
@@ -37309,6 +37500,10 @@ def shutdown_background_daemons():
         if _shutdown_daemons_done:
             return
         _shutdown_daemons_done = True
+    try:
+        _prune_remote_open_cache()
+    except Exception:
+        pass
 
     try:
         _unmount_myserver_smb_drives(
@@ -37989,11 +38184,17 @@ def _backend_sse_listener_loop():
                 continue
             sse_headers = {"Authorization": f"Bearer {tok}", "Accept": "text/event-stream"}
             try:
-                _sse_dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
+                _sse_ident = _get_desktop_device_identity()
+                _sse_dev_id = str(_sse_ident.get("device_id") or "").strip()
                 if _sse_dev_id:
                     sse_headers["X-MyServer-Device-Id"] = _sse_dev_id
+                _sse_dev_name = str(_sse_ident.get("device_name") or socket.gethostname() or "").strip()
+                if _sse_dev_name:
+                    sse_headers["X-MyServer-Device-Name"] = _sse_dev_name
             except Exception:
                 pass
+            if time.time() - _REMOTE_OPEN_LAST_PRUNE_TS > 21600:
+                threading.Thread(target=_prune_remote_open_cache, daemon=True).start()
             sse_req = urllib.request.Request(
                 f"{b_url}/api/v1/events/stream",
                 headers=sse_headers,
@@ -38051,6 +38252,7 @@ def start_server(port=DEFAULT_PORT, parent_pid=0):
 
 
     os.makedirs(app_data, exist_ok=True)
+    threading.Thread(target=_prune_remote_open_cache, daemon=True).start()
 
 
 

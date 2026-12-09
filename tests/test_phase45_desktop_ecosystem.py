@@ -73,21 +73,57 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
     def test_open_local_path_safely_blocks_exe_auto_exec(self):
         with mock.patch.object(core.sys, "platform", "win32"), \
              mock.patch.object(core.os, "startfile", create=True) as m_start, \
-             mock.patch.object(core.subprocess, "Popen") as m_popen:
+             mock.patch.object(core.subprocess, "Popen") as m_popen, \
+             mock.patch.object(core, "_show_transfer_toast"):
             self.assertTrue(core._open_local_path_safely("Z:\\Docs\\report.pdf", is_dir=False))
             m_start.assert_called_once_with("Z:\\Docs\\report.pdf")
             m_popen.assert_not_called()
 
-            m_start.reset_mock()
-            self.assertTrue(core._open_local_path_safely("Z:\\Tools\\setup.exe", is_dir=False))
-            m_start.assert_not_called()
-            m_popen.assert_called_once_with(["explorer.exe", "/select,Z:\\Tools\\setup.exe"])
+            for unsafe in ("Z:\\Tools\\setup.exe", "Z:\\Links\\bad.url", "Z:\\Docs\\macro.docm", "Z:\\Misc\\unknown.xyz"):
+                m_start.reset_mock()
+                m_popen.reset_mock()
+                self.assertTrue(core._open_local_path_safely(unsafe, is_dir=False))
+                m_start.assert_not_called()
+                m_popen.assert_called_once_with(["explorer.exe", f"/select,{unsafe}"])
+
+    def test_remote_open_cache_ttl_lru_and_account_wipe(self):
+        import os
+        import tempfile
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(core.os.environ, {"LOCALAPPDATA": td}):
+                acct_dir = core._get_remote_open_account_dir("srv1", "alice")
+                sub = Path(acct_dir) / "abc123"
+                sub.mkdir(parents=True, exist_ok=True)
+                f_old = sub / "old.pdf"
+                f_mid = sub / "mid.pdf"
+                f_new = sub / "new.pdf"
+                f_old.write_bytes(b"a" * 100)
+                f_mid.write_bytes(b"b" * 100)
+                f_new.write_bytes(b"c" * 100)
+                now = time.time()
+                os.utime(f_old, (now - 90000, now - 90000))  # > 24h
+                os.utime(f_mid, (now - 100, now - 100))
+                os.utime(f_new, (now - 10, now - 10))
+
+                # Prune with 24h TTL and 150-byte quota: removes f_old (TTL) and f_mid (LRU)
+                core._prune_remote_open_cache(max_age_sec=86400, max_total_bytes=150)
+                self.assertFalse(f_old.exists())
+                self.assertFalse(f_mid.exists())
+                self.assertTrue(f_new.exists())
+
+                # Account wipe removes remaining files & empty dirs
+                core._wipe_remote_open_account_cache("srv1", "alice")
+                self.assertFalse(f_new.exists())
+                self.assertFalse(Path(acct_dir).exists())
 
     def test_remote_open_file_via_http_downloads_and_opens(self):
         import io
         import tempfile
 
         class _FakeResp(io.BytesIO):
+            headers = {}
             def __enter__(self):
                 return self
             def __exit__(self, *args):
@@ -95,10 +131,11 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(core.os.environ, {"LOCALAPPDATA": td}), \
+                 mock.patch.object(core, "_resolve_backend_bearer_token_for_url", return_value="jwt-fresh"), \
                  mock.patch.object(core.urllib.request, "urlopen", return_value=_FakeResp(b"hello-pdf")), \
                  mock.patch.object(core, "_open_local_path_safely") as m_open, \
                  mock.patch.object(core, "_show_transfer_toast"):
-                ok = core._remote_open_file_via_http("https://myserver.example", "jwt-tok", "Docs/test.pdf", "desktop-1")
+                ok = core._remote_open_file_via_http("https://myserver.example", "jwt-tok", "Docs/test.pdf", "desktop-1", "srv1", "alice")
                 self.assertTrue(ok)
                 m_open.assert_called_once()
                 opened_path = m_open.call_args[0][0]

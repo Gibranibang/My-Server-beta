@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.12",
+        "channel": "Beta",
+        "date": "2026-12-09",
+        "highlights": [
+            "Fitur Fase 3: Buka Berkas Lintas Akun bergaya AirDrop (opt-in default OFF) dengan modal persetujuan interaktif 60 detik.",
+            "Verifikasi keamanan ganda dengan token unduh sekali pakai dan cache terisolasi RemoteOpen."
+        ]
+    },
+    {
         "version": "4.11.11",
         "channel": "Beta",
         "date": "2026-10-30",

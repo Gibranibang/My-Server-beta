@@ -44,6 +44,7 @@ import type {
   TransferPastePayload,
   QuickPickerEntry,
   TransferQueueItem,
+  IncomingCrossOpenRequest,
 } from "./types"
 
 import { APP_VERSION, APP_CHANNEL } from "./version"
@@ -560,6 +561,15 @@ export interface CompanionApi {
 
   getTransferWindowState(): Promise<Record<string, unknown> | null>
 
+  showWindow?(): Promise<void>
+
+  getPendingCrossOpenRequests?(): Promise<IncomingCrossOpenRequest[]>
+
+  respondCrossOpenRequest?(
+    requestId: string,
+    decision: "approve" | "decline"
+  ): Promise<{ success: boolean; status?: string; error?: string }>
+
 }
 
 
@@ -667,6 +677,8 @@ export const DEFAULT_SETTINGS: Settings = {
   clipboardReceiveImage: true,
 
   remoteInputEnabled: false,
+
+  allowCrossAccountOpen: false,
 
   explorerContextMenuEnabled: false,
 
@@ -2299,6 +2311,16 @@ export function createMockApi(): CompanionApi {
 
     async getTransferWindowState() {
       return mockTransferWindowState ? { ...mockTransferWindowState } : null
+    },
+
+    async showWindow() {},
+
+    async getPendingCrossOpenRequests() {
+      return []
+    },
+
+    async respondCrossOpenRequest(_requestId, decision) {
+      return { success: true, status: decision === "approve" ? "approved" : "declined" }
     },
 
   }

@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.11"
+APP_VERSION_NUMBER = "4.11.12"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2433,6 +2433,7 @@ def _build_load_settings_payload() -> dict:
         "clipboardSendImage": bool(cfg.get("clipboard_send_image", True)),
         "clipboardReceiveImage": bool(cfg.get("clipboard_receive_image", True)),
         "remoteInputEnabled": bool(cfg.get("remote_input_enabled", False)),
+        "allowCrossAccountOpen": bool(cfg.get("allow_cross_account_open", False)),
         "appEntryOpen": str(cfg.get("app_entry_open", "window")),
         "showTraffic": bool(cfg.get("show_traffic", True)),
         "autoOpenMiniTray": bool(cfg.get("auto_open_mini_tray", True)),
@@ -19078,6 +19079,240 @@ _REMOTE_OPEN_MAX_BYTES = 1024 * 1024 * 1024  # 1 GB
 _REMOTE_OPEN_INFLIGHT_LOCK = threading.Lock()
 _REMOTE_OPEN_INFLIGHT = set()
 _REMOTE_OPEN_LAST_PRUNE_TS = 0.0
+_PENDING_CROSS_OPEN_LOCK = threading.Lock()
+_PENDING_CROSS_OPEN_QUEUE = []
+_SSE_CONFIG_RECONNECT_NEEDED = threading.Event()
+
+
+def _prune_pending_cross_open(now: float = 0.0):
+    ts = float(now or time.time())
+    with _PENDING_CROSS_OPEN_LOCK:
+        _PENDING_CROSS_OPEN_QUEUE[:] = [
+            it for it in _PENDING_CROSS_OPEN_QUEUE
+            if float(it.get("expires_at") or 0) > ts
+        ][-10:]
+        return [dict(it) for it in _PENDING_CROSS_OPEN_QUEUE]
+
+
+def _remote_open_cross_account_file(
+    backend_url: str,
+    auth_token: str,
+    download_token: str,
+    file_name: str,
+    start_seconds: int,
+    device_id: str,
+    server_id: str = "",
+    username: str = "",
+) -> bool:
+    """Download an approved cross-account file once via single-use token and open safely."""
+    if not backend_url or not download_token:
+        return False
+    parsed_u = urllib.parse.urlsplit(backend_url)
+    if parsed_u.scheme not in ("http", "https"):
+        return False
+    tmp_path = ""
+    try:
+        fname = _sanitize_win_basename(file_name or "file")
+        base_cache = _get_remote_open_base_dir()
+        _prune_remote_open_cache(base_cache)
+
+        acct_dir = _get_remote_open_account_dir(server_id, username)
+        dest_dir = os.path.join(acct_dir, "cross_open")
+        os.makedirs(dest_dir, exist_ok=True)
+        dest_path = os.path.join(dest_dir, fname)
+
+        real_base = os.path.realpath(base_cache)
+        real_dest = os.path.realpath(dest_path)
+        if not (real_dest == real_base or real_dest.startswith(real_base + os.sep)):
+            return False
+
+        dl_url = f"{backend_url.rstrip('/')}/api/v1/storage/cross-open/download/{urllib.parse.quote(download_token)}"
+
+        def _fetch_stream(force_refresh: bool = False):
+            tok = ""
+            try:
+                tok = _resolve_backend_bearer_token_for_url(dl_url, force_refresh=force_refresh) or ""
+            except Exception:
+                tok = ""
+            if not tok:
+                tok = auth_token
+            headers = {"User-Agent": "MyServer-Desktop-Companion"}
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+            if device_id:
+                headers["X-MyServer-Device-Id"] = device_id
+            req = urllib.request.Request(dl_url, headers=headers, method="GET")
+            return urllib.request.urlopen(req, timeout=60)
+
+        try:
+            resp = _fetch_stream(force_refresh=False)
+        except urllib.error.HTTPError as he:
+            if getattr(he, "code", None) == 401:
+                resp = _fetch_stream(force_refresh=True)
+            else:
+                raise
+
+        with resp:
+            cl_raw = None
+            try:
+                cl_raw = resp.headers.get("Content-Length") if hasattr(resp, "headers") and resp.headers else None
+            except Exception:
+                cl_raw = None
+            if cl_raw and str(cl_raw).isdigit() and int(cl_raw) > _REMOTE_OPEN_MAX_BYTES:
+                try:
+                    _show_transfer_toast(
+                        "File Terlalu Besar (> 1 GB)",
+                        f"{fname} melebihi batas 1 GB.",
+                        "File Too Large (> 1 GB)",
+                        f"{fname} exceeds the 1 GB limit.",
+                        level="error",
+                    )
+                except Exception:
+                    pass
+                return False
+
+            fd, tmp_path = tempfile.mkstemp(prefix=".dl_", suffix=".part", dir=dest_dir)
+            written = 0
+            with os.fdopen(fd, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > _REMOTE_OPEN_MAX_BYTES:
+                        raise ValueError("File exceeds 1 GB WAN cache limit")
+                    out_f.write(chunk)
+
+        os.replace(tmp_path, dest_path)
+        tmp_path = ""
+        ext_lower = os.path.splitext(dest_path)[1].lower()
+        if start_seconds > 0 and ext_lower in _VIDEO_RESUME_EXTS:
+            player = _detect_seekable_video_player()
+            if player and sys.platform == "win32":
+                try:
+                    subprocess.Popen(_build_video_player_cmd(player[0], player[1], dest_path, start_seconds))
+                    _prune_remote_open_cache(base_cache)
+                    return True
+                except Exception:
+                    pass
+        _open_local_path_safely(dest_path, is_dir=False, from_wan_cache=True)
+        _prune_remote_open_cache(base_cache)
+        return True
+    except Exception as exc:
+        if tmp_path:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+        logger_manager.log_warning(f"[CrossOpen] Gagal mengunduh/membuka berkas '{file_name}': {exc}")
+        try:
+            _show_transfer_toast(
+                "Gagal Membuka Berkas",
+                f"Tidak dapat mengunduh {file_name or 'berkas'}.",
+                "Failed to Open File",
+                f"Could not download {file_name or 'file'}.",
+                level="error",
+            )
+        except Exception:
+            pass
+        return False
+
+
+def _handle_cross_open_pending():
+    items = _prune_pending_cross_open()
+    safe_list = [
+        {
+            "request_id": it.get("request_id", ""),
+            "sender_username": it.get("sender_username", ""),
+            "file_name": it.get("file_name", ""),
+            "file_size": int(it.get("file_size") or 0),
+            "start_seconds": int(it.get("start_seconds") or 0),
+            "expires_at": int(it.get("expires_at") or 0),
+        }
+        for it in items
+    ]
+    return 200, {"success": True, "requests": safe_list}
+
+
+def _handle_cross_open_respond(body: dict):
+    if not isinstance(body, dict):
+        return 400, {"success": False, "error": "Invalid request payload."}
+    req_id = str(body.get("request_id") or "").strip()
+    decision = str(body.get("decision") or "").strip().lower()
+    if not req_id or decision not in ("approve", "decline"):
+        return 400, {"success": False, "error": "Missing request_id or invalid decision."}
+
+    now = time.time()
+    rec = None
+    with _PENDING_CROSS_OPEN_LOCK:
+        _PENDING_CROSS_OPEN_QUEUE[:] = [
+            it for it in _PENDING_CROSS_OPEN_QUEUE if float(it.get("expires_at") or 0) > now
+        ]
+        for idx, it in enumerate(_PENDING_CROSS_OPEN_QUEUE):
+            if it.get("request_id") == req_id:
+                rec = _PENDING_CROSS_OPEN_QUEUE.pop(idx)
+                break
+    if not rec:
+        return 404, {"success": False, "error": "Request expired or not found."}
+
+    b_url = str(rec.get("backend_url") or "").strip().rstrip("/")
+    if not b_url:
+        return 400, {"success": False, "error": "Backend URL unavailable."}
+    resp_url = f"{b_url}/api/v1/storage/cross-open/{urllib.parse.quote(req_id)}/respond"
+    local_dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
+    auth_token = str(rec.get("auth_token") or "").strip()
+    payload_bytes = json.dumps({"decision": decision}).encode("utf-8")
+
+    def _post_respond(force_refresh: bool = False):
+        tok = ""
+        try:
+            tok = _resolve_backend_bearer_token_for_url(resp_url, force_refresh=force_refresh) or ""
+        except Exception:
+            tok = ""
+        if not tok:
+            tok = auth_token
+        headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "MyServer-Desktop-Companion",
+        }
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+        if local_dev_id:
+            headers["X-MyServer-Device-Id"] = local_dev_id
+        rq = urllib.request.Request(resp_url, data=payload_bytes, headers=headers, method="POST")
+        with urllib.request.urlopen(rq, timeout=15) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    try:
+        try:
+            res = _post_respond(force_refresh=False)
+        except urllib.error.HTTPError as he:
+            if getattr(he, "code", None) == 401:
+                res = _post_respond(force_refresh=True)
+            else:
+                err_body = he.read().decode("utf-8", errors="ignore")
+                return int(getattr(he, "code", 400) or 400), {"success": False, "error": err_body or str(he)}
+    except Exception as exc:
+        return 502, {"success": False, "error": str(exc)}
+
+    if decision == "approve" and isinstance(res, dict) and res.get("download_token"):
+        dl_tok = str(res["download_token"])
+        threading.Thread(
+            target=_remote_open_cross_account_file,
+            args=(
+                b_url,
+                auth_token,
+                dl_tok,
+                str(res.get("file_name") or rec.get("file_name") or "file"),
+                int(res.get("start_seconds") or rec.get("start_seconds") or 0),
+                local_dev_id,
+                str(rec.get("server_id") or ""),
+                str(rec.get("username") or ""),
+            ),
+            daemon=True,
+        ).start()
+    return 200, {"success": True, "status": res.get("status", decision)}
 
 
 def _get_remote_open_base_dir() -> str:
@@ -19456,8 +19691,14 @@ def _remote_open_file_via_http(
 
 
 def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -> bool:
-    """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, device_revoked, acl_changed)."""
-    supported = ("desktop_clipboard_copy", "desktop_open_explorer", "device_revoked", "acl_changed")
+    """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, desktop_cross_open_request, device_revoked, acl_changed)."""
+    supported = (
+        "desktop_clipboard_copy",
+        "desktop_open_explorer",
+        "desktop_cross_open_request",
+        "device_revoked",
+        "acl_changed",
+    )
     if ev_name not in supported or not data_raw or not isinstance(srv_s, dict):
         return False
     try:
@@ -19482,6 +19723,8 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         if not ev_dev_id or ev_dev_id != local_dev_id:
             return False
         try:
+            with _PENDING_CROSS_OPEN_LOCK:
+                _PENDING_CROSS_OPEN_QUEUE.clear()
             if config_manager and hasattr(config_manager, "save_server_smb_source_config"):
                 cfg_now = cfg_s or config_manager.load_or_create_config()
                 srv_id = str(srv_s.get("id") or "")
@@ -19514,6 +19757,65 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
             logger_manager.log_info(f"[SSE] Perubahan izin disk (ACL) diterima untuk '{event_user or active_user}'. Cache SMB disegarkan.")
         except Exception:
             pass
+        return True
+
+    if ev_name == "desktop_cross_open_request":
+        cfg_eff = cfg_s if isinstance(cfg_s, dict) else (config_manager.load_or_create_config() if config_manager else {})
+        if not bool((cfg_eff or {}).get("allow_cross_account_open", False)):
+            return False
+        target_u = str(inner.get("target_username") or event_user or "").strip().lower()
+        if not target_u or (active_user and target_u != active_user):
+            return False
+        ev_dev_id = str(inner.get("device_id") or "").strip()
+        if ev_dev_id and local_dev_id and ev_dev_id != local_dev_id:
+            return False
+        req_id = str(inner.get("request_id") or "").strip()
+        sender_u = str(inner.get("sender_username") or "").strip().lower()
+        fname = _sanitize_win_basename(str(inner.get("file_name") or "file"))
+        try:
+            expires_at = int(float(inner.get("expires_at") or 0))
+            fsize = max(0, int(inner.get("file_size") or 0))
+            start_sec = max(0, int(float(inner.get("start_seconds") or 0)))
+        except Exception:
+            return False
+        now = time.time()
+        if not req_id or not sender_u or expires_at <= int(now):
+            return False
+        b_url = ""
+        try:
+            b_url = _get_active_server_backend_url(cfg_eff, target_server_id=srv_s.get("id")) or ""
+        except Exception:
+            b_url = ""
+        auth_token = str((smb_cfg or {}).get("access_token") or "").strip()
+        entry = {
+            "request_id": req_id,
+            "sender_username": sender_u,
+            "file_name": fname,
+            "file_size": fsize,
+            "start_seconds": start_sec,
+            "expires_at": expires_at,
+            "backend_url": b_url,
+            "auth_token": auth_token,
+            "server_id": str(srv_s.get("id") or ""),
+            "username": target_u or active_user,
+        }
+        with _PENDING_CROSS_OPEN_LOCK:
+            _PENDING_CROSS_OPEN_QUEUE[:] = [
+                it for it in _PENDING_CROSS_OPEN_QUEUE
+                if float(it.get("expires_at") or 0) > now and it.get("request_id") != req_id
+            ][-9:]
+            _PENDING_CROSS_OPEN_QUEUE.append(entry)
+        try:
+            _show_transfer_toast(
+                "Permintaan Buka Berkas",
+                f"@{sender_u} ingin membuka {fname} di PC ini. Setujui di MyServer.",
+                "Incoming File Request",
+                f"@{sender_u} wants to open {fname} on this PC. Review in MyServer.",
+                level="info",
+            )
+        except Exception:
+            pass
+        logger_manager.log_info(f"[CrossOpen] Permintaan masuk dari @{sender_u}: {fname} ({req_id})")
         return True
 
     if ev_name == "desktop_open_explorer":
@@ -26915,6 +27217,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
         elif path == "/api/transfer/clipboard/get":
             status_code, res = _handle_transfer_clipboard_get()
             self._send_json(res, status=status_code)
+        elif path == "/api/cross_open/pending":
+            status_code, res = _handle_cross_open_pending()
+            self._send_json(res, status=status_code)
         elif path in ("/api/load_settings", "/api/get_settings"):
             self._send_json(_build_load_settings_payload())
         else:
@@ -33354,6 +33659,12 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                             remote_input_manager.disconnect_active_remote_session()
                         except Exception:
                             pass
+                if "allowCrossAccountOpen" in settings:
+                    cfg["allow_cross_account_open"] = bool(settings["allowCrossAccountOpen"])
+                    _SSE_CONFIG_RECONNECT_NEEDED.set()
+                    if not cfg["allow_cross_account_open"]:
+                        with _PENDING_CROSS_OPEN_LOCK:
+                            _PENDING_CROSS_OPEN_QUEUE.clear()
 
                 if "useBetaUpdates" in settings:
                     global _latest_github_update_cache
@@ -34038,6 +34349,16 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/transfer/clipboard/clear":
             status_code, res = _handle_transfer_clipboard_clear()
+            self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/cross_open/pending":
+            status_code, res = _handle_cross_open_pending()
+            self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/cross_open/respond":
+            status_code, res = _handle_cross_open_respond(body)
             self._send_json(res, status=status_code)
             return
 
@@ -38323,6 +38644,9 @@ def _backend_sse_listener_loop():
                 time.sleep(30.0)
                 continue
             sse_headers = {"Authorization": f"Bearer {tok}", "Accept": "text/event-stream"}
+            connected_cross_open = bool((cfg_s or {}).get("allow_cross_account_open", False))
+            sse_headers["X-MyServer-Cross-Open"] = "1" if connected_cross_open else "0"
+            _SSE_CONFIG_RECONNECT_NEEDED.clear()
             try:
                 _sse_ident = _get_desktop_device_identity()
                 _sse_dev_id = str(_sse_ident.get("device_id") or "").strip()
@@ -38345,7 +38669,14 @@ def _backend_sse_listener_loop():
                     cfg_now = config_manager.load_or_create_config() if config_manager else {}
                     srv_now = config_manager.get_active_server(cfg_now) if config_manager else None
                     b_url_now = _get_active_server_backend_url(cfg_now)
-                    if str((srv_now or {}).get("id") or "") != connected_srv_id or b_url_now != connected_url:
+                    allow_cross_now = bool((cfg_now or {}).get("allow_cross_account_open", False))
+                    if (
+                        _SSE_CONFIG_RECONNECT_NEEDED.is_set()
+                        or allow_cross_now != connected_cross_open
+                        or str((srv_now or {}).get("id") or "") != connected_srv_id
+                        or b_url_now != connected_url
+                    ):
+                        _SSE_CONFIG_RECONNECT_NEEDED.clear()
                         break
                     line = raw_line.decode("utf-8", errors="ignore").strip()
                     if not line:

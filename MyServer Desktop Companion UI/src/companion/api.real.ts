@@ -39,6 +39,7 @@ import type {
   TransferStatusResponse,
   QuickPickerBrowseResponse,
   TransferPastePayload,
+  IncomingCrossOpenRequest,
 } from "./types"
 
 
@@ -3447,6 +3448,47 @@ export function createRealApi(): CompanionApi {
       } catch (err) {
         console.warn("[RealApi] getTransferWindowState error:", extractErrorMessage(err, "Failed to read transfer window state"))
         return null
+      }
+    },
+
+    async showWindow(): Promise<void> {
+      const invoke = getTauriInvoke()
+      if (!invoke) return
+      try {
+        await invoke("show_window")
+      } catch (err) {
+        console.warn("[RealApi] showWindow error:", extractErrorMessage(err, "Failed to show window"))
+      }
+    },
+
+    async getPendingCrossOpenRequests(): Promise<IncomingCrossOpenRequest[]> {
+      try {
+        const res = await callCoreApi("cross_open/pending", {})
+        if (res && Array.isArray(res.requests)) {
+          return res.requests as IncomingCrossOpenRequest[]
+        }
+      } catch (err) {
+        console.warn("[RealApi] getPendingCrossOpenRequests error:", extractErrorMessage(err, "Failed to load pending requests"))
+      }
+      return []
+    },
+
+    async respondCrossOpenRequest(
+      requestId: string,
+      decision: "approve" | "decline"
+    ): Promise<{ success: boolean; status?: string; error?: string }> {
+      try {
+        const res = await callCoreApi("cross_open/respond", { request_id: requestId, decision })
+        if (res && typeof res === "object") {
+          return {
+            success: Boolean(res.success),
+            status: typeof res.status === "string" ? res.status : undefined,
+            error: typeof res.error === "string" ? res.error : undefined,
+          }
+        }
+        return { success: false, error: "Unexpected response" }
+      } catch (err) {
+        return { success: false, error: extractErrorMessage(err, "Failed to respond to request") }
       }
     },
   }

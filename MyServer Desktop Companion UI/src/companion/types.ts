@@ -201,6 +201,7 @@ export interface Settings {
   clipboardSendImage?: boolean
   clipboardReceiveImage?: boolean
   remoteInputEnabled?: boolean
+  allowCrossAccountOpen?: boolean
   firstRunSetup?: boolean
   explorerContextMenuEnabled?: boolean
   explorerHotkeyEnabled?: boolean
@@ -821,4 +822,13 @@ export interface TransferPastePayload {
   destRel?: string
   server_id?: string
   dest_rel?: string
+}
+
+export interface IncomingCrossOpenRequest {
+  request_id: string
+  sender_username: string
+  file_name: string
+  file_size: number
+  start_seconds?: number
+  expires_at: number
 }

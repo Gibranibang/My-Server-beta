@@ -891,6 +891,20 @@ export default function SettingsView() {
               caption={t("remote_input_desc", "Off by default. Allow your phone on the same account to control mouse, keyboard, and media on this PC.")}
               settingKey="remoteInputEnabled"
             />
+            <SettingToggleRow
+              icon={Share2}
+              label={t(
+                "cross_open_label",
+                isId ? "Terima berkas dari akun lain" : "Accept files from other accounts"
+              )}
+              caption={t(
+                "cross_open_desc",
+                isId
+                  ? "Mati secara default. Izinkan pengguna lain di server ini mengirim berkas ke PC ini setelah Anda menyetujuinya."
+                  : "Off by default. Lets other users on this server send a file to open on this PC after you approve it."
+              )}
+              settingKey="allowCrossAccountOpen"
+            />
           </div>
         </AccordionSection>
 

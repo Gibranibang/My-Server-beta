@@ -16,7 +16,7 @@ import TrayDock from "./TrayDock"
 import { NoticeProvider, SERVER_IP, SERVER_URL, useCompanion, useNotice } from "./store"
 import { getTranslation } from "./i18n"
 import { Button, IconBadge, IconButton } from "./ui"
-import type { MiniTrayDragDropDetail, ShareErrorCode, ViewId } from "./types"
+import type { IncomingCrossOpenRequest, MiniTrayDragDropDetail, ShareErrorCode, ViewId } from "./types"
 import AppsView from "./views/AppsView"
 import BackupView from "./views/BackupView"
 import SyncthingSettingsView from "./views/SyncthingSettingsView"
@@ -213,6 +213,10 @@ export function CompanionFrame({
   const activeTheme = settings?.theme === "light" ? "light" : "dark"
   const [windowState, setWindowState] = useState<WindowState>("open")
   const [dragHoverActive, setDragHoverActive] = useState(false)
+  const [pendingCrossOpen, setPendingCrossOpen] = useState<IncomingCrossOpenRequest | null>(null)
+  const [crossOpenBusy, setCrossOpenBusy] = useState(false)
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  const surfacedCrossReqIdsRef = useRef<Set<string>>(new Set())
   const resolvingDropRef = useRef(false)
   const { notify } = useNotice()
   const isOnlineRef = useRef(isOnline)
@@ -325,6 +329,83 @@ export function CompanionFrame({
       return () => clearTimeout(timer)
     }
   }, [notify])
+
+  useEffect(() => {
+    if (!isNativeTauriMain || !settings?.allowCrossAccountOpen) {
+      setPendingCrossOpen(null)
+      return
+    }
+    let cancelled = false
+    const poll = async () => {
+      try {
+        const list = await api.getPendingCrossOpenRequests?.()
+        if (cancelled) return
+        const now = Math.floor(Date.now() / 1000)
+        const first = Array.isArray(list) ? list.find((r) => r && r.request_id && r.expires_at > now) : undefined
+        if (first) {
+          setPendingCrossOpen(first)
+          setNowSec(now)
+          if (!surfacedCrossReqIdsRef.current.has(first.request_id)) {
+            surfacedCrossReqIdsRef.current.add(first.request_id)
+            setWindowState("open")
+            void api.showWindow?.()
+          }
+        } else {
+          setPendingCrossOpen(null)
+        }
+      } catch {}
+    }
+    void poll()
+    const timer = window.setInterval(() => {
+      void poll()
+    }, 2500)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [api, isNativeTauriMain, settings?.allowCrossAccountOpen])
+
+  useEffect(() => {
+    if (!pendingCrossOpen) return
+    const timer = window.setInterval(() => {
+      const n = Math.floor(Date.now() / 1000)
+      setNowSec(n)
+      if (n >= pendingCrossOpen.expires_at) {
+        setPendingCrossOpen(null)
+      }
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [pendingCrossOpen])
+
+  const formatCrossSize = (bytes: number) => {
+    if (!bytes || bytes <= 0) return "0 B"
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+  }
+
+  const handleCrossOpenDecision = async (decision: "approve" | "decline") => {
+    if (!pendingCrossOpen || crossOpenBusy) return
+    const req = pendingCrossOpen
+    setCrossOpenBusy(true)
+    try {
+      const res = await api.respondCrossOpenRequest?.(req.request_id, decision)
+      setPendingCrossOpen(null)
+      if (res?.success) {
+        notify(
+          decision === "approve"
+            ? (isId ? `Membuka ${req.file_name} dari @${req.sender_username}...` : `Opening ${req.file_name} from @${req.sender_username}...`)
+            : (isId ? "Permintaan ditolak." : "Request declined."),
+          decision === "approve" ? "success" : "neutral"
+        )
+      } else {
+        notify(res?.error || (isId ? "Permintaan sudah kedaluwarsa." : "Request expired."), "danger")
+      }
+    } finally {
+      setCrossOpenBusy(false)
+    }
+  }
 
   const toggleTheme = () => {
     const next = activeTheme === "dark" ? "light" : "dark"
@@ -466,6 +547,72 @@ export function CompanionFrame({
           state={windowState}
           onRestore={() => setWindowState("open")}
         />
+      )}
+      {open && pendingCrossOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="absolute inset-0 z-50 rounded-[16px] bg-surface/95 backdrop-blur-xs p-5 flex items-center justify-center"
+        >
+          <div className="w-full max-w-[360px] rounded-card border border-line bg-surface-raised p-4 shadow-xl flex flex-col gap-3">
+            <div className="flex items-start gap-3">
+              <span className="flex size-10 shrink-0 items-center justify-center rounded-full bg-brand/15 text-brand">
+                <Share2 className="size-5" aria-hidden />
+              </span>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-heading font-semibold text-ink">
+                  {isId ? "Permintaan Buka Berkas" : "Incoming File Request"}
+                </h3>
+                <p className="text-micro text-ink-subtle mt-0.5">
+                  {isId
+                    ? `@${pendingCrossOpen.sender_username} ingin membuka berkas di PC ini`
+                    : `@${pendingCrossOpen.sender_username} wants to open a file on this PC`}
+                </p>
+              </div>
+              <span className="shrink-0 rounded-full border border-line bg-surface-sunken px-2 py-0.5 text-micro font-mono text-ink-subtle">
+                {Math.max(0, pendingCrossOpen.expires_at - nowSec)}s
+              </span>
+            </div>
+
+            <div className="rounded-tile border border-line bg-surface p-2.5">
+              <p className="text-body font-semibold text-ink truncate" title={pendingCrossOpen.file_name}>
+                {pendingCrossOpen.file_name}
+              </p>
+              <p className="text-micro text-ink-subtle mt-0.5">
+                {formatCrossSize(pendingCrossOpen.file_size)}
+              </p>
+            </div>
+
+            <p className="text-micro text-ink-subtle leading-snug">
+              {isId
+                ? "Dibuka di cache sementara terisolasi. Berkas eksekusi tidak dijalankan otomatis."
+                : "Opens in temporary isolated cache. Executables are never run automatically."}
+            </p>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={crossOpenBusy}
+                onClick={() => {
+                  void handleCrossOpenDecision("decline")
+                }}
+              >
+                {isId ? "Tolak" : "Decline"}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={crossOpenBusy}
+                onClick={() => {
+                  void handleCrossOpenDecision("approve")
+                }}
+              >
+                {isId ? "Terima & Buka" : "Accept & Open"}
+              </Button>
+            </div>
+          </div>
+        </div>
       )}
       {open && !wizardOpen && dragHoverActive && (
         <div

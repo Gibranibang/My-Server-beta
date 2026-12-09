@@ -160,6 +160,71 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
             ["mpc.exe", "https://ex/v.mp4", "/start", "95000"],
         )
 
+    def test_cross_account_open_opt_in_and_queue_expiry(self):
+        import time
+
+        with mock.patch.object(core.config_manager, "load_or_create_config", return_value={}):
+            payload = core._build_load_settings_payload()
+        self.assertFalse(payload["allowCrossAccountOpen"])
+
+        srv = {"id": "srv_1", "name": "Zima"}
+        local_id = core._get_desktop_device_identity()["device_id"]
+        now = int(time.time())
+        evt_data = json.dumps({
+            "request_id": "req_abc123",
+            "sender_username": "alice",
+            "target_username": "bob",
+            "username": "bob",
+            "device_id": local_id,
+            "file_name": "contract.pdf",
+            "file_size": 1024,
+            "expires_at": now + 60,
+        })
+
+        with core._PENDING_CROSS_OPEN_LOCK:
+            core._PENDING_CROSS_OPEN_QUEUE.clear()
+
+        with mock.patch.object(
+            core.config_manager,
+            "get_server_smb_source_config",
+            return_value={"username": "bob", "source": "backend", "access_token": "tok"},
+        ), mock.patch.object(
+            core, "_get_active_server_backend_url", return_value="https://myserver.example"
+        ), mock.patch.object(core, "_show_transfer_toast"):
+            # Rejected when opt-in is OFF
+            self.assertFalse(
+                core._process_backend_sse_event("desktop_cross_open_request", evt_data, srv, cfg_s={"allow_cross_account_open": False})
+            )
+            self.assertEqual(core._handle_cross_open_pending()[1]["requests"], [])
+
+            # Rejected when device_id mismatches
+            wrong_dev = json.dumps({
+                "request_id": "req_wrongdev",
+                "sender_username": "alice",
+                "target_username": "bob",
+                "device_id": "desktop-other",
+                "file_name": "contract.pdf",
+                "file_size": 1024,
+                "expires_at": now + 60,
+            })
+            self.assertFalse(
+                core._process_backend_sse_event("desktop_cross_open_request", wrong_dev, srv, cfg_s={"allow_cross_account_open": True})
+            )
+
+            # Accepted and queued when opt-in is ON and device matches
+            self.assertTrue(
+                core._process_backend_sse_event("desktop_cross_open_request", evt_data, srv, cfg_s={"allow_cross_account_open": True})
+            )
+            pending = core._handle_cross_open_pending()[1]["requests"]
+            self.assertEqual(len(pending), 1)
+            self.assertEqual(pending[0]["request_id"], "req_abc123")
+            self.assertEqual(pending[0]["sender_username"], "alice")
+
+            # Expired entries are pruned automatically
+            with core._PENDING_CROSS_OPEN_LOCK:
+                core._PENDING_CROSS_OPEN_QUEUE[0]["expires_at"] = now - 5
+            self.assertEqual(core._handle_cross_open_pending()[1]["requests"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.14",
+        "channel": "Beta",
+        "date": "2026-12-09",
+        "highlights": [
+            "Fitur Remote Control (pengganti Remote Touchpad): mendukung emulasi Xbox 360 Virtual Controller (vgamepad/ViGEmBus XInput) dengan fallback Keyboard/Mouse otomatis.",
+            "Tautan driver ViGEmBus opsional ditambahkan di Settings Desktop saat Remote Control aktif."
+        ]
+    },
+    {
         "version": "4.11.13",
         "channel": "Beta",
         "date": "2026-12-09",

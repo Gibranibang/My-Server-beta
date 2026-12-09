@@ -7,7 +7,7 @@ ROOT_DIR = SPECPATH
 datas = []
 binaries = []
 hiddenimports = ['clr', 'pythonnet', 'winreg', 'syncthing_manager', 'config_manager', 'logger_manager', 'clipboard_sync_manager', 'remote_input_manager']
-for pkg in ['webview', 'paramiko', 'cryptography', 'bcrypt', 'nacl']:
+for pkg in ['webview', 'paramiko', 'cryptography', 'bcrypt', 'nacl', 'vgamepad']:
     try:
         t = collect_all(pkg)
         datas += t[0]

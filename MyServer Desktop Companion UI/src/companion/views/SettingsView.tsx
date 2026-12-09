@@ -887,10 +887,33 @@ export default function SettingsView() {
             />
             <SettingToggleRow
               icon={ClipboardCopy}
-              label={t("remote_input_label", "Allow Remote Touchpad & Media Control")}
-              caption={t("remote_input_desc", "Off by default. Allow your phone on the same account to control mouse, keyboard, and media on this PC.")}
+              label={t("remote_input_label", isId ? "Izinkan Remote Control" : "Allow Remote Control")}
+              caption={t(
+                "remote_input_desc",
+                isId
+                  ? "Mati secara default. Izinkan ponsel dengan akun yang sama mengontrol mouse, keyboard, media, dan gamepad Xbox di PC ini."
+                  : "Off by default. Allow your phone on the same account to control mouse, keyboard, media, and Xbox gamepad on this PC."
+              )}
               settingKey="remoteInputEnabled"
             />
+            {Boolean(settings.remoteInputEnabled) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-sunken px-3 py-2 text-micro text-ink-subtle">
+                <span>
+                  {isId
+                    ? "Mode gamepad Xbox XInput penuh membutuhkan driver ViGEmBus di Windows."
+                    : "Full Xbox 360 XInput controller emulation requires the ViGEmBus driver on Windows."}
+                </span>
+                <a
+                  href="https://github.com/nefarius/ViGEmBus/releases/latest"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-accent-ink hover:underline"
+                >
+                  ViGEmBus Driver
+                  <ExternalLink className="size-3" />
+                </a>
+              </div>
+            )}
             <SettingToggleRow
               icon={Share2}
               label={t(

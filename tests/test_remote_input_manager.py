@@ -49,6 +49,72 @@ class TestRemoteInputManager(unittest.TestCase):
         self.assertIn("/api/v1/remote/", core._PROTECTED_CONTROL_PREFIXES)
         self.assertIn("/api/v1/storage/", core._PROTECTED_CONTROL_PREFIXES)
 
+    def test_virtual_xbox_gamepad_xinput_and_clean_release(self):
+        drv = rim._Win32InputDriver()
+        gp_mgr = rim._VirtualXboxGamepad(drv)
+
+        class _FakeReport:
+            def __init__(self):
+                self.wButtons = 0
+
+        fake_instance = mock.MagicMock()
+        fake_instance.report = _FakeReport()
+        fake_vg = mock.MagicMock()
+        fake_vg.VX360Gamepad.return_value = fake_instance
+
+        with mock.patch.dict(sys.modules, {"vgamepad": fake_vg}):
+            ok = gp_mgr.apply_state({
+                "type": "gamepad_state",
+                "buttons": 0x1000,
+                "lt": 255,
+                "rt": 128,
+                "lx": 16000,
+                "ly": -16000,
+                "rx": 1000,
+                "ry": -2000,
+            })
+            self.assertTrue(ok)
+            self.assertEqual(fake_instance.report.wButtons, 0x1000)
+            fake_instance.left_trigger.assert_called_with(value=255)
+            fake_instance.right_trigger.assert_called_with(value=128)
+            fake_instance.left_joystick.assert_called_with(x_value=16000, y_value=-16000)
+            fake_instance.right_joystick.assert_called_with(x_value=1000, y_value=-2000)
+            st = gp_mgr.consume_status_notification()
+            self.assertEqual(st, {"type": "gamepad_status", "backend": "xinput", "vigem_installed": True})
+            gp_mgr.release()
+            self.assertIsNone(gp_mgr._gp)
+
+    def test_virtual_xbox_gamepad_keyboard_fallback_and_release(self):
+        drv = rim._Win32InputDriver()
+        gp_mgr = rim._VirtualXboxGamepad(drv)
+
+        fake_vg = mock.MagicMock()
+        fake_vg.VX360Gamepad.side_effect = AssertionError("VIGEM_ERROR_BUS_NOT_FOUND")
+
+        with mock.patch.dict(sys.modules, {"vgamepad": fake_vg}), \
+             mock.patch.object(drv, "_emit_vk") as m_vk, \
+             mock.patch.object(drv, "_emit_mouse") as m_mouse:
+            gp_mgr.apply_state({
+                "type": "gamepad_state",
+                "buttons": 0x1000,  # A -> VK_SPACE (0x20)
+                "lt": 255,          # LT -> Right Mouse Down
+                "rt": 0,
+                "lx": 0,
+                "ly": 25000,        # Up -> W (0x57)
+                "rx": 0,
+                "ry": 0,
+            })
+            st = gp_mgr.consume_status_notification()
+            self.assertEqual(st, {"type": "gamepad_status", "backend": "keyboard_fallback", "vigem_installed": False})
+            m_vk.assert_any_call(0x20, up=False)
+            m_vk.assert_any_call(0x57, up=False)
+            m_mouse.assert_any_call(flags=drv.MOUSEEVENTF_RIGHTDOWN)
+
+            gp_mgr.release()
+            m_vk.assert_any_call(0x20, up=True)
+            m_vk.assert_any_call(0x57, up=True)
+            m_mouse.assert_any_call(flags=drv.MOUSEEVENTF_RIGHTUP)
+
 
 if __name__ == "__main__":
     unittest.main()

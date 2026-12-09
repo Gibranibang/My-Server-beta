@@ -374,14 +374,200 @@ class _Win32InputDriver:
 
 _DRIVER = _Win32InputDriver()
 
+_GAMEPAD_FALLBACK_BIT_VK = {
+    0x0001: 0x26,  # D-Pad Up
+    0x0002: 0x28,  # D-Pad Down
+    0x0004: 0x25,  # D-Pad Left
+    0x0008: 0x27,  # D-Pad Right
+    0x0010: 0x1B,  # Start/Menu -> Esc
+    0x0020: 0x4D,  # Back/View -> M
+    0x0100: 0x51,  # LB -> Q
+    0x0200: 0x09,  # RB -> Tab
+    0x1000: 0x20,  # A -> Space
+    0x2000: 0x11,  # B -> Ctrl
+    0x4000: 0x45,  # X -> E
+    0x8000: 0x52,  # Y -> R
+}
 
-def dispatch_remote_input_event(ev: Dict[str, Any]) -> bool:
+
+class _VirtualXboxGamepad:
+    """Lazy virtual Xbox 360 gamepad via vgamepad + ViGEmBus with safe keyboard/mouse fallback."""
+
+    def __init__(self, driver: _Win32InputDriver):
+        self._driver = driver
+        self._gp = None
+        self._backend: Optional[str] = None
+        self._vigem_installed = False
+        self._status_sent = False
+        self._held_vks: set = set()
+        self._held_lt = False
+        self._held_rt = False
+        self._warned_fallback = False
+
+    def _ensure_backend(self, log_fn: Optional[Callable[[str], None]] = None) -> str:
+        if self._gp is not None:
+            return "xinput"
+        if self._backend == "keyboard_fallback":
+            return "keyboard_fallback"
+        try:
+            import vgamepad as vg  # type: ignore
+
+            gp = vg.VX360Gamepad()
+            self._gp = gp
+            self._backend = "xinput"
+            self._vigem_installed = True
+            self._status_sent = False
+            if log_fn:
+                try:
+                    log_fn("[RemoteInput] Virtual Xbox 360 controller (XInput/ViGEmBus) initialized.")
+                except Exception:
+                    pass
+            return "xinput"
+        except Exception as exc:
+            self._gp = None
+            self._backend = "keyboard_fallback"
+            self._vigem_installed = False
+            self._status_sent = False
+            if not self._warned_fallback and log_fn:
+                self._warned_fallback = True
+                try:
+                    log_fn(
+                        f"[RemoteInput] ViGEmBus XInput unavailable ({exc}); using Keyboard/Mouse fallback for Xbox layout."
+                    )
+                except Exception:
+                    pass
+            return "keyboard_fallback"
+
+    def consume_status_notification(self) -> Optional[Dict[str, Any]]:
+        if self._status_sent or self._backend is None:
+            return None
+        self._status_sent = True
+        return {
+            "type": "gamepad_status",
+            "backend": self._backend,
+            "vigem_installed": self._vigem_installed,
+        }
+
+    def apply_state(self, ev: Dict[str, Any], log_fn: Optional[Callable[[str], None]] = None) -> bool:
+        buttons = int(ev.get("buttons", 0)) & 0xFFFF
+        lt = max(0, min(255, int(ev.get("lt", 0))))
+        rt = max(0, min(255, int(ev.get("rt", 0))))
+        lx = max(-32768, min(32767, int(ev.get("lx", 0))))
+        ly = max(-32768, min(32767, int(ev.get("ly", 0))))
+        rx = max(-32768, min(32767, int(ev.get("rx", 0))))
+        ry = max(-32768, min(32767, int(ev.get("ry", 0))))
+
+        mode = self._ensure_backend(log_fn=log_fn)
+        if mode == "xinput" and self._gp is not None:
+            try:
+                self._gp.report.wButtons = buttons
+                self._gp.left_trigger(value=lt)
+                self._gp.right_trigger(value=rt)
+                self._gp.left_joystick(x_value=lx, y_value=ly)
+                self._gp.right_joystick(x_value=rx, y_value=ry)
+                self._gp.update()
+                return True
+            except Exception as exc:
+                self._gp = None
+                self._backend = "keyboard_fallback"
+                self._vigem_installed = False
+                self._status_sent = False
+                if log_fn:
+                    try:
+                        log_fn(f"[RemoteInput] XInput update failed ({exc}); switching to Keyboard/Mouse fallback.")
+                    except Exception:
+                        pass
+
+        desired_vks: set = set()
+        for bit, vk in _GAMEPAD_FALLBACK_BIT_VK.items():
+            if buttons & bit:
+                desired_vks.add(vk)
+        if ly > 10000:
+            desired_vks.add(0x57)  # W
+        elif ly < -10000:
+            desired_vks.add(0x53)  # S
+        if lx < -10000:
+            desired_vks.add(0x41)  # A
+        elif lx > 10000:
+            desired_vks.add(0x44)  # D
+
+        for vk in list(self._held_vks - desired_vks):
+            self._driver._emit_vk(vk, up=True)
+        for vk in list(desired_vks - self._held_vks):
+            self._driver._emit_vk(vk, up=False)
+        self._held_vks = desired_vks
+
+        want_lt = lt >= 128
+        if want_lt != self._held_lt:
+            self._driver._emit_mouse(
+                flags=(self._driver.MOUSEEVENTF_RIGHTDOWN if want_lt else self._driver.MOUSEEVENTF_RIGHTUP)
+            )
+            self._held_lt = want_lt
+
+        want_rt = rt >= 128
+        if want_rt != self._held_rt:
+            self._driver._emit_mouse(
+                flags=(self._driver.MOUSEEVENTF_LEFTDOWN if want_rt else self._driver.MOUSEEVENTF_LEFTUP)
+            )
+            self._held_rt = want_rt
+
+        mdx = int(rx / 1800) if abs(rx) > 6000 else 0
+        mdy = int(-ry / 1800) if abs(ry) > 6000 else 0
+        if mdx != 0 or mdy != 0:
+            self._driver._emit_mouse(dx=mdx, dy=mdy, flags=self._driver.MOUSEEVENTF_MOVE)
+        return True
+
+    def release(self) -> None:
+        if self._gp is not None:
+            try:
+                self._gp.report.wButtons = 0
+                self._gp.left_trigger(value=0)
+                self._gp.right_trigger(value=0)
+                self._gp.left_joystick(x_value=0, y_value=0)
+                self._gp.right_joystick(x_value=0, y_value=0)
+                self._gp.update()
+            except Exception:
+                pass
+            self._gp = None
+        for vk in list(self._held_vks):
+            try:
+                self._driver._emit_vk(vk, up=True)
+            except Exception:
+                pass
+        self._held_vks.clear()
+        if self._held_lt:
+            try:
+                self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_RIGHTUP)
+            except Exception:
+                pass
+            self._held_lt = False
+        if self._held_rt:
+            try:
+                self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_LEFTUP)
+            except Exception:
+                pass
+            self._held_rt = False
+        self._backend = None
+        self._status_sent = False
+
+
+_GAMEPAD = _VirtualXboxGamepad(_DRIVER)
+
+
+def dispatch_remote_input_event(ev: Dict[str, Any], log_fn: Optional[Callable[[str], None]] = None) -> bool:
     """Public dispatcher entry point (easy to mock in unit tests)."""
+    ev_type = str(ev.get("type") or "").lower()
+    if ev_type == "gamepad_state":
+        return _GAMEPAD.apply_state(ev, log_fn=log_fn)
+    if ev_type == "gamepad_release":
+        _GAMEPAD.release()
+        return True
     return _DRIVER.dispatch(ev)
 
 
 def disconnect_active_remote_session() -> None:
     """Immediately drop any active controller/agent WebSocket (e.g. on toggle-off or revoke)."""
+    _GAMEPAD.release()
     with _ACTIVE_WS_LOCK:
         ws = _ACTIVE_WS
     if ws is not None:
@@ -460,12 +646,22 @@ def _worker_loop(
                 if not isinstance(parsed, dict):
                     continue
                 mtype = str(parsed.get("type") or "").lower()
-                if mtype == "session_start" and on_toast_fn:
-                    on_toast_fn("Remote Touchpad Aktif", "Ponsel terhubung untuk kontrol jarak jauh.")
-                elif mtype == "session_end" and on_toast_fn:
-                    on_toast_fn("Remote Touchpad Terputus", "Sesi kontrol jarak jauh selesai.")
+                if mtype == "session_start":
+                    if on_toast_fn:
+                        on_toast_fn("Remote Control Aktif", "Ponsel terhubung untuk kontrol jarak jauh.")
+                elif mtype == "session_end":
+                    _GAMEPAD.release()
+                    if on_toast_fn:
+                        on_toast_fn("Remote Control Terputus", "Sesi kontrol jarak jauh selesai.")
                 elif mtype not in ("pong", "ping"):
-                    dispatch_remote_input_event(parsed)
+                    dispatch_remote_input_event(parsed, log_fn=log_fn)
+                    if mtype == "gamepad_state":
+                        status_msg = _GAMEPAD.consume_status_notification()
+                        if status_msg:
+                            try:
+                                ws.send_text(json.dumps(status_msg))
+                            except Exception:
+                                pass
         except Exception as exc:
             err_s = str(exc)
             if any(k in err_s for k in ("401", "403", "4401")):
@@ -476,6 +672,7 @@ def _worker_loop(
                 except Exception:
                     pass
         finally:
+            _GAMEPAD.release()
             with _ACTIVE_WS_LOCK:
                 if _ACTIVE_WS is ws:
                     _ACTIVE_WS = None

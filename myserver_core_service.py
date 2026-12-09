@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.9"
+APP_VERSION_NUMBER = "4.11.10"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -19132,6 +19132,68 @@ def _wipe_remote_open_account_cache(server_id: str, username: str) -> None:
         pass
 
 
+_VIDEO_RESUME_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".m2ts", ".wmv", ".flv",
+}
+
+
+def _format_hms(seconds: int) -> str:
+    s = max(0, int(seconds))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h:02d}:{m:02d}:{sec:02d}"
+
+
+def _detect_seekable_video_player():
+    """Detect installed Windows video player supporting CLI timestamp seek (VLC, mpv, PotPlayer, MPC)."""
+    if sys.platform != "win32":
+        return None
+    pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+    pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    la = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        ("vlc", [
+            os.path.join(pf, "VideoLAN", "VLC", "vlc.exe"),
+            os.path.join(pf86, "VideoLAN", "VLC", "vlc.exe"),
+            shutil.which("vlc") or "",
+        ]),
+        ("mpv", [
+            shutil.which("mpv") or "",
+            os.path.join(pf, "mpv", "mpv.exe"),
+            os.path.join(la, "Programs", "mpv", "mpv.exe") if la else "",
+        ]),
+        ("potplayer", [
+            os.path.join(pf, "DAUM", "PotPlayer", "PotPlayerMini64.exe"),
+            os.path.join(pf86, "DAUM", "PotPlayer", "PotPlayerMini.exe"),
+            shutil.which("PotPlayerMini64") or "",
+        ]),
+        ("mpc", [
+            os.path.join(pf, "MPC-HC", "mpc-hc64.exe"),
+            os.path.join(pf86, "MPC-HC", "mpc-hc.exe"),
+            os.path.join(pf, "MPC-BE x64", "mpc-be64.exe"),
+            shutil.which("mpc-hc64") or "",
+        ]),
+    ]
+    for kind, paths in candidates:
+        for p in paths:
+            if p and os.path.isfile(p):
+                return (kind, p)
+    return None
+
+
+def _build_video_player_cmd(player_kind: str, exe_path: str, target: str, start_seconds: int = 0):
+    sec = max(0, int(start_seconds or 0))
+    if player_kind == "vlc":
+        return [exe_path, f"--start-time={sec}", target] if sec > 0 else [exe_path, target]
+    if player_kind == "mpv":
+        return [exe_path, f"--start={sec}", target] if sec > 0 else [exe_path, target]
+    if player_kind == "potplayer":
+        return [exe_path, target, f"/seek={_format_hms(sec)}"] if sec > 0 else [exe_path, target]
+    if player_kind == "mpc":
+        return [exe_path, target, "/start", str(sec * 1000)] if sec > 0 else [exe_path, target]
+    return [exe_path, target]
+
+
 def _resolve_mounted_smb_path_for_relative(rel_path: str) -> str:
     """Resolve a backend relative_path to an existing file/folder on a mounted Windows SMB drive."""
     if sys.platform != "win32" or not rel_path:
@@ -19458,14 +19520,14 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         if not rel_path or ".." in rel_path.split("/") or "\x00" in rel_path:
             return False
         is_dir = bool(inner.get("is_dir", False))
-        # Path 1: Instant open via mounted Windows SMB drive (editable in-place)
-        local_smb = _resolve_mounted_smb_path_for_relative(rel_path)
-        if local_smb:
-            _open_local_path_safely(local_smb, is_dir=is_dir)
-            logger_manager.log_info(f"[SSE] Membuka langsung dari SMB: {local_smb}")
-            return True
+        try:
+            start_seconds = max(0, int(float(inner.get("start_seconds") or 0)))
+        except Exception:
+            start_seconds = 0
+        stream_token = str(inner.get("stream_token") or "").strip()
+        ext_lower = os.path.splitext(rel_path)[1].lower()
+        is_video_file = (not is_dir) and (ext_lower in _VIDEO_RESUME_EXTS)
 
-        # Path 2: Universal HTTP fallback (works over WAN, Cloudflare Tunnel, EasyTier, or unmounted SMB)
         b_url = ""
         try:
             b_url = _get_active_server_backend_url(
@@ -19474,6 +19536,38 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
             ) or ""
         except Exception:
             b_url = ""
+
+        # Path 1: Instant open via mounted Windows SMB drive (editable in-place)
+        local_smb = _resolve_mounted_smb_path_for_relative(rel_path)
+        if local_smb:
+            if is_video_file and start_seconds > 0:
+                player = _detect_seekable_video_player()
+                if player and sys.platform == "win32":
+                    cmd = _build_video_player_cmd(player[0], player[1], local_smb, start_seconds)
+                    try:
+                        subprocess.Popen(cmd)
+                        _show_transfer_toast(
+                            "Melanjutkan Video",
+                            f"{os.path.basename(local_smb)} di {_format_hms(start_seconds)}",
+                            "Resuming Video",
+                            f"{os.path.basename(local_smb)} at {_format_hms(start_seconds)}",
+                            level="info",
+                        )
+                    except Exception:
+                        _open_local_path_safely(local_smb, is_dir=False)
+                    return True
+                if b_url and sys.platform == "win32":
+                    web_url = f"{b_url.rstrip('/')}/#view=explorer&open={urllib.parse.quote(rel_path)}&t={start_seconds}"
+                    try:
+                        os.startfile(web_url)
+                    except Exception:
+                        pass
+                    return True
+            _open_local_path_safely(local_smb, is_dir=is_dir)
+            logger_manager.log_info(f"[SSE] Membuka langsung dari SMB: {local_smb}")
+            return True
+
+        # Path 2: Universal HTTP fallback (works over WAN, Cloudflare Tunnel, EasyTier, or unmounted SMB)
         auth_token = str((smb_cfg or {}).get("access_token") or "").strip()
 
         if is_dir:
@@ -19485,6 +19579,33 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
                     pass
                 logger_manager.log_info(f"[SSE] Membuka folder di browser (SMB tidak ter-mount): {folder_url}")
             return True
+
+        if is_video_file and b_url:
+            player = _detect_seekable_video_player()
+            if player and stream_token and sys.platform == "win32":
+                stream_url = f"{b_url.rstrip('/')}/api/v1/storage/stream?path={urllib.parse.quote(rel_path)}&token={urllib.parse.quote(stream_token)}"
+                cmd = _build_video_player_cmd(player[0], player[1], stream_url, start_seconds)
+                try:
+                    subprocess.Popen(cmd)
+                    _show_transfer_toast(
+                        "Streaming Video di Desktop",
+                        f"Memutar {os.path.basename(rel_path)}" + (f" dari {_format_hms(start_seconds)}" if start_seconds > 0 else ""),
+                        "Streaming Video on Desktop",
+                        f"Playing {os.path.basename(rel_path)}" + (f" from {_format_hms(start_seconds)}" if start_seconds > 0 else ""),
+                        level="info",
+                    )
+                    logger_manager.log_info(f"[SSE] Streaming video WAN via {player[0]}: {rel_path} @{start_seconds}s")
+                    return True
+                except Exception:
+                    pass
+            if sys.platform == "win32":
+                web_url = f"{b_url.rstrip('/')}/#view=explorer&open={urllib.parse.quote(rel_path)}&t={start_seconds}"
+                try:
+                    os.startfile(web_url)
+                except Exception:
+                    pass
+                logger_manager.log_info(f"[SSE] Membuka video WAN di browser: {web_url}")
+                return True
 
         if b_url and sys.platform == "win32":
             threading.Thread(

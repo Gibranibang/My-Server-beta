@@ -142,6 +142,24 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
                 self.assertTrue(opened_path.endswith("test.pdf"))
                 self.assertEqual(Path(opened_path).read_bytes(), b"hello-pdf")
 
+    def test_build_video_player_cmd_and_wan_stream_resume(self):
+        self.assertEqual(
+            core._build_video_player_cmd("vlc", "vlc.exe", "https://ex/v.mp4", 95),
+            ["vlc.exe", "--start-time=95", "https://ex/v.mp4"],
+        )
+        self.assertEqual(
+            core._build_video_player_cmd("mpv", "mpv.exe", "https://ex/v.mp4", 95),
+            ["mpv.exe", "--start=95", "https://ex/v.mp4"],
+        )
+        self.assertEqual(
+            core._build_video_player_cmd("potplayer", "pot.exe", "https://ex/v.mp4", 95),
+            ["pot.exe", "https://ex/v.mp4", "/seek=00:01:35"],
+        )
+        self.assertEqual(
+            core._build_video_player_cmd("mpc", "mpc.exe", "https://ex/v.mp4", 95),
+            ["mpc.exe", "https://ex/v.mp4", "/start", "95000"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

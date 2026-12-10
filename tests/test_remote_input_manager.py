@@ -1,4 +1,8 @@
+import hmac
+import hashlib
 import io
+import socket
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -114,6 +118,71 @@ class TestRemoteInputManager(unittest.TestCase):
             m_vk.assert_any_call(0x20, up=True)
             m_vk.assert_any_call(0x57, up=True)
             m_mouse.assert_any_call(flags=drv.MOUSEEVENTF_RIGHTUP)
+
+    def test_coalesce_remote_events_jumps_to_latest_gamepad_state(self):
+        burst = [
+            {"type": "gamepad_state", "buttons": 0, "lt": 0, "rt": 255, "lx": 1000, "ly": 0, "rx": 0, "ry": 0},
+            {"type": "gamepad_state", "buttons": 0, "lt": 0, "rt": 255, "lx": 5000, "ly": 0, "rx": 0, "ry": 0},
+            {"type": "move", "dx": 5, "dy": -3},
+            {"type": "move", "dx": 7, "dy": -2},
+            {"type": "gamepad_state", "buttons": 0x1000, "lt": 0, "rt": 255, "lx": 18000, "ly": 0, "rx": 0, "ry": 0},
+        ]
+        out = rim.coalesce_remote_events(burst)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["type"], "gamepad_state")
+        self.assertEqual(out[0]["lx"], 18000)
+        self.assertEqual(out[0]["buttons"], 0x1000)
+        self.assertEqual(out[1], {"type": "move", "dx": 12, "dy": -5})
+
+    def test_ws_recv_all_pending_texts_drains_socket_burst(self):
+        s_srv, s_cli = socket.socketpair()
+        try:
+            cli = rim._SimpleWsClient("ws://127.0.0.1:8080/test", timeout=2.0)
+            cli.sock = s_cli
+            f1 = rim.build_ws_frame(0x1, b'{"type":"gamepad_state","lx":100}', masked=False)
+            f2 = rim.build_ws_frame(0x1, b'{"type":"gamepad_state","lx":200}', masked=False)
+            f3 = rim.build_ws_frame(0x1, b'{"type":"gamepad_state","lx":300}', masked=False)
+            s_srv.sendall(f1 + f2 + f3)
+            batch = cli.recv_all_pending_texts()
+            self.assertEqual(batch, [
+                '{"type":"gamepad_state","lx":100}',
+                '{"type":"gamepad_state","lx":200}',
+                '{"type":"gamepad_state","lx":300}',
+            ])
+        finally:
+            s_srv.close()
+            s_cli.close()
+
+    def test_direct_udp_hmac_replay_and_gamepad_decode(self):
+        udp = rim._DirectUdpServer()
+
+        def _sign(pkt_type: int, seq: int, body: bytes = b"") -> bytes:
+            hdr_and_body = rim._UDP_MAGIC_REQ + bytes([pkt_type]) + struct.pack("<I", seq) + body
+            tag = hmac.new(udp._key, hdr_and_body, hashlib.sha256).digest()[:8]
+            return hdr_and_body + tag
+
+        gp_body = struct.pack("<HBBhhhh", 0x1000, 10, 255, -14000, 0, 500, -500)
+        pkt1 = _sign(rim._UDP_TYPE_GAMEPAD, 1, gp_body)
+        dec1 = udp.decode_packet(pkt1)
+        self.assertIsNotNone(dec1)
+        self.assertEqual(dec1[0], rim._UDP_TYPE_GAMEPAD)
+        self.assertEqual(dec1[1], 1)
+        self.assertEqual(dec1[2]["lx"], -14000)
+        self.assertEqual(dec1[2]["rt"], 255)
+
+        # Replay same seq -> rejected
+        self.assertIsNone(udp.decode_packet(pkt1))
+        # Older seq -> rejected
+        pkt_old = _sign(rim._UDP_TYPE_PING, 1)
+        self.assertIsNone(udp.decode_packet(pkt_old))
+        # Tampered HMAC -> rejected
+        pkt2 = bytearray(_sign(rim._UDP_TYPE_GAMEPAD, 2, gp_body))
+        pkt2[-1] ^= 0xFF
+        self.assertIsNone(udp.decode_packet(bytes(pkt2)))
+        # Valid release with seq 2 -> accepted
+        pkt_rel = _sign(rim._UDP_TYPE_RELEASE, 2)
+        dec_rel = udp.decode_packet(pkt_rel)
+        self.assertEqual(dec_rel, (rim._UDP_TYPE_RELEASE, 2, {"type": "gamepad_release"}))
 
 
 if __name__ == "__main__":

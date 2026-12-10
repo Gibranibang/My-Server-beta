@@ -8,8 +8,11 @@ Zero-dependency RFC 6455 WebSocket Agent + Win32 SendInput Remote Touchpad/Keybo
 import base64
 import ctypes
 import hashlib
+import hmac
+import ipaddress
 import json
 import os
+import select
 import socket
 import ssl
 import struct
@@ -17,7 +20,7 @@ import sys
 import threading
 import time
 import urllib.parse
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 _WORKER_STOP = threading.Event()
 _WORKER_WAKE = threading.Event()
@@ -101,14 +104,105 @@ def decode_ws_frame_from_stream(read_exact_fn: Callable[[int], bytes]):
     return opcode, payload
 
 
+def _boost_current_thread_priority() -> None:
+    """Elevate current Windows thread priority so games/Game Mode cannot starve input processing."""
+    if sys.platform != "win32":
+        return
+    try:
+        k32 = ctypes.windll.kernel32
+        handle = k32.GetCurrentThread()
+        # THREAD_PRIORITY_HIGHEST = 2
+        k32.SetThreadPriority(handle, 2)
+    except Exception:
+        pass
+
+
+class _HighResTimerScope:
+    """Enable 1ms multimedia timer resolution on Windows during active gamepad/remote sessions."""
+
+    def __init__(self) -> None:
+        self._active = False
+
+    def acquire(self) -> None:
+        if self._active or sys.platform != "win32":
+            return
+        try:
+            ctypes.windll.winmm.timeBeginPeriod(1)
+            self._active = True
+        except Exception:
+            pass
+
+    def release(self) -> None:
+        if not self._active or sys.platform != "win32":
+            return
+        self._active = False
+        try:
+            ctypes.windll.winmm.timeEndPeriod(1)
+        except Exception:
+            pass
+
+
+def _collect_local_lan_ipv4s() -> List[str]:
+    """Collect non-loopback private/mesh IPv4 addresses quickly (<1ms) for Direct LAN UDP offers."""
+    candidates: List[str] = []
+    seen = set()
+
+    def _add(raw_ip: str) -> None:
+        ip_s = str(raw_ip or "").strip()
+        if not ip_s or ip_s in seen:
+            return
+        try:
+            ip_obj = ipaddress.IPv4Address(ip_s)
+        except Exception:
+            return
+        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            return
+        seen.add(ip_s)
+        candidates.append(ip_s)
+
+    for probe_target in (("192.168.1.1", 80), ("10.255.255.255", 1), ("172.16.0.1", 80), ("8.8.8.8", 80)):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                s.connect(probe_target)
+                _add(s.getsockname()[0])
+            finally:
+                s.close()
+        except Exception:
+            pass
+
+    try:
+        host = socket.gethostname()
+        for info in socket.getaddrinfo(host, None, socket.AF_INET):
+            if info and len(info) >= 5 and info[4]:
+                _add(info[4][0])
+    except Exception:
+        pass
+
+    # Prefer RFC1918 standard LAN subnets (192.168.x, 172.16-31.x) before 10.x mesh/VPN ranges
+    def _rank(ip_s: str) -> int:
+        if ip_s.startswith("192.168."):
+            return 0
+        if ip_s.startswith("172."):
+            return 1
+        if ip_s.startswith("10."):
+            return 2
+        return 3
+
+    candidates.sort(key=_rank)
+    return candidates[:8]
+
+
 class _SimpleWsClient:
-    """Minimal blocking RFC 6455 WebSocket client over ws:// or wss://."""
+    """Minimal blocking RFC 6455 WebSocket client over ws:// or wss:// with TCP_NODELAY and non-blocking drain."""
 
     def __init__(self, url: str, timeout: float = 20.0):
         self.url = url
         self.timeout = timeout
         self.sock: Optional[socket.socket] = None
         self._send_lock = threading.Lock()
+        self._rx_buf = bytearray()
+        self._closed_by_peer = False
 
     def connect(self) -> None:
         parsed = urllib.parse.urlsplit(self.url)
@@ -122,11 +216,21 @@ class _SimpleWsClient:
             path_q = f"{path_q}?{parsed.query}"
 
         raw_sock = socket.create_connection((host, port), timeout=self.timeout)
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         if scheme == "wss":
             ctx = ssl.create_default_context()
             raw_sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            try:
+                raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except Exception:
+                pass
         raw_sock.settimeout(self.timeout)
         self.sock = raw_sock
+        self._rx_buf.clear()
+        self._closed_by_peer = False
 
         sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
         origin_scheme = "https" if scheme == "wss" else "http"
@@ -153,19 +257,92 @@ class _SimpleWsClient:
             buf += chunk
             if len(buf) > 16384:
                 raise ConnectionError("Handshake headers too large")
-        status_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+        head_end = buf.find(b"\r\n\r\n") + 4
+        head_bytes = buf[:head_end]
+        leftover = buf[head_end:]
+        status_line = head_bytes.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
         if "101" not in status_line:
             raise ConnectionError(f"WebSocket rejected: {status_line}")
+        if leftover:
+            self._rx_buf.extend(leftover)
+
+    def _try_pop_frame_from_buf(self) -> Optional[Tuple[int, bytes]]:
+        buf = self._rx_buf
+        if len(buf) < 2:
+            return None
+        b1, b2 = buf[0], buf[1]
+        opcode = b1 & 0x0F
+        is_masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        pos = 2
+        if length == 126:
+            if len(buf) < 4:
+                return None
+            length = struct.unpack("!H", bytes(buf[2:4]))[0]
+            pos = 4
+        elif length == 127:
+            if len(buf) < 10:
+                return None
+            length = struct.unpack("!Q", bytes(buf[2:10]))[0]
+            pos = 10
+        if length > 65536:
+            raise ValueError("WebSocket frame too large")
+        mask_len = 4 if is_masked else 0
+        total_len = pos + mask_len + length
+        if len(buf) < total_len:
+            return None
+        mask_key = bytes(buf[pos:pos + 4]) if is_masked else b""
+        payload_start = pos + mask_len
+        payload = bytes(buf[payload_start:total_len])
+        del buf[:total_len]
+        if is_masked and length > 0:
+            payload = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def _drain_socket_nonblocking(self, max_bytes: int = 131072) -> None:
+        if not self.sock:
+            return
+        sock = self.sock
+        sock.settimeout(0.0)
+        try:
+            while len(self._rx_buf) < max_bytes:
+                has_ssl_pending = False
+                pending_fn = getattr(sock, "pending", None)
+                if callable(pending_fn):
+                    try:
+                        has_ssl_pending = pending_fn() > 0
+                    except Exception:
+                        has_ssl_pending = False
+                if not has_ssl_pending:
+                    try:
+                        readable, _, _ = select.select([sock], [], [], 0.0)
+                    except Exception:
+                        break
+                    if not readable:
+                        break
+                try:
+                    chunk = sock.recv(32768)
+                except (BlockingIOError, ssl.SSLWantReadError, socket.timeout):
+                    break
+                if not chunk:
+                    break
+                self._rx_buf.extend(chunk)
+        finally:
+            try:
+                sock.settimeout(self.timeout)
+            except Exception:
+                pass
 
     def _read_exact(self, n: int) -> bytes:
         assert self.sock is not None
-        out = bytearray()
-        while len(out) < n:
-            chunk = self.sock.recv(n - len(out))
+        while len(self._rx_buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._rx_buf)))
             if not chunk:
                 raise EOFError("WebSocket closed")
-            out.extend(chunk)
-        return bytes(out)
+            self._rx_buf.extend(chunk)
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
 
     def send_text(self, text: str) -> None:
         if not self.sock:
@@ -180,9 +357,12 @@ class _SimpleWsClient:
             self.sock.sendall(build_ws_frame(0xA, data, masked=True))
 
     def recv_text(self) -> Optional[str]:
+        if self._closed_by_peer:
+            return None
         while True:
             opcode, payload = decode_ws_frame_from_stream(self._read_exact)
             if opcode == 0x8:  # Close
+                self._closed_by_peer = True
                 return None
             if opcode == 0x9:  # Ping
                 self.send_pong(payload)
@@ -191,6 +371,30 @@ class _SimpleWsClient:
                 continue
             if opcode == 0x1:  # Text
                 return payload.decode("utf-8", errors="replace")
+
+    def recv_all_pending_texts(self, max_batch: int = 128) -> Optional[List[str]]:
+        """Block for next frame, then non-blockingly drain all already-buffered frames so bursts coalesce."""
+        first = self.recv_text()
+        if first is None:
+            return None
+        batch = [first]
+        self._drain_socket_nonblocking()
+        while len(batch) < max_batch:
+            frame = self._try_pop_frame_from_buf()
+            if frame is None:
+                break
+            opcode, payload = frame
+            if opcode == 0x8:
+                self._closed_by_peer = True
+                return batch if batch else None
+            if opcode == 0x9:
+                self.send_pong(payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x1:
+                batch.append(payload.decode("utf-8", errors="replace"))
+        return batch
 
     def close(self) -> None:
         s = self.sock
@@ -391,11 +595,12 @@ _GAMEPAD_FALLBACK_BIT_VK = {
 
 
 class _VirtualXboxGamepad:
-    """Lazy virtual Xbox 360 gamepad via vgamepad + ViGEmBus with safe keyboard/mouse fallback."""
+    """Lazy virtual Xbox 360 gamepad via vgamepad + ViGEmBus with safe fallback & 240Hz micro-interpolator."""
 
     def __init__(self, driver: _Win32InputDriver):
         self._driver = driver
         self._gp = None
+        self._gp_lock = threading.Lock()
         self._backend: Optional[str] = None
         self._vigem_installed = False
         self._status_sent = False
@@ -403,6 +608,91 @@ class _VirtualXboxGamepad:
         self._held_lt = False
         self._held_rt = False
         self._warned_fallback = False
+        self._cur_buttons = 0
+        self._cur_lt = 0
+        self._cur_rt = 0
+        self._cur_lx = 0.0
+        self._cur_ly = 0.0
+        self._cur_rx = 0.0
+        self._cur_ry = 0.0
+        self._target_lx = 0
+        self._target_ly = 0
+        self._target_rx = 0
+        self._target_ry = 0
+        self._interp_stop = threading.Event()
+        self._interp_wake = threading.Event()
+        self._interp_thread: Optional[threading.Thread] = None
+
+    def start_interpolator(self) -> None:
+        if self._interp_thread is not None and self._interp_thread.is_alive():
+            return
+        self._interp_stop.clear()
+        self._interp_wake.clear()
+        self._interp_thread = threading.Thread(
+            target=self._interp_loop,
+            name="RemoteGamepadInterpolator",
+            daemon=True,
+        )
+        self._interp_thread.start()
+
+    def stop_interpolator(self) -> None:
+        self._interp_stop.set()
+        self._interp_wake.set()
+        t = self._interp_thread
+        self._interp_thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=0.3)
+            except Exception:
+                pass
+
+    def _interp_loop(self) -> None:
+        _boost_current_thread_priority()
+        while not self._interp_stop.is_set():
+            self._interp_wake.wait(0.05)
+            if self._interp_stop.is_set():
+                break
+            self._interp_wake.clear()
+            while not self._interp_stop.is_set():
+                changed = False
+                with self._gp_lock:
+                    if self._gp is None or self._backend != "xinput":
+                        break
+                    dx_l = self._target_lx - self._cur_lx
+                    dy_l = self._target_ly - self._cur_ly
+                    dx_r = self._target_rx - self._cur_rx
+                    dy_r = self._target_ry - self._cur_ry
+                    if abs(dx_l) < 1.0 and abs(dy_l) < 1.0 and abs(dx_r) < 1.0 and abs(dy_r) < 1.0:
+                        break
+                    for attr_cur, target_val in (
+                        ("_cur_lx", self._target_lx),
+                        ("_cur_ly", self._target_ly),
+                        ("_cur_rx", self._target_rx),
+                        ("_cur_ry", self._target_ry),
+                    ):
+                        cur_val = getattr(self, attr_cur)
+                        diff = target_val - cur_val
+                        if abs(diff) <= 32:
+                            next_val = float(target_val)
+                        else:
+                            next_val = cur_val + diff * 0.48
+                        if int(round(next_val)) != int(round(cur_val)):
+                            changed = True
+                        setattr(self, attr_cur, next_val)
+                    if changed:
+                        try:
+                            self._gp.left_joystick(
+                                x_value=max(-32768, min(32767, int(round(self._cur_lx)))),
+                                y_value=max(-32768, min(32767, int(round(self._cur_ly)))),
+                            )
+                            self._gp.right_joystick(
+                                x_value=max(-32768, min(32767, int(round(self._cur_rx)))),
+                                y_value=max(-32768, min(32767, int(round(self._cur_ry)))),
+                            )
+                            self._gp.update()
+                        except Exception:
+                            break
+                time.sleep(0.004)
 
     def _ensure_backend(self, log_fn: Optional[Callable[[str], None]] = None) -> str:
         if self._gp is not None:
@@ -457,101 +747,359 @@ class _VirtualXboxGamepad:
         rx = max(-32768, min(32767, int(ev.get("rx", 0))))
         ry = max(-32768, min(32767, int(ev.get("ry", 0))))
 
-        mode = self._ensure_backend(log_fn=log_fn)
-        if mode == "xinput" and self._gp is not None:
-            try:
-                self._gp.report.wButtons = buttons
-                self._gp.left_trigger(value=lt)
-                self._gp.right_trigger(value=rt)
-                self._gp.left_joystick(x_value=lx, y_value=ly)
-                self._gp.right_joystick(x_value=rx, y_value=ry)
-                self._gp.update()
-                return True
-            except Exception as exc:
-                self._gp = None
-                self._backend = "keyboard_fallback"
-                self._vigem_installed = False
-                self._status_sent = False
-                if log_fn:
-                    try:
-                        log_fn(f"[RemoteInput] XInput update failed ({exc}); switching to Keyboard/Mouse fallback.")
-                    except Exception:
-                        pass
+        with self._gp_lock:
+            mode = self._ensure_backend(log_fn=log_fn)
+            if mode == "xinput" and self._gp is not None:
+                try:
+                    interp_running = self._interp_thread is not None and self._interp_thread.is_alive()
+                    self._target_lx = lx
+                    self._target_ly = ly
+                    self._target_rx = rx
+                    self._target_ry = ry
 
-        desired_vks: set = set()
-        for bit, vk in _GAMEPAD_FALLBACK_BIT_VK.items():
-            if buttons & bit:
-                desired_vks.add(vk)
-        if ly > 10000:
-            desired_vks.add(0x57)  # W
-        elif ly < -10000:
-            desired_vks.add(0x53)  # S
-        if lx < -10000:
-            desired_vks.add(0x41)  # A
-        elif lx > 10000:
-            desired_vks.add(0x44)  # D
+                    immediate_buttons = (
+                        buttons != self._cur_buttons
+                        or lt != self._cur_lt
+                        or rt != self._cur_rt
+                    )
+                    # Snap immediately if not interpolating, resetting to center, or huge digital jump
+                    snap_l = (not interp_running) or (lx == 0 and ly == 0) or abs(lx - self._cur_lx) > 18000 or abs(ly - self._cur_ly) > 18000
+                    snap_r = (not interp_running) or (rx == 0 and ry == 0) or abs(rx - self._cur_rx) > 18000 or abs(ry - self._cur_ry) > 18000
+                    if snap_l:
+                        self._cur_lx = float(lx)
+                        self._cur_ly = float(ly)
+                    if snap_r:
+                        self._cur_rx = float(rx)
+                        self._cur_ry = float(ry)
 
-        for vk in list(self._held_vks - desired_vks):
-            self._driver._emit_vk(vk, up=True)
-        for vk in list(desired_vks - self._held_vks):
-            self._driver._emit_vk(vk, up=False)
-        self._held_vks = desired_vks
+                    self._cur_buttons = buttons
+                    self._cur_lt = lt
+                    self._cur_rt = rt
 
-        want_lt = lt >= 128
-        if want_lt != self._held_lt:
-            self._driver._emit_mouse(
-                flags=(self._driver.MOUSEEVENTF_RIGHTDOWN if want_lt else self._driver.MOUSEEVENTF_RIGHTUP)
-            )
-            self._held_lt = want_lt
+                    if immediate_buttons or snap_l or snap_r:
+                        self._gp.report.wButtons = buttons
+                        self._gp.left_trigger(value=lt)
+                        self._gp.right_trigger(value=rt)
+                        self._gp.left_joystick(x_value=int(round(self._cur_lx)), y_value=int(round(self._cur_ly)))
+                        self._gp.right_joystick(x_value=int(round(self._cur_rx)), y_value=int(round(self._cur_ry)))
+                        self._gp.update()
+                    if interp_running and not (snap_l and snap_r):
+                        self._interp_wake.set()
+                    return True
+                except Exception as exc:
+                    self._gp = None
+                    self._backend = "keyboard_fallback"
+                    self._vigem_installed = False
+                    self._status_sent = False
+                    if log_fn:
+                        try:
+                            log_fn(f"[RemoteInput] XInput update failed ({exc}); switching to Keyboard/Mouse fallback.")
+                        except Exception:
+                            pass
 
-        want_rt = rt >= 128
-        if want_rt != self._held_rt:
-            self._driver._emit_mouse(
-                flags=(self._driver.MOUSEEVENTF_LEFTDOWN if want_rt else self._driver.MOUSEEVENTF_LEFTUP)
-            )
-            self._held_rt = want_rt
+            desired_vks: set = set()
+            for bit, vk in _GAMEPAD_FALLBACK_BIT_VK.items():
+                if buttons & bit:
+                    desired_vks.add(vk)
+            if ly > 10000:
+                desired_vks.add(0x57)  # W
+            elif ly < -10000:
+                desired_vks.add(0x53)  # S
+            if lx < -10000:
+                desired_vks.add(0x41)  # A
+            elif lx > 10000:
+                desired_vks.add(0x44)  # D
 
-        mdx = int(rx / 1800) if abs(rx) > 6000 else 0
-        mdy = int(-ry / 1800) if abs(ry) > 6000 else 0
-        if mdx != 0 or mdy != 0:
-            self._driver._emit_mouse(dx=mdx, dy=mdy, flags=self._driver.MOUSEEVENTF_MOVE)
-        return True
+            for vk in list(self._held_vks - desired_vks):
+                self._driver._emit_vk(vk, up=True)
+            for vk in list(desired_vks - self._held_vks):
+                self._driver._emit_vk(vk, up=False)
+            self._held_vks = desired_vks
+
+            want_lt = lt >= 128
+            if want_lt != self._held_lt:
+                self._driver._emit_mouse(
+                    flags=(self._driver.MOUSEEVENTF_RIGHTDOWN if want_lt else self._driver.MOUSEEVENTF_RIGHTUP)
+                )
+                self._held_lt = want_lt
+
+            want_rt = rt >= 128
+            if want_rt != self._held_rt:
+                self._driver._emit_mouse(
+                    flags=(self._driver.MOUSEEVENTF_LEFTDOWN if want_rt else self._driver.MOUSEEVENTF_LEFTUP)
+                )
+                self._held_rt = want_rt
+
+            mdx = int(rx / 1800) if abs(rx) > 6000 else 0
+            mdy = int(-ry / 1800) if abs(ry) > 6000 else 0
+            if mdx != 0 or mdy != 0:
+                self._driver._emit_mouse(dx=mdx, dy=mdy, flags=self._driver.MOUSEEVENTF_MOVE)
+            return True
 
     def release(self) -> None:
-        if self._gp is not None:
-            try:
-                self._gp.report.wButtons = 0
-                self._gp.left_trigger(value=0)
-                self._gp.right_trigger(value=0)
-                self._gp.left_joystick(x_value=0, y_value=0)
-                self._gp.right_joystick(x_value=0, y_value=0)
-                self._gp.update()
-            except Exception:
-                pass
-            self._gp = None
-        for vk in list(self._held_vks):
-            try:
-                self._driver._emit_vk(vk, up=True)
-            except Exception:
-                pass
-        self._held_vks.clear()
-        if self._held_lt:
-            try:
-                self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_RIGHTUP)
-            except Exception:
-                pass
-            self._held_lt = False
-        if self._held_rt:
-            try:
-                self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_LEFTUP)
-            except Exception:
-                pass
-            self._held_rt = False
-        self._backend = None
-        self._status_sent = False
+        self.stop_interpolator()
+        with self._gp_lock:
+            self._cur_buttons = 0
+            self._cur_lt = 0
+            self._cur_rt = 0
+            self._cur_lx = 0.0
+            self._cur_ly = 0.0
+            self._cur_rx = 0.0
+            self._cur_ry = 0.0
+            self._target_lx = 0
+            self._target_ly = 0
+            self._target_rx = 0
+            self._target_ry = 0
+            if self._gp is not None:
+                try:
+                    self._gp.report.wButtons = 0
+                    self._gp.left_trigger(value=0)
+                    self._gp.right_trigger(value=0)
+                    self._gp.left_joystick(x_value=0, y_value=0)
+                    self._gp.right_joystick(x_value=0, y_value=0)
+                    self._gp.update()
+                except Exception:
+                    pass
+                self._gp = None
+            for vk in list(self._held_vks):
+                try:
+                    self._driver._emit_vk(vk, up=True)
+                except Exception:
+                    pass
+            self._held_vks.clear()
+            if self._held_lt:
+                try:
+                    self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_RIGHTUP)
+                except Exception:
+                    pass
+                self._held_lt = False
+            if self._held_rt:
+                try:
+                    self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_LEFTUP)
+                except Exception:
+                    pass
+                self._held_rt = False
+            self._backend = None
+            self._status_sent = False
 
 
 _GAMEPAD = _VirtualXboxGamepad(_DRIVER)
+
+
+def coalesce_remote_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Collapse bursts of stale gamepad_state/move/scroll frames so bursts jump cleanly to latest state."""
+    if len(events) <= 1:
+        return list(events)
+    out: List[Dict[str, Any]] = []
+    pending_gamepad_idx: Optional[int] = None
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        et = str(ev.get("type") or "").lower()
+        if et == "gamepad_state":
+            if pending_gamepad_idx is not None:
+                out[pending_gamepad_idx] = ev
+            else:
+                pending_gamepad_idx = len(out)
+                out.append(ev)
+        elif et == "gamepad_release":
+            if pending_gamepad_idx is not None:
+                out[pending_gamepad_idx] = ev
+                pending_gamepad_idx = None
+            else:
+                out.append(ev)
+        elif et == "move" and out and str(out[-1].get("type") or "").lower() == "move":
+            prev = out[-1]
+            out[-1] = {
+                "type": "move",
+                "dx": max(-200, min(200, int(prev.get("dx", 0)) + int(ev.get("dx", 0)))),
+                "dy": max(-200, min(200, int(prev.get("dy", 0)) + int(ev.get("dy", 0)))),
+            }
+        elif et == "scroll" and out and str(out[-1].get("type") or "").lower() == "scroll":
+            prev = out[-1]
+            out[-1] = {
+                "type": "scroll",
+                "dx": max(-240, min(240, int(prev.get("dx", 0)) + int(ev.get("dx", 0)))),
+                "dy": max(-240, min(240, int(prev.get("dy", 0)) + int(ev.get("dy", 0)))),
+            }
+        else:
+            out.append(ev)
+    return out
+
+
+_UDP_MAGIC_REQ = b"MSGP"
+_UDP_MAGIC_ACK = b"MSPA"
+_UDP_TYPE_PING = 1
+_UDP_TYPE_GAMEPAD = 2
+_UDP_TYPE_MOVE = 3
+_UDP_TYPE_RELEASE = 4
+
+
+class _DirectUdpServer:
+    """Authenticated Direct LAN/Mesh UDP fast-path for ultra-low-latency gamepad and pointer input."""
+
+    def __init__(
+        self,
+        dispatch_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
+        status_notify_fn: Optional[Callable[[], None]] = None,
+        log_fn: Optional[Callable[[str], None]] = None,
+    ):
+        self._dispatch_fn = dispatch_fn or (lambda ev: dispatch_remote_input_event(ev, log_fn=log_fn))
+        self._status_notify_fn = status_notify_fn
+        self._log_fn = log_fn
+        self._key = os.urandom(32)
+        self._sock: Optional[socket.socket] = None
+        self._port: int = 0
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_seq: int = 0
+
+    @property
+    def port(self) -> int:
+        return self._port
+
+    @property
+    def key_b64(self) -> str:
+        return base64.b64encode(self._key).decode("ascii")
+
+    def start(self) -> Tuple[List[str], int, str]:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+        except Exception:
+            pass
+        sock.bind(("0.0.0.0", 0))
+        sock.settimeout(0.5)
+        self._sock = sock
+        self._port = int(sock.getsockname()[1])
+        self._stop.clear()
+        self._last_seq = 0
+        self._thread = threading.Thread(
+            target=self._recv_loop,
+            name="RemoteDirectUdpServer",
+            daemon=True,
+        )
+        self._thread.start()
+        ips = _collect_local_lan_ipv4s()
+        return ips, self._port, self.key_b64
+
+    def stop(self) -> None:
+        self._stop.set()
+        s = self._sock
+        self._sock = None
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            try:
+                t.join(timeout=0.5)
+            except Exception:
+                pass
+
+    def decode_packet(self, raw: bytes) -> Optional[Tuple[int, int, Optional[Dict[str, Any]]]]:
+        """Verify HMAC-SHA256 tag and sequence order; return (pkt_type, seq, event_dict) or None."""
+        if not raw or len(raw) < 17 or raw[:4] != _UDP_MAGIC_REQ:
+            return None
+        body_and_hdr = raw[:-8]
+        tag = raw[-8:]
+        expected = hmac.new(self._key, body_and_hdr, hashlib.sha256).digest()[:8]
+        if not hmac.compare_digest(tag, expected):
+            return None
+        pkt_type = raw[4]
+        seq = struct.unpack("<I", raw[5:9])[0]
+        if seq == 0 or seq <= self._last_seq:
+            return None
+        self._last_seq = seq
+        payload = raw[9:-8]
+        if pkt_type == _UDP_TYPE_PING:
+            return pkt_type, seq, None
+        if pkt_type == _UDP_TYPE_GAMEPAD:
+            if len(payload) != 12:
+                return None
+            buttons, lt, rt, lx, ly, rx, ry = struct.unpack("<HBBhhhh", payload)
+            return pkt_type, seq, {
+                "type": "gamepad_state",
+                "buttons": buttons,
+                "lt": lt,
+                "rt": rt,
+                "lx": max(-32768, min(32767, int(lx))),
+                "ly": max(-32768, min(32767, int(ly))),
+                "rx": max(-32768, min(32767, int(rx))),
+                "ry": max(-32768, min(32767, int(ry))),
+            }
+        if pkt_type == _UDP_TYPE_MOVE:
+            if len(payload) != 4:
+                return None
+            dx, dy = struct.unpack("<hh", payload)
+            return pkt_type, seq, {
+                "type": "move",
+                "dx": max(-200, min(200, int(dx))),
+                "dy": max(-200, min(200, int(dy))),
+            }
+        if pkt_type == _UDP_TYPE_RELEASE:
+            return pkt_type, seq, {"type": "gamepad_release"}
+        return None
+
+    def _send_pong(self, addr: Tuple[str, int], seq: int) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        hdr = _UDP_MAGIC_ACK + bytes([_UDP_TYPE_PING]) + struct.pack("<I", seq)
+        tag = hmac.new(self._key, hdr, hashlib.sha256).digest()[:8]
+        try:
+            sock.sendto(hdr + tag, addr)
+        except Exception:
+            pass
+
+    def _recv_loop(self) -> None:
+        _boost_current_thread_priority()
+        while not self._stop.is_set():
+            sock = self._sock
+            if sock is None:
+                break
+            try:
+                sock.settimeout(0.5)
+                first_raw, first_addr = sock.recvfrom(256)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            packets = [(first_raw, first_addr)]
+            try:
+                sock.settimeout(0.0)
+                while len(packets) < 128:
+                    try:
+                        r, a = sock.recvfrom(256)
+                        packets.append((r, a))
+                    except (BlockingIOError, socket.timeout, OSError):
+                        break
+            except Exception:
+                pass
+            batch_events: List[Dict[str, Any]] = []
+            saw_gamepad = False
+            for raw, addr in packets:
+                decoded = self.decode_packet(raw)
+                if decoded is None:
+                    continue
+                pkt_type, seq, ev = decoded
+                if pkt_type == _UDP_TYPE_PING:
+                    self._send_pong(addr, seq)
+                elif ev is not None:
+                    if ev.get("type") == "gamepad_state":
+                        saw_gamepad = True
+                    batch_events.append(ev)
+            if batch_events:
+                for ev in coalesce_remote_events(batch_events):
+                    self._dispatch_fn(ev)
+                if saw_gamepad and self._status_notify_fn is not None:
+                    try:
+                        self._status_notify_fn()
+                    except Exception:
+                        pass
 
 
 def dispatch_remote_input_event(ev: Dict[str, Any], log_fn: Optional[Callable[[str], None]] = None) -> bool:
@@ -580,6 +1128,7 @@ def _worker_loop(
     log_fn: Optional[Callable[[str], None]] = None,
 ) -> None:
     global _ACTIVE_WS
+    _boost_current_thread_priority()
     backoff = 2.0
     force_refresh_next = False
     while not _WORKER_STOP.is_set():
@@ -611,6 +1160,8 @@ def _worker_loop(
         ws_url = f"{ws_base}/api/v1/remote/ws/agent?{qs}"
 
         ws = _SimpleWsClient(ws_url, timeout=30.0)
+        udp_srv: Optional[_DirectUdpServer] = None
+        timer_scope = _HighResTimerScope()
         try:
             ws.connect()
             with _ACTIVE_WS_LOCK:
@@ -622,46 +1173,90 @@ def _worker_loop(
                 except Exception:
                     pass
             last_ping = time.time()
+            last_cfg_check = time.monotonic()
+
+            def _push_gamepad_status_if_ready() -> None:
+                status_msg = _GAMEPAD.consume_status_notification()
+                if status_msg:
+                    try:
+                        ws.send_text(json.dumps(status_msg))
+                    except Exception:
+                        pass
+
+            def _stop_session_resources() -> None:
+                nonlocal udp_srv
+                if udp_srv is not None:
+                    udp_srv.stop()
+                    udp_srv = None
+                _GAMEPAD.release()
+                timer_scope.release()
+
             while not _WORKER_STOP.is_set():
-                cur_cfg = {}
-                try:
-                    cur_cfg = get_conn_fn() or {}
-                except Exception:
-                    pass
-                if not bool(cur_cfg.get("enabled", False)):
-                    break
+                now_m = time.monotonic()
+                if (now_m - last_cfg_check) >= 2.5 or _WORKER_WAKE.is_set():
+                    _WORKER_WAKE.clear()
+                    last_cfg_check = now_m
+                    cur_cfg = {}
+                    try:
+                        cur_cfg = get_conn_fn() or {}
+                    except Exception:
+                        pass
+                    if not bool(cur_cfg.get("enabled", False)):
+                        break
                 if time.time() - last_ping > 20.0:
                     ws.send_text("ping")
                     last_ping = time.time()
                 try:
-                    raw_msg = ws.recv_text()
+                    raw_msgs = ws.recv_all_pending_texts()
                 except socket.timeout:
                     continue
-                if raw_msg is None:
+                if raw_msgs is None:
                     break
-                try:
-                    parsed = json.loads(raw_msg)
-                except Exception:
+                parsed_batch: List[Dict[str, Any]] = []
+                for raw_msg in raw_msgs:
+                    try:
+                        parsed = json.loads(raw_msg)
+                    except Exception:
+                        continue
+                    if isinstance(parsed, dict):
+                        parsed_batch.append(parsed)
+                if not parsed_batch:
                     continue
-                if not isinstance(parsed, dict):
-                    continue
-                mtype = str(parsed.get("type") or "").lower()
-                if mtype == "session_start":
-                    if on_toast_fn:
-                        on_toast_fn("Remote Control Aktif", "Ponsel terhubung untuk kontrol jarak jauh.")
-                elif mtype == "session_end":
-                    _GAMEPAD.release()
-                    if on_toast_fn:
-                        on_toast_fn("Remote Control Terputus", "Sesi kontrol jarak jauh selesai.")
-                elif mtype not in ("pong", "ping"):
-                    dispatch_remote_input_event(parsed, log_fn=log_fn)
-                    if mtype == "gamepad_state":
-                        status_msg = _GAMEPAD.consume_status_notification()
-                        if status_msg:
-                            try:
-                                ws.send_text(json.dumps(status_msg))
-                            except Exception:
-                                pass
+                for parsed in coalesce_remote_events(parsed_batch):
+                    mtype = str(parsed.get("type") or "").lower()
+                    if mtype == "session_start":
+                        timer_scope.acquire()
+                        _GAMEPAD.start_interpolator()
+                        if udp_srv is not None:
+                            udp_srv.stop()
+                            udp_srv = None
+                        try:
+                            udp_srv = _DirectUdpServer(
+                                status_notify_fn=_push_gamepad_status_if_ready,
+                                log_fn=log_fn,
+                            )
+                            offer_ips, offer_port, offer_key = udp_srv.start()
+                            if offer_ips and offer_port > 0:
+                                ws.send_text(json.dumps({
+                                    "type": "direct_offer",
+                                    "ips": offer_ips,
+                                    "port": offer_port,
+                                    "key": offer_key,
+                                }))
+                        except Exception:
+                            if udp_srv is not None:
+                                udp_srv.stop()
+                                udp_srv = None
+                        if on_toast_fn:
+                            on_toast_fn("Remote Control Aktif", "Ponsel terhubung untuk kontrol jarak jauh.")
+                    elif mtype == "session_end":
+                        _stop_session_resources()
+                        if on_toast_fn:
+                            on_toast_fn("Remote Control Terputus", "Sesi kontrol jarak jauh selesai.")
+                    elif mtype not in ("pong", "ping"):
+                        dispatch_remote_input_event(parsed, log_fn=log_fn)
+                        if mtype == "gamepad_state":
+                            _push_gamepad_status_if_ready()
         except Exception as exc:
             err_s = str(exc)
             if any(k in err_s for k in ("401", "403", "4401")):
@@ -672,7 +1267,11 @@ def _worker_loop(
                 except Exception:
                     pass
         finally:
+            if udp_srv is not None:
+                udp_srv.stop()
+                udp_srv = None
             _GAMEPAD.release()
+            timer_scope.release()
             with _ACTIVE_WS_LOCK:
                 if _ACTIVE_WS is ws:
                     _ACTIVE_WS = None

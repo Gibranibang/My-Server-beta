@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.17",
+        "channel": "Beta",
+        "date": "2026-12-10",
+        "highlights": [
+            "Ultra-low-latency Remote Control Xbox & Touchpad: TCP_NODELAY, thread priority tinggi + timer 1ms Windows, cache config worker, serta non-blocking frame coalescing.",
+            "Direct LAN/Mesh Authenticated UDP Fast-Path (HMAC-SHA256) dan ViGEmBus 240Hz micro-interpolator agar bebas antrean delay 2 detik saat transisi masuk balapan."
+        ]
+    },
+    {
         "version": "4.11.16",
         "channel": "Beta",
         "date": "2026-12-10",

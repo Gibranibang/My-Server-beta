@@ -573,6 +573,8 @@ export interface CompanionApi {
 
   openShareReceiveFolder?(): Promise<{ success: boolean; path?: string; error?: string }>
 
+  browseShareReceiveFolder?(title?: string): Promise<{ success: boolean; path?: string; error?: string }>
+
 }
 
 
@@ -682,6 +684,8 @@ export const DEFAULT_SETTINGS: Settings = {
   remoteInputEnabled: false,
 
   allowCrossAccountOpen: false,
+
+  autoAcceptCrossAccount: false,
 
   shareReceiveDir: "",
 
@@ -2334,6 +2338,10 @@ export function createMockApi(): CompanionApi {
 
     async openShareReceiveFolder() {
       return { success: true, path: "Downloads\\MyServer Share" }
+    },
+
+    async browseShareReceiveFolder() {
+      return { success: true, path: "D:\\MyServer Share" }
     },
 
   }

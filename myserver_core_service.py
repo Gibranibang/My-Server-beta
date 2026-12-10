@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.15"
+APP_VERSION_NUMBER = "4.11.16"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2434,6 +2434,7 @@ def _build_load_settings_payload() -> dict:
         "clipboardReceiveImage": bool(cfg.get("clipboard_receive_image", True)),
         "remoteInputEnabled": bool(cfg.get("remote_input_enabled", False)),
         "allowCrossAccountOpen": bool(cfg.get("allow_cross_account_open", False)),
+        "autoAcceptCrossAccount": bool(cfg.get("auto_accept_cross_account", False)),
         "shareReceiveDir": _get_effective_share_receive_dir(cfg),
         "shareReceiveDefaultDir": _get_default_share_receive_dir(),
         "trustedShareSenders": _get_trusted_share_senders(cfg),
@@ -19437,6 +19438,25 @@ def _save_own_account_share_item(
     )
 
 
+def _resolve_and_prepare_share_receive_dir(selected_dir: str) -> str:
+    """Resolve user-selected folder into '<selected>/MyServer Share' and create it automatically."""
+    raw = str(selected_dir or "").strip()
+    if not raw:
+        dest = _get_default_share_receive_dir()
+    else:
+        norm = os.path.normpath(os.path.expanduser(raw))
+        if len(norm) == 2 and norm[1] == ":":
+            norm = norm + "\\"
+        tail = norm.replace("/", "\\").rstrip("\\").rsplit("\\", 1)[-1].lower()
+        if tail == "myserver share":
+            dest = norm
+        else:
+            dest = os.path.join(norm, "MyServer Share")
+    dest = os.path.normpath(dest)
+    os.makedirs(dest, exist_ok=True)
+    return dest
+
+
 def _handle_open_share_receive_folder():
     try:
         dest_dir = _get_effective_share_receive_dir()
@@ -19446,6 +19466,24 @@ def _handle_open_share_receive_folder():
         return 200, {"success": True, "path": dest_dir}
     except Exception as exc:
         return 500, {"success": False, "error": str(exc)}
+
+
+def _handle_browse_share_receive_folder(body=None):
+    title = "Pilih Folder Penerima MyServer Share"
+    if isinstance(body, dict) and body.get("title"):
+        title = str(body.get("title") or "").strip() or title
+    try:
+        sel = dialog_helper.prompt_choose_folder(title)
+        if not sel:
+            return 200, {"success": False, "path": ""}
+        final_dir = _resolve_and_prepare_share_receive_dir(sel)
+        if config_manager:
+            cfg = config_manager.load_or_create_config()
+            cfg["share_receive_dir"] = final_dir
+            config_manager.save_config(cfg)
+        return 200, {"success": True, "path": final_dir}
+    except Exception as exc:
+        return 500, {"success": False, "path": "", "error": str(exc)}
 
 
 def _handle_cross_open_pending():
@@ -20110,8 +20148,10 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
             "username": target_u or active_user,
         }
         trusted_senders = _get_trusted_share_senders(cfg_eff)
-        if sender_u in trusted_senders:
-            logger_manager.log_info(f"[QuickShare] Auto-accepting transfer from trusted account @{sender_u}: {fname} ({req_id})")
+        auto_accept_all = bool((cfg_eff or {}).get("auto_accept_cross_account", False))
+        if auto_accept_all or sender_u in trusted_senders:
+            reason_tag = "auto-accept-all" if auto_accept_all else f"trusted @{sender_u}"
+            logger_manager.log_info(f"[QuickShare] Auto-accepting transfer ({reason_tag}): {fname} ({req_id})")
             threading.Thread(
                 target=_dispatch_cross_open_respond_record,
                 args=(entry, "approve", False),
@@ -34057,12 +34097,24 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                                 threading.Thread(target=_sync_pref_bg, daemon=True).start()
                     except Exception:
                         pass
+                if "autoAcceptCrossAccount" in settings:
+                    cfg["auto_accept_cross_account"] = bool(settings.get("autoAcceptCrossAccount"))
                 if "shareReceiveDir" in settings:
                     raw_dir = str(settings.get("shareReceiveDir") or "").strip()
                     if raw_dir:
-                        cfg["share_receive_dir"] = os.path.normpath(os.path.expanduser(raw_dir))
+                        norm_dir = os.path.normpath(os.path.expanduser(raw_dir))
+                        try:
+                            os.makedirs(norm_dir, exist_ok=True)
+                        except Exception:
+                            pass
+                        cfg["share_receive_dir"] = norm_dir
                     else:
-                        cfg["share_receive_dir"] = _get_default_share_receive_dir()
+                        default_dir = _get_default_share_receive_dir()
+                        try:
+                            os.makedirs(default_dir, exist_ok=True)
+                        except Exception:
+                            pass
+                        cfg["share_receive_dir"] = default_dir
                 if "trustedShareSenders" in settings and isinstance(settings.get("trustedShareSenders"), list):
                     cleaned_senders = []
                     seen_senders = set()
@@ -34771,6 +34823,11 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/share/open_receive_folder":
             status_code, res = _handle_open_share_receive_folder()
+            self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/share/browse_receive_folder":
+            status_code, res = _handle_browse_share_receive_folder(body)
             self._send_json(res, status=status_code)
             return
 

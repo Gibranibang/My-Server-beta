@@ -351,6 +351,40 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
                     with core._PENDING_CROSS_OPEN_LOCK:
                         self.assertEqual(len(core._PENDING_CROSS_OPEN_QUEUE), 0)
 
+                    # 3. Resolve & auto-create MyServer Share subfolder when user picks parent partition dir
+                    import os
+                    sub_parent = os.path.join(td, "DriveD")
+                    os.makedirs(sub_parent, exist_ok=True)
+                    created_share = core._resolve_and_prepare_share_receive_dir(sub_parent)
+                    self.assertEqual(created_share, os.path.normpath(os.path.join(sub_parent, "MyServer Share")))
+                    self.assertTrue(os.path.isdir(created_share))
+                    # Re-picking MyServer Share itself must not double-nest
+                    self.assertEqual(core._resolve_and_prepare_share_receive_dir(created_share), created_share)
+
+                    # 4. auto_accept_cross_account=True auto-approves even unlisted sender
+                    m_auto.reset_mock()
+                    with mock.patch.object(
+                        core.config_manager,
+                        "load_or_create_config",
+                        return_value={"allow_cross_account_open": True, "auto_accept_cross_account": True, "trusted_share_senders": []},
+                    ):
+                        ok_all = core._process_backend_sse_event(
+                            "desktop_cross_open_request",
+                            json.dumps({
+                                "request_id": "req_all_1",
+                                "sender_username": "anyone",
+                                "target_username": "admin",
+                                "device_id": local_id,
+                                "file_name": "note.txt",
+                                "transfer_mode": "share_save",
+                                "expires_at": 4102444800,
+                            }),
+                            srv,
+                        )
+                        self.assertTrue(ok_all)
+                        m_auto.assert_called_once()
+                        self.assertEqual(m_auto.call_args[0][1], "approve")
+
 
 if __name__ == "__main__":
     unittest.main()

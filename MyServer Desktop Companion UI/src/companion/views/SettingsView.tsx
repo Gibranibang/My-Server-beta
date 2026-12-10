@@ -152,6 +152,17 @@ export default function SettingsView() {
   const api = getCompanionApi()
   const { settings, setSetting, resetSettings, openWizard } = useCompanion()
   const { notify } = useNotice()
+  const [trustedSenderDraft, setTrustedSenderDraft] = useState("")
+  const addTrustedSenderDraft = async () => {
+    const clean = trustedSenderDraft.trim().replace(/^@+/, "").toLowerCase()
+    if (!clean) return
+    const cur = Array.isArray(settings.trustedShareSenders) ? settings.trustedShareSenders : []
+    if (!cur.includes(clean)) {
+      await setSetting("trustedShareSenders", [...cur, clean])
+      notify(isId ? `@${clean} ditambahkan ke selalu terima.` : `Added @${clean} to always accept.`, "success")
+    }
+    setTrustedSenderDraft("")
+  }
   const [updateState, runUpdate] = useAsyncAction(api.checkForUpdate)
   const [checkingUpdate, setCheckingUpdate] = useState(false)
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(() => {
@@ -945,12 +956,20 @@ export default function SettingsView() {
                   variant="secondary"
                   size="sm"
                   onClick={async () => {
-                    const res = await api.chooseFolder(
-                      isId ? "Pilih Folder Penerima MyServer Share" : "Choose MyServer Share Folder"
-                    )
+                    const pickerTitle = isId
+                      ? "Pilih Drive atau Folder Induk (Otomatis Buat MyServer Share)"
+                      : "Choose Drive or Parent Folder (Auto-Creates MyServer Share)"
+                    const res = api.browseShareReceiveFolder
+                      ? await api.browseShareReceiveFolder(pickerTitle)
+                      : await api.chooseFolder(pickerTitle)
                     if (res?.success && res.path) {
                       await setSetting("shareReceiveDir", res.path)
-                      notify(isId ? "Folder penerima diperbarui." : "Share receive folder updated.", "success")
+                      notify(
+                        isId ? `Folder MyServer Share disiapkan: ${res.path}` : `MyServer Share folder ready: ${res.path}`,
+                        "success"
+                      )
+                    } else if (res?.error) {
+                      notify(res.error, "danger")
                     }
                   }}
                 >
@@ -985,41 +1004,91 @@ export default function SettingsView() {
                   </Button>
                 )}
               </div>
-              <div className="border-t border-line pt-2 mt-0.5">
+              <div className="border-t border-line pt-2 mt-0.5 flex flex-col gap-2">
+                <label className="flex items-start gap-2 rounded-control border border-line bg-surface-sunken px-2.5 py-2 cursor-pointer text-micro text-ink">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.autoAcceptCrossAccount)}
+                    onChange={async (e) => {
+                      const nextVal = Boolean(e.target.checked)
+                      await setSetting("autoAcceptCrossAccount", nextVal)
+                      notify(
+                        nextVal
+                          ? (isId ? "Selalu terima otomatis untuk semua akun aktif." : "Auto-accept enabled for all incoming transfers.")
+                          : (isId ? "Konfirmasi masuk diaktifkan kembali." : "Incoming transfer confirmation restored."),
+                        "neutral"
+                      )
+                    }}
+                    className="size-4 mt-0.5 accent-brand shrink-0 cursor-pointer"
+                  />
+                  <span className="flex flex-col">
+                    <span className="font-semibold">
+                      {isId ? "Selalu terima kiriman otomatis" : "Always accept incoming files automatically"}
+                    </span>
+                    <span className="text-nano text-ink-subtle">
+                      {isId
+                        ? "Langsung simpan atau buka kiriman masuk tanpa dialog konfirmasi."
+                        : "Save or open incoming transfers right away without the 60s confirmation dialog."}
+                    </span>
+                  </span>
+                </label>
+
                 <div className="text-micro font-semibold text-ink">
                   {isId ? "Akun tepercaya (selalu terima)" : "Trusted accounts (always accept)"}
                 </div>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={trustedSenderDraft}
+                    onChange={(e) => setTrustedSenderDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void addTrustedSenderDraft()
+                    }}
+                    placeholder={isId ? "Tambah @username..." : "Add @username..."}
+                    className="flex-1 min-w-0 h-9 rounded-control border border-line bg-surface-sunken px-2.5 text-micro text-ink outline-none focus:border-brand"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void addTrustedSenderDraft()}
+                  >
+                    {isId ? "Tambah" : "Add"}
+                  </Button>
+                </div>
                 {Array.isArray(settings.trustedShareSenders) && settings.trustedShareSenders.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                  <div className="flex flex-col gap-1">
                     {settings.trustedShareSenders.map((uname) => (
-                      <span
+                      <label
                         key={uname}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-sunken px-2.5 py-1 text-micro text-ink"
+                        className="flex items-center justify-between gap-2 rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 text-micro text-ink cursor-pointer"
                       >
-                        <span>@{uname}</span>
-                        <button
-                          type="button"
-                          aria-label={isId ? `Hapus izin otomatis @${uname}` : `Remove auto-accept for @${uname}`}
-                          onClick={async () => {
-                            const nextList = (settings.trustedShareSenders || []).filter((x) => x !== uname)
-                            await setSetting("trustedShareSenders", nextList)
-                            notify(
-                              isId ? `@${uname} dihapus dari daftar selalu terima.` : `Removed @${uname} from auto-accept.`,
-                              "neutral"
-                            )
-                          }}
-                          className="text-ink-subtle hover:text-danger-ink cursor-pointer font-bold leading-none"
-                        >
-                          x
-                        </button>
-                      </span>
+                        <span className="inline-flex items-center gap-2 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked
+                            onChange={async () => {
+                              const nextList = (settings.trustedShareSenders || []).filter((x) => x !== uname)
+                              await setSetting("trustedShareSenders", nextList)
+                              notify(
+                                isId ? `@${uname} dihapus dari daftar selalu terima.` : `Removed @${uname} from always accept.`,
+                                "neutral"
+                              )
+                            }}
+                            className="size-4 accent-brand shrink-0 cursor-pointer"
+                          />
+                          <span className="truncate font-medium">@{uname}</span>
+                        </span>
+                        <span className="text-nano text-ink-subtle shrink-0">
+                          {isId ? "Selalu terima" : "Always accept"}
+                        </span>
+                      </label>
                     ))}
                   </div>
                 ) : (
-                  <p className="text-nano text-ink-subtle mt-0.5">
+                  <p className="text-nano text-ink-subtle">
                     {isId
-                      ? "Belum ada akun otomatis. Centang 'Selalu terima' saat ada kiriman masuk."
-                      : "No auto-accepted accounts yet. Check 'Always accept' on an incoming prompt."}
+                      ? "Tambahkan @username di atas atau centang 'Selalu terima' saat ada kiriman masuk."
+                      : "Add a @username above or check 'Always accept' on an incoming prompt."}
                   </p>
                 )}
               </div>

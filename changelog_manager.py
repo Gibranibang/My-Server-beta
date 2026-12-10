@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.16",
+        "channel": "Beta",
+        "date": "2026-12-10",
+        "highlights": [
+            "Browse Folder untuk MyServer Share kini otomatis membuat subfolder MyServer Share di drive atau folder mana pun tanpa membuat manual.",
+            "Ditambahkan tombol centang Always accept di Settings Desktop serta input akun tepercaya langsung dari Settings."
+        ]
+    },
+    {
         "version": "4.11.15",
         "channel": "Beta",
         "date": "2026-12-10",

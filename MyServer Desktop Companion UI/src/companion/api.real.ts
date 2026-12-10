@@ -3509,6 +3509,19 @@ export function createRealApi(): CompanionApi {
         return { success: false, error: extractErrorMessage(err, "Failed to open folder") }
       }
     },
+
+    async browseShareReceiveFolder(title?: string): Promise<{ success: boolean; path?: string; error?: string }> {
+      try {
+        const res = await callCoreApi("share/browse_receive_folder", { title: title || "" })
+        return {
+          success: Boolean(res?.success),
+          path: typeof res?.path === "string" ? res.path : undefined,
+          error: typeof res?.error === "string" ? res.error : undefined,
+        }
+      } catch (err) {
+        return { success: false, error: extractErrorMessage(err, "Failed to browse folder") }
+      }
+    },
   }
 
 }

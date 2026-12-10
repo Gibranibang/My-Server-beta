@@ -202,6 +202,7 @@ export interface Settings {
   clipboardReceiveImage?: boolean
   remoteInputEnabled?: boolean
   allowCrossAccountOpen?: boolean
+  autoAcceptCrossAccount?: boolean
   shareReceiveDir?: string
   shareReceiveDefaultDir?: string
   trustedShareSenders?: string[]

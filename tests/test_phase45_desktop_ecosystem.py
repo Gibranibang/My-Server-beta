@@ -271,6 +271,86 @@ class TestPhase45DesktopEcosystem(unittest.TestCase):
             self.assertIn("--start-time=95", m_popen.call_args[0][0])
             m_startfile2.assert_not_called()
 
+    def test_quick_share_save_dir_and_trusted_sender_auto_accept(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            default_dir = core._get_default_share_receive_dir()
+            self.assertTrue(default_dir.endswith("MyServer Share"))
+            self.assertEqual(
+                core._get_effective_share_receive_dir({"share_receive_dir": td}),
+                td,
+            )
+            self.assertEqual(
+                core._get_trusted_share_senders({"trusted_share_senders": [" Alice ", "bob", "alice"]}),
+                ["alice", "bob"],
+            )
+
+            srv = {"id": "srv_1", "name": "Zima"}
+            local_id = core._get_desktop_device_identity()["device_id"]
+            with mock.patch.object(
+                core.config_manager,
+                "get_server_smb_source_config",
+                return_value={"username": "admin", "source": "backend", "access_token": "tok"},
+            ), mock.patch.object(
+                core.config_manager,
+                "load_or_create_config",
+                return_value={"allow_cross_account_open": True, "trusted_share_senders": ["friend1"]},
+            ), mock.patch.object(
+                core, "_get_active_server_backend_url", return_value="https://myserver.example"
+            ), mock.patch.object(
+                core, "_dispatch_cross_open_respond_record"
+            ) as m_auto, mock.patch.object(
+                core, "_save_own_account_share_item"
+            ) as m_save:
+                # 1. Own-account desktop_share_save spawns direct local folder save
+                launched = []
+                orig_thread = core.threading.Thread
+                class _InlineThread:
+                    def __init__(self, target=None, args=(), kwargs=None, daemon=True):
+                        self._target = target
+                        self._args = args
+                        self._kwargs = kwargs or {}
+                    def start(self):
+                        launched.append((self._target, self._args))
+                        if self._target:
+                            self._target(*self._args, **self._kwargs)
+                with mock.patch.object(core.threading, "Thread", _InlineThread):
+                    ok_own = core._process_backend_sse_event(
+                        "desktop_share_save",
+                        json.dumps({
+                            "username": "admin",
+                            "device_id": local_id,
+                            "file_name": "photo.jpg",
+                            "is_relay": True,
+                            "download_token": "rlytok123",
+                        }),
+                        srv,
+                    )
+                    self.assertTrue(ok_own)
+                    m_save.assert_called_once()
+
+                    # 2. Trusted cross-account sender auto-approves without queuing
+                    with core._PENDING_CROSS_OPEN_LOCK:
+                        core._PENDING_CROSS_OPEN_QUEUE.clear()
+                    ok_trusted = core._process_backend_sse_event(
+                        "desktop_cross_open_request",
+                        json.dumps({
+                            "request_id": "req_trust_1",
+                            "sender_username": "friend1",
+                            "target_username": "admin",
+                            "device_id": local_id,
+                            "file_name": "doc.pdf",
+                            "transfer_mode": "share_save",
+                            "expires_at": 4102444800,
+                        }),
+                        srv,
+                    )
+                    self.assertTrue(ok_trusted)
+                    m_auto.assert_called_once()
+                    self.assertEqual(m_auto.call_args[0][1], "approve")
+                    with core._PENDING_CROSS_OPEN_LOCK:
+                        self.assertEqual(len(core._PENDING_CROSS_OPEN_QUEUE), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

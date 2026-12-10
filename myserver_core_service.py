@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.14"
+APP_VERSION_NUMBER = "4.11.15"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2434,6 +2434,9 @@ def _build_load_settings_payload() -> dict:
         "clipboardReceiveImage": bool(cfg.get("clipboard_receive_image", True)),
         "remoteInputEnabled": bool(cfg.get("remote_input_enabled", False)),
         "allowCrossAccountOpen": bool(cfg.get("allow_cross_account_open", False)),
+        "shareReceiveDir": _get_effective_share_receive_dir(cfg),
+        "shareReceiveDefaultDir": _get_default_share_receive_dir(),
+        "trustedShareSenders": _get_trusted_share_senders(cfg),
         "appEntryOpen": str(cfg.get("app_entry_open", "window")),
         "showTraffic": bool(cfg.get("show_traffic", True)),
         "autoOpenMiniTray": bool(cfg.get("auto_open_mini_tray", True)),
@@ -19219,8 +19222,235 @@ def _remote_open_cross_account_file(
         return False
 
 
+def _get_default_share_receive_dir() -> str:
+    """Default folder for Quick Share / Copy to Desktop incoming files ('MyServer Share')."""
+    home = os.path.expanduser("~")
+    downloads = os.path.join(home, "Downloads")
+    base = downloads if os.path.isdir(downloads) else home
+    return os.path.normpath(os.path.join(base, "MyServer Share"))
+
+
+def _get_effective_share_receive_dir(cfg=None) -> str:
+    c = cfg if isinstance(cfg, dict) else (config_manager.load_or_create_config() if config_manager else {})
+    raw = str((c or {}).get("share_receive_dir") or "").strip()
+    if raw:
+        return os.path.normpath(os.path.expanduser(raw))
+    return _get_default_share_receive_dir()
+
+
+def _get_trusted_share_senders(cfg=None) -> list:
+    c = cfg if isinstance(cfg, dict) else (config_manager.load_or_create_config() if config_manager else {})
+    raw = (c or {}).get("trusted_share_senders")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        u = str(item or "").strip().lower()
+        if u and u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+def _add_trusted_share_sender(username: str) -> None:
+    clean_u = str(username or "").strip().lower()
+    if not clean_u or not config_manager:
+        return
+    try:
+        cfg = config_manager.load_or_create_config()
+        cur = _get_trusted_share_senders(cfg)
+        if clean_u not in cur:
+            cur.append(clean_u)
+            cfg["trusted_share_senders"] = cur
+            config_manager.save_config(cfg)
+    except Exception:
+        pass
+
+
+def _resolve_non_colliding_share_dest(dest_dir: str, fname: str) -> str:
+    safe_name = _sanitize_win_basename(fname or "file")
+    real_dir = os.path.realpath(dest_dir)
+    cand = os.path.join(real_dir, safe_name)
+    if not os.path.exists(cand):
+        return cand
+    stem, ext = os.path.splitext(safe_name)
+    for idx in range(1, 500):
+        cand_i = os.path.join(real_dir, f"{stem} ({idx}){ext}")
+        if not os.path.exists(cand_i):
+            return cand_i
+    return os.path.join(real_dir, f"{stem}_{int(time.time())}{ext}")
+
+
+def _save_incoming_file_to_share_dir(
+    dl_url: str,
+    auth_token: str,
+    file_name: str,
+    device_id: str = "",
+    sender_username: str = "",
+) -> bool:
+    """Download an incoming shared file directly into the configured MyServer Share folder."""
+    if not dl_url:
+        return False
+    parsed_u = urllib.parse.urlsplit(dl_url)
+    if parsed_u.scheme not in ("http", "https"):
+        return False
+    tmp_path = ""
+    try:
+        dest_dir = _get_effective_share_receive_dir()
+        os.makedirs(dest_dir, exist_ok=True)
+        fname = _sanitize_win_basename(file_name or "file")
+        dest_path = _resolve_non_colliding_share_dest(dest_dir, fname)
+
+        real_base = os.path.realpath(dest_dir)
+        real_dest = os.path.realpath(dest_path)
+        if not (real_dest == real_base or real_dest.startswith(real_base + os.sep)):
+            return False
+
+        def _fetch_stream(force_refresh: bool = False):
+            tok = ""
+            try:
+                tok = _resolve_backend_bearer_token_for_url(dl_url, force_refresh=force_refresh) or ""
+            except Exception:
+                tok = ""
+            if not tok:
+                tok = auth_token
+            headers = {"User-Agent": "MyServer-Desktop-Companion"}
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+            if device_id:
+                headers["X-MyServer-Device-Id"] = device_id
+            req = urllib.request.Request(dl_url, headers=headers, method="GET")
+            return urllib.request.urlopen(req, timeout=120)
+
+        try:
+            resp = _fetch_stream(force_refresh=False)
+        except urllib.error.HTTPError as he:
+            if getattr(he, "code", None) == 401:
+                resp = _fetch_stream(force_refresh=True)
+            else:
+                raise
+
+        with resp:
+            fd, tmp_path = tempfile.mkstemp(prefix=".share_", suffix=".part", dir=dest_dir)
+            with os.fdopen(fd, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_f.write(chunk)
+
+        os.replace(tmp_path, dest_path)
+        tmp_path = ""
+        saved_name = os.path.basename(dest_path)
+        folder_lbl = os.path.basename(dest_dir) or dest_dir
+        sender_part_id = f" dari @{sender_username}" if sender_username else ""
+        sender_part_en = f" from @{sender_username}" if sender_username else ""
+        try:
+            _show_transfer_toast(
+                "Berkas Diterima",
+                f"{saved_name}{sender_part_id} disimpan ke {folder_lbl}.",
+                "File Saved",
+                f"{saved_name}{sender_part_en} saved to {folder_lbl}.",
+                level="info",
+            )
+        except Exception:
+            pass
+        logger_manager.log_info(f"[QuickShare] Disimpan ke '{dest_path}'")
+        return True
+    except Exception as exc:
+        if tmp_path:
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except Exception:
+                pass
+        logger_manager.log_warning(f"[QuickShare] Gagal menyimpan '{file_name}': {exc}")
+        try:
+            _show_transfer_toast(
+                "Gagal Menerima Berkas",
+                f"Tidak dapat menyimpan {file_name or 'berkas'}.",
+                "Transfer Failed",
+                f"Could not save {file_name or 'file'}.",
+                level="error",
+            )
+        except Exception:
+            pass
+        return False
+
+
+def _save_own_account_share_item(
+    backend_url: str,
+    auth_token: str,
+    rel_path: str,
+    stream_token: str,
+    download_token: str,
+    file_name: str,
+    is_relay: bool,
+    device_id: str = "",
+) -> bool:
+    """Save an incoming own-account share to local MyServer Share folder via SMB LAN or HTTP."""
+    if not is_relay and rel_path:
+        local_smb = _resolve_mounted_smb_path_for_relative(rel_path)
+        if local_smb and os.path.isfile(local_smb):
+            tmp_path = ""
+            try:
+                dest_dir = _get_effective_share_receive_dir()
+                os.makedirs(dest_dir, exist_ok=True)
+                dest_path = _resolve_non_colliding_share_dest(dest_dir, file_name or os.path.basename(local_smb))
+                fd, tmp_path = tempfile.mkstemp(prefix=".share_", suffix=".part", dir=dest_dir)
+                with os.fdopen(fd, "wb") as out_f, open(local_smb, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=262144)
+                os.replace(tmp_path, dest_path)
+                tmp_path = ""
+                folder_lbl = os.path.basename(dest_dir) or dest_dir
+                _show_transfer_toast(
+                    "Disalin ke Desktop",
+                    f"{os.path.basename(dest_path)} disimpan ke {folder_lbl}.",
+                    "Copied to Desktop",
+                    f"{os.path.basename(dest_path)} saved to {folder_lbl}.",
+                    level="info",
+                )
+                return True
+            except Exception:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+
+    if not backend_url:
+        return False
+    b_clean = backend_url.rstrip("/")
+    if is_relay and download_token:
+        dl_url = f"{b_clean}/api/v1/storage/share-relay/download/{urllib.parse.quote(download_token)}"
+    elif rel_path:
+        q_tok = f"&token={urllib.parse.quote(stream_token)}" if stream_token else ""
+        dl_url = f"{b_clean}/api/v1/storage/download?path={urllib.parse.quote(rel_path)}{q_tok}"
+    else:
+        return False
+    return _save_incoming_file_to_share_dir(
+        dl_url=dl_url,
+        auth_token=auth_token,
+        file_name=file_name,
+        device_id=device_id,
+    )
+
+
+def _handle_open_share_receive_folder():
+    try:
+        dest_dir = _get_effective_share_receive_dir()
+        os.makedirs(dest_dir, exist_ok=True)
+        if sys.platform == "win32":
+            os.startfile(dest_dir)
+        return 200, {"success": True, "path": dest_dir}
+    except Exception as exc:
+        return 500, {"success": False, "error": str(exc)}
+
+
 def _handle_cross_open_pending():
     items = _prune_pending_cross_open()
+    folder_name = os.path.basename(_get_effective_share_receive_dir()) or "MyServer Share"
     safe_list = [
         {
             "request_id": it.get("request_id", ""),
@@ -19228,6 +19458,8 @@ def _handle_cross_open_pending():
             "file_name": it.get("file_name", ""),
             "file_size": int(it.get("file_size") or 0),
             "start_seconds": int(it.get("start_seconds") or 0),
+            "transfer_mode": str(it.get("transfer_mode") or "open"),
+            "share_folder_name": folder_name,
             "expires_at": int(it.get("expires_at") or 0),
         }
         for it in items
@@ -19235,29 +19467,10 @@ def _handle_cross_open_pending():
     return 200, {"success": True, "requests": safe_list}
 
 
-def _handle_cross_open_respond(body: dict):
-    if not isinstance(body, dict):
-        return 400, {"success": False, "error": "Invalid request payload."}
-    req_id = str(body.get("request_id") or "").strip()
-    decision = str(body.get("decision") or "").strip().lower()
-    if not req_id or decision not in ("approve", "decline"):
-        return 400, {"success": False, "error": "Missing request_id or invalid decision."}
-
-    now = time.time()
-    rec = None
-    with _PENDING_CROSS_OPEN_LOCK:
-        _PENDING_CROSS_OPEN_QUEUE[:] = [
-            it for it in _PENDING_CROSS_OPEN_QUEUE if float(it.get("expires_at") or 0) > now
-        ]
-        for idx, it in enumerate(_PENDING_CROSS_OPEN_QUEUE):
-            if it.get("request_id") == req_id:
-                rec = _PENDING_CROSS_OPEN_QUEUE.pop(idx)
-                break
-    if not rec:
-        return 404, {"success": False, "error": "Request expired or not found."}
-
+def _dispatch_cross_open_respond_record(rec: dict, decision: str, always_accept: bool = False):
+    req_id = str(rec.get("request_id") or "").strip()
     b_url = str(rec.get("backend_url") or "").strip().rstrip("/")
-    if not b_url:
+    if not b_url or not req_id:
         return 400, {"success": False, "error": "Backend URL unavailable."}
     resp_url = f"{b_url}/api/v1/storage/cross-open/{urllib.parse.quote(req_id)}/respond"
     local_dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
@@ -19296,23 +19509,67 @@ def _handle_cross_open_respond(body: dict):
     except Exception as exc:
         return 502, {"success": False, "error": str(exc)}
 
+    if decision == "approve" and always_accept:
+        _add_trusted_share_sender(str(rec.get("sender_username") or ""))
+
     if decision == "approve" and isinstance(res, dict) and res.get("download_token"):
         dl_tok = str(res["download_token"])
-        threading.Thread(
-            target=_remote_open_cross_account_file,
-            args=(
-                b_url,
-                auth_token,
-                dl_tok,
-                str(res.get("file_name") or rec.get("file_name") or "file"),
-                int(res.get("start_seconds") or rec.get("start_seconds") or 0),
-                local_dev_id,
-                str(rec.get("server_id") or ""),
-                str(rec.get("username") or ""),
-            ),
-            daemon=True,
-        ).start()
+        t_mode = str(res.get("transfer_mode") or rec.get("transfer_mode") or "open").strip().lower()
+        fname = str(res.get("file_name") or rec.get("file_name") or "file")
+        if t_mode == "share_save":
+            dl_url = f"{b_url}/api/v1/storage/cross-open/download/{urllib.parse.quote(dl_tok)}"
+            threading.Thread(
+                target=_save_incoming_file_to_share_dir,
+                args=(
+                    dl_url,
+                    auth_token,
+                    fname,
+                    local_dev_id,
+                    str(rec.get("sender_username") or ""),
+                ),
+                daemon=True,
+            ).start()
+        else:
+            threading.Thread(
+                target=_remote_open_cross_account_file,
+                args=(
+                    b_url,
+                    auth_token,
+                    dl_tok,
+                    fname,
+                    int(res.get("start_seconds") or rec.get("start_seconds") or 0),
+                    local_dev_id,
+                    str(rec.get("server_id") or ""),
+                    str(rec.get("username") or ""),
+                ),
+                daemon=True,
+            ).start()
     return 200, {"success": True, "status": res.get("status", decision)}
+
+
+def _handle_cross_open_respond(body: dict):
+    if not isinstance(body, dict):
+        return 400, {"success": False, "error": "Invalid request payload."}
+    req_id = str(body.get("request_id") or "").strip()
+    decision = str(body.get("decision") or "").strip().lower()
+    always_accept = bool(body.get("always_accept", False))
+    if not req_id or decision not in ("approve", "decline"):
+        return 400, {"success": False, "error": "Missing request_id or invalid decision."}
+
+    now = time.time()
+    rec = None
+    with _PENDING_CROSS_OPEN_LOCK:
+        _PENDING_CROSS_OPEN_QUEUE[:] = [
+            it for it in _PENDING_CROSS_OPEN_QUEUE if float(it.get("expires_at") or 0) > now
+        ]
+        for idx, it in enumerate(_PENDING_CROSS_OPEN_QUEUE):
+            if it.get("request_id") == req_id:
+                rec = _PENDING_CROSS_OPEN_QUEUE.pop(idx)
+                break
+    if not rec:
+        return 404, {"success": False, "error": "Request expired or not found."}
+
+    return _dispatch_cross_open_respond_record(rec, decision, always_accept=always_accept)
 
 
 def _get_remote_open_base_dir() -> str:
@@ -19739,10 +19996,11 @@ def _remote_open_file_via_http(
 
 
 def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -> bool:
-    """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, desktop_cross_open_request, device_revoked, acl_changed)."""
+    """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, desktop_share_save, desktop_cross_open_request, device_revoked, acl_changed)."""
     supported = (
         "desktop_clipboard_copy",
         "desktop_open_explorer",
+        "desktop_share_save",
         "desktop_cross_open_request",
         "device_revoked",
         "acl_changed",
@@ -19835,18 +20093,31 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         except Exception:
             b_url = ""
         auth_token = str((smb_cfg or {}).get("access_token") or "").strip()
+        transfer_mode = str(inner.get("transfer_mode") or "open").strip().lower()
+        if transfer_mode not in ("open", "share_save"):
+            transfer_mode = "open"
         entry = {
             "request_id": req_id,
             "sender_username": sender_u,
             "file_name": fname,
             "file_size": fsize,
             "start_seconds": start_sec,
+            "transfer_mode": transfer_mode,
             "expires_at": expires_at,
             "backend_url": b_url,
             "auth_token": auth_token,
             "server_id": str(srv_s.get("id") or ""),
             "username": target_u or active_user,
         }
+        trusted_senders = _get_trusted_share_senders(cfg_eff)
+        if sender_u in trusted_senders:
+            logger_manager.log_info(f"[QuickShare] Auto-accepting transfer from trusted account @{sender_u}: {fname} ({req_id})")
+            threading.Thread(
+                target=_dispatch_cross_open_respond_record,
+                args=(entry, "approve", False),
+                daemon=True,
+            ).start()
+            return True
         with _PENDING_CROSS_OPEN_LOCK:
             _PENDING_CROSS_OPEN_QUEUE[:] = [
                 it for it in _PENDING_CROSS_OPEN_QUEUE
@@ -19854,16 +20125,55 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
             ][-9:]
             _PENDING_CROSS_OPEN_QUEUE.append(entry)
         try:
-            _show_transfer_toast(
-                "Permintaan Buka Berkas",
-                f"@{sender_u} ingin membuka {fname} di PC ini. Setujui di MyServer.",
-                "Incoming File Request",
-                f"@{sender_u} wants to open {fname} on this PC. Review in MyServer.",
-                level="info",
-            )
+            if transfer_mode == "share_save":
+                _show_transfer_toast(
+                    "Kiriman Berkas Masuk",
+                    f"@{sender_u} ingin mengirim {fname}. Setujui di MyServer.",
+                    "Incoming File Transfer",
+                    f"@{sender_u} wants to send {fname}. Review in MyServer.",
+                    level="info",
+                )
+            else:
+                _show_transfer_toast(
+                    "Permintaan Buka Berkas",
+                    f"@{sender_u} ingin membuka {fname} di PC ini. Setujui di MyServer.",
+                    "Incoming File Request",
+                    f"@{sender_u} wants to open {fname} on this PC. Review in MyServer.",
+                    level="info",
+                )
         except Exception:
             pass
-        logger_manager.log_info(f"[CrossOpen] Permintaan masuk dari @{sender_u}: {fname} ({req_id})")
+        logger_manager.log_info(f"[CrossOpen] Permintaan masuk ({transfer_mode}) dari @{sender_u}: {fname} ({req_id})")
+        return True
+
+    if ev_name == "desktop_share_save":
+        if not event_user or (active_user and event_user != active_user):
+            return False
+        ev_dev_id = str(inner.get("device_id") or "").strip()
+        if ev_dev_id and local_dev_id and ev_dev_id != local_dev_id:
+            return False
+        rel_path = str(inner.get("relative_path") or "").strip().replace("\\", "/").lstrip("/")
+        if rel_path and (".." in rel_path.split("/") or "\x00" in rel_path):
+            return False
+        fname = _sanitize_win_basename(str(inner.get("file_name") or (os.path.basename(rel_path) if rel_path else "shared_file")))
+        is_relay = bool(inner.get("is_relay", False))
+        stream_token = str(inner.get("stream_token") or "").strip()
+        download_token = str(inner.get("download_token") or "").strip()
+        b_url = ""
+        try:
+            b_url = _get_active_server_backend_url(
+                cfg_s or config_manager.load_or_create_config(),
+                target_server_id=srv_s.get("id"),
+            ) or ""
+        except Exception:
+            b_url = ""
+        auth_token = str((smb_cfg or {}).get("access_token") or "").strip()
+        threading.Thread(
+            target=_save_own_account_share_item,
+            args=(b_url, auth_token, rel_path, stream_token, download_token, fname, is_relay, local_dev_id),
+            daemon=True,
+        ).start()
+        logger_manager.log_info(f"[QuickShare] Memulai penyimpanan ke folder MyServer Share: {fname}")
         return True
 
     if ev_name == "desktop_open_explorer":
@@ -33747,6 +34057,21 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                                 threading.Thread(target=_sync_pref_bg, daemon=True).start()
                     except Exception:
                         pass
+                if "shareReceiveDir" in settings:
+                    raw_dir = str(settings.get("shareReceiveDir") or "").strip()
+                    if raw_dir:
+                        cfg["share_receive_dir"] = os.path.normpath(os.path.expanduser(raw_dir))
+                    else:
+                        cfg["share_receive_dir"] = _get_default_share_receive_dir()
+                if "trustedShareSenders" in settings and isinstance(settings.get("trustedShareSenders"), list):
+                    cleaned_senders = []
+                    seen_senders = set()
+                    for s_item in settings["trustedShareSenders"]:
+                        s_u = str(s_item or "").strip().lower()
+                        if s_u and s_u not in seen_senders:
+                            seen_senders.add(s_u)
+                            cleaned_senders.append(s_u)
+                    cfg["trusted_share_senders"] = cleaned_senders
 
                 if "useBetaUpdates" in settings:
                     global _latest_github_update_cache
@@ -34441,6 +34766,11 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/cross_open/respond":
             status_code, res = _handle_cross_open_respond(body)
+            self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/share/open_receive_folder":
+            status_code, res = _handle_open_share_receive_folder()
             self._send_json(res, status=status_code)
             return
 

@@ -3475,10 +3475,15 @@ export function createRealApi(): CompanionApi {
 
     async respondCrossOpenRequest(
       requestId: string,
-      decision: "approve" | "decline"
+      decision: "approve" | "decline",
+      alwaysAccept?: boolean
     ): Promise<{ success: boolean; status?: string; error?: string }> {
       try {
-        const res = await callCoreApi("cross_open/respond", { request_id: requestId, decision })
+        const res = await callCoreApi("cross_open/respond", {
+          request_id: requestId,
+          decision,
+          always_accept: Boolean(alwaysAccept),
+        })
         if (res && typeof res === "object") {
           return {
             success: Boolean(res.success),
@@ -3489,6 +3494,19 @@ export function createRealApi(): CompanionApi {
         return { success: false, error: "Unexpected response" }
       } catch (err) {
         return { success: false, error: extractErrorMessage(err, "Failed to respond to request") }
+      }
+    },
+
+    async openShareReceiveFolder(): Promise<{ success: boolean; path?: string; error?: string }> {
+      try {
+        const res = await callCoreApi("share/open_receive_folder", {})
+        return {
+          success: Boolean(res?.success),
+          path: typeof res?.path === "string" ? res.path : undefined,
+          error: typeof res?.error === "string" ? res.error : undefined,
+        }
+      } catch (err) {
+        return { success: false, error: extractErrorMessage(err, "Failed to open folder") }
       }
     },
   }

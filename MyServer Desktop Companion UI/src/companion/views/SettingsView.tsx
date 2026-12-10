@@ -924,10 +924,106 @@ export default function SettingsView() {
                 "cross_open_desc",
                 isId
                   ? "Mati secara default. Izinkan pengguna lain di server ini mengirim berkas ke PC ini setelah Anda menyetujuinya."
-                  : "Off by default. Lets other users on this server send a file to open on this PC after you approve it."
+                  : "Off by default. Lets other users on this server send a file to open or save on this PC after you approve it."
               )}
               settingKey="allowCrossAccountOpen"
             />
+            <div className="flex flex-col gap-2 rounded-tile border border-line bg-surface p-2.5">
+              <div className="flex items-start gap-2">
+                <FolderOpen className="size-4 text-brand shrink-0 mt-0.5" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-micro font-semibold text-ink">
+                    {isId ? "Folder terima kiriman (MyServer Share)" : "Incoming files folder (MyServer Share)"}
+                  </div>
+                  <div className="text-nano text-ink-subtle mt-0.5 break-all font-mono">
+                    {settings.shareReceiveDir || settings.shareReceiveDefaultDir || "Downloads\\MyServer Share"}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={async () => {
+                    const res = await api.chooseFolder(
+                      isId ? "Pilih Folder Penerima MyServer Share" : "Choose MyServer Share Folder"
+                    )
+                    if (res?.success && res.path) {
+                      await setSetting("shareReceiveDir", res.path)
+                      notify(isId ? "Folder penerima diperbarui." : "Share receive folder updated.", "success")
+                    }
+                  }}
+                >
+                  {isId ? "Pilih Folder" : "Browse Folder"}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={async () => {
+                    const res = await api.openShareReceiveFolder?.()
+                    if (res && !res.success) {
+                      notify(res.error || (isId ? "Gagal membuka folder." : "Failed to open folder."), "danger")
+                    }
+                  }}
+                >
+                  {isId ? "Buka Folder" : "Open Folder"}
+                </Button>
+                {Boolean(
+                  settings.shareReceiveDir &&
+                  settings.shareReceiveDefaultDir &&
+                  settings.shareReceiveDir !== settings.shareReceiveDefaultDir
+                ) && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={async () => {
+                      await setSetting("shareReceiveDir", settings.shareReceiveDefaultDir || "")
+                      notify(isId ? "Dikembalikan ke folder default." : "Restored default folder.", "neutral")
+                    }}
+                  >
+                    {isId ? "Default" : "Reset"}
+                  </Button>
+                )}
+              </div>
+              <div className="border-t border-line pt-2 mt-0.5">
+                <div className="text-micro font-semibold text-ink">
+                  {isId ? "Akun tepercaya (selalu terima)" : "Trusted accounts (always accept)"}
+                </div>
+                {Array.isArray(settings.trustedShareSenders) && settings.trustedShareSenders.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                    {settings.trustedShareSenders.map((uname) => (
+                      <span
+                        key={uname}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-sunken px-2.5 py-1 text-micro text-ink"
+                      >
+                        <span>@{uname}</span>
+                        <button
+                          type="button"
+                          aria-label={isId ? `Hapus izin otomatis @${uname}` : `Remove auto-accept for @${uname}`}
+                          onClick={async () => {
+                            const nextList = (settings.trustedShareSenders || []).filter((x) => x !== uname)
+                            await setSetting("trustedShareSenders", nextList)
+                            notify(
+                              isId ? `@${uname} dihapus dari daftar selalu terima.` : `Removed @${uname} from auto-accept.`,
+                              "neutral"
+                            )
+                          }}
+                          className="text-ink-subtle hover:text-danger-ink cursor-pointer font-bold leading-none"
+                        >
+                          x
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-nano text-ink-subtle mt-0.5">
+                    {isId
+                      ? "Belum ada akun otomatis. Centang 'Selalu terima' saat ada kiriman masuk."
+                      : "No auto-accepted accounts yet. Check 'Always accept' on an incoming prompt."}
+                  </p>
+                )}
+              </div>
+            </div>
           </div>
         </AccordionSection>
 

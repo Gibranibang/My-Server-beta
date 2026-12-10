@@ -215,6 +215,7 @@ export function CompanionFrame({
   const [dragHoverActive, setDragHoverActive] = useState(false)
   const [pendingCrossOpen, setPendingCrossOpen] = useState<IncomingCrossOpenRequest | null>(null)
   const [crossOpenBusy, setCrossOpenBusy] = useState(false)
+  const [crossAlwaysAccept, setCrossAlwaysAccept] = useState(false)
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
   const surfacedCrossReqIdsRef = useRef<Set<string>>(new Set())
   const resolvingDropRef = useRef(false)
@@ -385,17 +386,32 @@ export function CompanionFrame({
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
   }
 
+  useEffect(() => {
+    setCrossAlwaysAccept(false)
+  }, [pendingCrossOpen?.request_id])
+
   const handleCrossOpenDecision = async (decision: "approve" | "decline") => {
     if (!pendingCrossOpen || crossOpenBusy) return
     const req = pendingCrossOpen
+    const keepTrusted = decision === "approve" && crossAlwaysAccept
     setCrossOpenBusy(true)
     try {
-      const res = await api.respondCrossOpenRequest?.(req.request_id, decision)
+      const res = await api.respondCrossOpenRequest?.(req.request_id, decision, keepTrusted)
       setPendingCrossOpen(null)
       if (res?.success) {
+        if (keepTrusted && req.sender_username) {
+          const curTrusted = Array.isArray(settings?.trustedShareSenders) ? settings.trustedShareSenders : []
+          const senderLower = req.sender_username.trim().toLowerCase()
+          if (senderLower && !curTrusted.includes(senderLower)) {
+            void setSetting("trustedShareSenders", [...curTrusted, senderLower])
+          }
+        }
+        const isShareSave = req.transfer_mode === "share_save"
         notify(
           decision === "approve"
-            ? (isId ? `Membuka ${req.file_name} dari @${req.sender_username}...` : `Opening ${req.file_name} from @${req.sender_username}...`)
+            ? isShareSave
+              ? (isId ? `Menyimpan ${req.file_name} dari @${req.sender_username}...` : `Saving ${req.file_name} from @${req.sender_username}...`)
+              : (isId ? `Membuka ${req.file_name} dari @${req.sender_username}...` : `Opening ${req.file_name} from @${req.sender_username}...`)
             : (isId ? "Permintaan ditolak." : "Request declined."),
           decision === "approve" ? "success" : "neutral"
         )
@@ -561,12 +577,18 @@ export function CompanionFrame({
               </span>
               <div className="min-w-0 flex-1">
                 <h3 className="text-heading font-semibold text-ink">
-                  {isId ? "Permintaan Buka Berkas" : "Incoming File Request"}
+                  {pendingCrossOpen.transfer_mode === "share_save"
+                    ? (isId ? "Kiriman Berkas Masuk" : "Incoming File Transfer")
+                    : (isId ? "Permintaan Buka Berkas" : "Incoming File Request")}
                 </h3>
                 <p className="text-micro text-ink-subtle mt-0.5">
-                  {isId
-                    ? `@${pendingCrossOpen.sender_username} ingin membuka berkas di PC ini`
-                    : `@${pendingCrossOpen.sender_username} wants to open a file on this PC`}
+                  {pendingCrossOpen.transfer_mode === "share_save"
+                    ? (isId
+                        ? `@${pendingCrossOpen.sender_username} mengirim berkas ke folder ${pendingCrossOpen.share_folder_name || "MyServer Share"}`
+                        : `@${pendingCrossOpen.sender_username} wants to send a file to ${pendingCrossOpen.share_folder_name || "MyServer Share"}`)
+                    : (isId
+                        ? `@${pendingCrossOpen.sender_username} ingin membuka berkas di PC ini`
+                        : `@${pendingCrossOpen.sender_username} wants to open a file on this PC`)}
                 </p>
               </div>
               <span className="shrink-0 rounded-full border border-line bg-surface-sunken px-2 py-0.5 text-micro font-mono text-ink-subtle">
@@ -580,14 +602,35 @@ export function CompanionFrame({
               </p>
               <p className="text-micro text-ink-subtle mt-0.5">
                 {formatCrossSize(pendingCrossOpen.file_size)}
+                {pendingCrossOpen.transfer_mode === "share_save"
+                  ? ` · ${isId ? "Tujuan" : "Folder"}: ${pendingCrossOpen.share_folder_name || "MyServer Share"}`
+                  : ""}
               </p>
             </div>
 
             <p className="text-micro text-ink-subtle leading-snug">
-              {isId
-                ? "Dibuka di cache sementara terisolasi. Berkas eksekusi tidak dijalankan otomatis."
-                : "Opens in temporary isolated cache. Executables are never run automatically."}
+              {pendingCrossOpen.transfer_mode === "share_save"
+                ? (isId
+                    ? "Berkas disimpan langsung ke folder tujuan Anda dan tidak dijalankan otomatis."
+                    : "Saves directly to your destination folder. Files are never run automatically.")
+                : (isId
+                    ? "Dibuka di cache sementara terisolasi. Berkas eksekusi tidak dijalankan otomatis."
+                    : "Opens in temporary isolated cache. Executables are never run automatically.")}
             </p>
+
+            <label className="flex items-center gap-2 rounded-control border border-line bg-surface-sunken px-2.5 py-2 cursor-pointer text-micro text-ink">
+              <input
+                type="checkbox"
+                checked={crossAlwaysAccept}
+                onChange={(e) => setCrossAlwaysAccept(e.target.checked)}
+                className="size-4 accent-brand shrink-0 cursor-pointer"
+              />
+              <span>
+                {isId
+                  ? `Selalu terima berkas dari @${pendingCrossOpen.sender_username}`
+                  : `Always accept files from @${pendingCrossOpen.sender_username}`}
+              </span>
+            </label>
 
             <div className="grid grid-cols-2 gap-2 pt-1">
               <Button
@@ -608,7 +651,9 @@ export function CompanionFrame({
                   void handleCrossOpenDecision("approve")
                 }}
               >
-                {isId ? "Terima & Buka" : "Accept & Open"}
+                {pendingCrossOpen.transfer_mode === "share_save"
+                  ? (isId ? "Terima & Simpan" : "Accept & Save")
+                  : (isId ? "Terima & Buka" : "Accept & Open")}
               </Button>
             </div>
           </div>

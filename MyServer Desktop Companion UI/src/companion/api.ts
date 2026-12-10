@@ -567,8 +567,11 @@ export interface CompanionApi {
 
   respondCrossOpenRequest?(
     requestId: string,
-    decision: "approve" | "decline"
+    decision: "approve" | "decline",
+    alwaysAccept?: boolean
   ): Promise<{ success: boolean; status?: string; error?: string }>
+
+  openShareReceiveFolder?(): Promise<{ success: boolean; path?: string; error?: string }>
 
 }
 
@@ -679,6 +682,12 @@ export const DEFAULT_SETTINGS: Settings = {
   remoteInputEnabled: false,
 
   allowCrossAccountOpen: false,
+
+  shareReceiveDir: "",
+
+  shareReceiveDefaultDir: "",
+
+  trustedShareSenders: [],
 
   explorerContextMenuEnabled: false,
 
@@ -2319,8 +2328,12 @@ export function createMockApi(): CompanionApi {
       return []
     },
 
-    async respondCrossOpenRequest(_requestId, decision) {
+    async respondCrossOpenRequest(_requestId, decision, _alwaysAccept) {
       return { success: true, status: decision === "approve" ? "approved" : "declined" }
+    },
+
+    async openShareReceiveFolder() {
+      return { success: true, path: "Downloads\\MyServer Share" }
     },
 
   }

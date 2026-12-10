@@ -202,6 +202,9 @@ export interface Settings {
   clipboardReceiveImage?: boolean
   remoteInputEnabled?: boolean
   allowCrossAccountOpen?: boolean
+  shareReceiveDir?: string
+  shareReceiveDefaultDir?: string
+  trustedShareSenders?: string[]
   firstRunSetup?: boolean
   explorerContextMenuEnabled?: boolean
   explorerHotkeyEnabled?: boolean
@@ -830,5 +833,7 @@ export interface IncomingCrossOpenRequest {
   file_name: string
   file_size: number
   start_seconds?: number
+  transfer_mode?: "open" | "share_save"
+  share_folder_name?: string
   expires_at: number
 }

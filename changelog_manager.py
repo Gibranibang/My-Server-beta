@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.15",
+        "channel": "Beta",
+        "date": "2026-12-10",
+        "highlights": [
+            "Quick Share (Copy to Desktop & Share to MyServer): terima file langsung ke folder lokal MyServer Share yang dapat diatur di Settings Desktop.",
+            "Popup konfirmasi Terima atau Tolak dilengkapi opsi Selalu terima dari akun pengirim dan daftar akun tepercaya di Settings."
+        ]
+    },
+    {
         "version": "4.11.14",
         "channel": "Beta",
         "date": "2026-12-09",

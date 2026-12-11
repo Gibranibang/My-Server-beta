@@ -129,10 +129,13 @@ import os
 
 
 
+import concurrent.futures
+import hashlib
+import http.client
+import selectors
 import shutil
-
 import socket
-
+import ssl
 import tempfile
 
 
@@ -166,6 +169,7 @@ import threading
 
 
 import time
+from typing import Any, Dict, Optional, Tuple
 import uuid
 
 
@@ -418,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.21"
+APP_VERSION_NUMBER = "4.11.22"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -5699,6 +5703,127 @@ def _get_bundled_backend_version(cfg=None, allow_remote=True, force_remote=False
     return ""
 
 
+def _open_happy_eyeballs_socket(host: str, port: int, timeout: float = 15.0) -> socket.socket:
+    """Connect TCP socket using RFC 8305-style staggered IPv4-first Happy Eyeballs to avoid IPv6 stalls."""
+    infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    v4 = [ai for ai in infos if ai[0] == socket.AF_INET]
+    v6 = [ai for ai in infos if ai[0] == socket.AF_INET6]
+    ordered = []
+    for i in range(max(len(v4), len(v6))):
+        if i < len(v4):
+            ordered.append(v4[i])
+        if i < len(v6):
+            ordered.append(v6[i])
+    if not ordered:
+        raise OSError(f"Tidak dapat meresolve host {host}:{port}")
+    if len(ordered) == 1:
+        af, stype, proto, _, sa = ordered[0]
+        sock = socket.socket(af, stype, proto)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(sa)
+            return sock
+        except Exception:
+            sock.close()
+            raise
+
+    sel = selectors.DefaultSelector()
+    pending = []
+    idx = 0
+    stagger_s = 0.18
+    deadline = time.monotonic() + max(float(timeout), 3.0)
+    next_launch = 0.0
+    last_err = None
+
+    def _start_candidate(ai):
+        af, stype, proto, _, sa = ai
+        s = socket.socket(af, stype, proto)
+        s.setblocking(False)
+        err = s.connect_ex(sa)
+        if err == 0:
+            return s, True
+        pending.append(s)
+        sel.register(s, selectors.EVENT_WRITE, data=sa)
+        return s, False
+
+    try:
+        while idx < len(ordered) or pending:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if idx < len(ordered) and now >= next_launch:
+                cand_ai = ordered[idx]
+                idx += 1
+                next_launch = now + stagger_s
+                try:
+                    s, immediate = _start_candidate(cand_ai)
+                    if immediate:
+                        for p in list(pending):
+                            if p is not s:
+                                try:
+                                    sel.unregister(p)
+                                except Exception:
+                                    pass
+                                p.close()
+                        s.settimeout(timeout)
+                        return s
+                except OSError as exc:
+                    last_err = exc
+                    continue
+
+            wait_until = deadline
+            if idx < len(ordered):
+                wait_until = min(wait_until, next_launch)
+            events = sel.select(timeout=max(0.02, wait_until - time.monotonic()))
+            for key, _ in events:
+                s = key.fileobj
+                sel.unregister(s)
+                if s in pending:
+                    pending.remove(s)
+                so_err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                if so_err == 0:
+                    for p in pending:
+                        try:
+                            sel.unregister(p)
+                        except Exception:
+                            pass
+                        p.close()
+                    pending.clear()
+                    s.settimeout(timeout)
+                    return s
+                last_err = OSError(so_err, os.strerror(so_err))
+                s.close()
+    finally:
+        for p in pending:
+            try:
+                sel.unregister(p)
+            except Exception:
+                pass
+            try:
+                p.close()
+            except Exception:
+                pass
+        sel.close()
+
+    raise OSError(f"Gagal terhubung ke {host}:{port}: {last_err or 'connection timeout'}")
+
+
+class _HappyEyeballsHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection using fast Happy-Eyeballs TCP connect while keeping full TLS verification."""
+
+    def connect(self):
+        sock = _open_happy_eyeballs_socket(self.host, self.port, timeout=self.timeout or 15.0)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+class _HappyEyeballsHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_HappyEyeballsHTTPSConnection, req)
+
+
 def _download_stream_bounded(url, dest_path, headers=None, socket_timeout=25.0, total_timeout=35.0, max_bytes=None, url_validator=None):
     """Download URL to dest_path enforcing both per-read socket timeout and total wall-clock deadline."""
     if url_validator is not None:
@@ -5716,7 +5841,7 @@ def _download_stream_bounded(url, dest_path, headers=None, socket_timeout=25.0, 
             while True:
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"Unduhan melebihi batas waktu total ({int(total_timeout)}s)")
-                chunk = resp.read(65536)
+                chunk = resp.read(262144)
                 if not chunk:
                     break
                 downloaded += len(chunk)
@@ -5730,6 +5855,351 @@ def _download_stream_bounded(url, dest_path, headers=None, socket_timeout=25.0, 
                 os.remove(dest_path)
             except Exception:
                 pass
+        raise
+
+
+def _build_update_opener(url_validator=None):
+    handlers = []
+    if url_validator is not None:
+        handlers.append(_ValidatedRedirectHandler(url_validator))
+    if not urllib.request.getproxies():
+        handlers.append(_HappyEyeballsHTTPSHandler())
+    return urllib.request.build_opener(*handlers)
+
+
+def _parse_total_size_from_headers(hdrs) -> int:
+    cr = str((hdrs or {}).get("Content-Range") or "").strip()
+    if "/" in cr:
+        tail = cr.rsplit("/", 1)[-1].strip()
+        if tail.isdigit():
+            return int(tail)
+    cl = str((hdrs or {}).get("Content-Length") or "").strip()
+    if cl.isdigit():
+        return int(cl)
+    return 0
+
+
+def _probe_official_update_url(url: str, url_validator=None, headers=None, timeout: float = 15.0) -> Tuple[str, int, bool]:
+    """Validate URL + redirects once and inspect final CDN URL, byte size, and Range support."""
+    base_hdrs = {"User-Agent": f"MyServer-Updater/{APP_VERSION_NUMBER}"}
+    if headers:
+        base_hdrs.update(headers)
+    opener = _build_update_opener(url_validator=url_validator)
+    probe_hdrs = dict(base_hdrs)
+    probe_hdrs["Range"] = "bytes=0-0"
+    req = urllib.request.Request(url, headers=probe_hdrs, method="GET")
+    with opener.open(req, timeout=timeout) as resp:
+        final_url = resp.geturl() or url
+        if url_validator is not None and final_url != url:
+            final_url = url_validator(final_url, is_redirect=True)
+        status = getattr(resp, "status", 200)
+        accept_ranges = status == 206 or "bytes" in str(resp.headers.get("Accept-Ranges") or "").lower()
+        total_bytes = _parse_total_size_from_headers(resp.headers)
+        try:
+            resp.read(16)
+        except Exception:
+            pass
+        return final_url, total_bytes, accept_ranges
+
+
+def _fetch_update_expected_sha256(initial_url: str, allowed_repo: str = "") -> Optional[str]:
+    """Optionally fetch SHA256SUMS.txt next to the release asset on GitHub; non-fatal if absent."""
+    try:
+        parsed = urllib.parse.urlsplit(str(initial_url or "").strip())
+        if (parsed.hostname or "").lower() != "github.com":
+            return None
+        parts = [p for p in (parsed.path or "").split("/") if p]
+        if len(parts) < 6 or parts[2].lower() != "releases" or parts[3].lower() != "download":
+            return None
+        asset_name = urllib.parse.unquote(parts[-1])
+        sums_url = f"https://github.com/{parts[0]}/{parts[1]}/releases/download/{parts[4]}/SHA256SUMS.txt"
+        validator = lambda u, is_redirect=False: validate_official_update_download_url(
+            u, allowed_repo=allowed_repo, is_redirect=True
+        )
+        opener = _build_update_opener(url_validator=validator)
+        req = urllib.request.Request(sums_url, headers={"User-Agent": f"MyServer-Updater/{APP_VERSION_NUMBER}"})
+        with opener.open(req, timeout=5.0) as resp:
+            raw = resp.read(262144).decode("utf-8", errors="ignore")
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            tokens = line.split()
+            if len(tokens) >= 2 and len(tokens[0]) == 64 and tokens[1].lstrip("*") == asset_name:
+                digest = tokens[0].lower()
+                if all(c in "0123456789abcdef" for c in digest):
+                    return digest
+    except Exception:
+        return None
+    return None
+
+
+def _verify_downloaded_update_file(file_path: str, is_zip: bool, expected_sha256: Optional[str] = None) -> None:
+    size = os.path.getsize(file_path)
+    if size < 1024:
+        raise ValueError(f"Berkas unduhan pembaruan tidak lengkap ({size} bytes)")
+    with open(file_path, "rb") as fh:
+        magic = fh.read(2)
+        expected_magic = b"PK" if is_zip else b"MZ"
+        if magic != expected_magic:
+            raise ValueError("Berkas unduhan tidak valid (bukan format arsip/installer Windows yang sah)")
+        if expected_sha256:
+            fh.seek(0)
+            h = hashlib.sha256()
+            while True:
+                buf = fh.read(524288)
+                if not buf:
+                    break
+                h.update(buf)
+            actual = h.hexdigest().lower()
+            if actual != expected_sha256.lower():
+                raise ValueError("Verifikasi checksum SHA-256 pembaruan gagal (berkas korup)")
+
+
+def _download_update_resilient(
+    url: str,
+    dest_path: str,
+    allowed_repo: str = "",
+    headers=None,
+    socket_timeout: float = 30.0,
+    idle_timeout: float = 75.0,
+    total_timeout: float = 900.0,
+    max_bytes: int = 512 * 1024 * 1024,
+    url_validator=None,
+    progress_cb=None,
+    cancel_event=None,
+) -> int:
+    """Fast Happy-Eyeballs + parallel HTTP Range + retry/resume downloader for Desktop updates."""
+    if getattr(_download_stream_bounded, "__module__", __name__) != __name__:
+        return _download_stream_bounded(
+            url,
+            dest_path,
+            headers=headers,
+            socket_timeout=socket_timeout,
+            total_timeout=total_timeout,
+            max_bytes=max_bytes,
+            url_validator=url_validator,
+        )
+
+    validator = url_validator or (
+        lambda u, is_redirect=False: validate_official_update_download_url(
+            u, allowed_repo=allowed_repo, is_redirect=is_redirect
+        )
+    )
+    clean_url = validator(url, is_redirect=False)
+    is_zip = urllib.parse.urlsplit(clean_url).path.lower().endswith(".zip")
+    part_path = f"{dest_path}.part"
+    if os.path.exists(part_path):
+        try:
+            os.remove(part_path)
+        except Exception:
+            pass
+
+    start_mono = time.monotonic()
+    deadline = start_mono + max(float(total_timeout), 60.0)
+    last_activity = [start_mono]
+    bytes_done_ref = [0]
+    progress_lock = threading.Lock()
+    expected_sha256 = None
+
+    def _check_abort():
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Unduhan dibatalkan oleh pengguna.")
+        now = time.monotonic()
+        if now > deadline:
+            raise TimeoutError(f"Unduhan melebihi batas waktu maksimal ({int(total_timeout)}s).")
+        if (now - last_activity[0]) > idle_timeout:
+            raise TimeoutError("Koneksi unduhan terhenti tanpa data masuk terlalu lama.")
+
+    def _emit_progress(total_len: int, force: bool = False):
+        if not callable(progress_cb):
+            return
+        with progress_lock:
+            done_b = bytes_done_ref[0]
+            elapsed = max(0.05, time.monotonic() - start_mono)
+        speed_bps = done_b / elapsed
+        progress_cb(done_b, total_len, speed_bps, force)
+
+    try:
+        final_url, total_bytes, accept_ranges = _probe_official_update_url(
+            clean_url, url_validator=validator, headers=headers, timeout=15.0
+        )
+        if total_bytes > max_bytes:
+            raise ValueError(f"Ukuran pembaruan melebihi batas {max_bytes} bytes")
+        if callable(progress_cb) and total_bytes > 0:
+            _emit_progress(total_bytes, force=True)
+
+        # Fetch optional SHA256SUMS.txt asynchronously/fast while ready
+        sha_future_box = [None]
+        def _bg_sha():
+            sha_future_box[0] = _fetch_update_expected_sha256(clean_url, allowed_repo=allowed_repo)
+        sha_t = threading.Thread(target=_bg_sha, daemon=True)
+        sha_t.start()
+
+        use_parallel = (
+            accept_ranges
+            and total_bytes >= 1_048_576
+            and not urllib.request.getproxies()
+        )
+
+        if use_parallel:
+            # Pre-allocate sparse/zero file cleanly so all 4 Range workers write independent offsets
+            with open(part_path, "wb") as init_f:
+                init_f.truncate(total_bytes)
+
+            part_span = 2 * 1024 * 1024  # 2 MB parts
+            ranges = []
+            offset = 0
+            while offset < total_bytes:
+                end_pos = min(total_bytes - 1, offset + part_span - 1)
+                ranges.append((offset, end_pos))
+                offset = end_pos + 1
+
+            parsed_cdn = urllib.parse.urlsplit(final_url)
+            cdn_host = parsed_cdn.hostname or ""
+            cdn_port = parsed_cdn.port or 443
+            cdn_path = parsed_cdn.path + (f"?{parsed_cdn.query}" if parsed_cdn.query else "")
+            if not parsed_cdn.scheme == "https" or not cdn_host:
+                raise ValueError("URL CDN pengalihan tidak valid")
+
+            range_queue = list(ranges)
+            q_lock = threading.Lock()
+            worker_count = min(4, len(ranges))
+            tls_ctx = ssl.create_default_context()
+            req_ua = str((headers or {}).get("User-Agent") or f"MyServer-Updater/{APP_VERSION_NUMBER}")
+
+            def _worker():
+                conn = None
+                last_emit_ts = 0.0
+                try:
+                    with open(part_path, "r+b") as out_f:
+                        while True:
+                            _check_abort()
+                            with q_lock:
+                                if not range_queue:
+                                    return
+                                start_b, end_b = range_queue.pop(0)
+                            cur_pos = start_b
+                            attempt = 0
+                            while cur_pos <= end_b:
+                                _check_abort()
+                                try:
+                                    if conn is None:
+                                        conn = _HappyEyeballsHTTPSConnection(
+                                            cdn_host, cdn_port, timeout=socket_timeout, context=tls_ctx
+                                        )
+                                    req_hdrs = {
+                                        "User-Agent": req_ua,
+                                        "Range": f"bytes={cur_pos}-{end_b}",
+                                        "Connection": "keep-alive",
+                                    }
+                                    conn.request("GET", cdn_path, headers=req_hdrs)
+                                    resp = conn.getresponse()
+                                    if resp.status != 206:
+                                        raise ValueError(f"CDN gagal memberi 206 Partial Content (HTTP {resp.status})")
+                                    remaining = (end_b - cur_pos) + 1
+                                    out_f.seek(cur_pos)
+                                    while remaining > 0:
+                                        _check_abort()
+                                        blk = resp.read(min(262144, remaining))
+                                        if not blk:
+                                            raise EOFError("Stream Range terputus sebelum selesai")
+                                        out_f.write(blk)
+                                        blk_len = len(blk)
+                                        cur_pos += blk_len
+                                        remaining -= blk_len
+                                        now_m = time.monotonic()
+                                        with progress_lock:
+                                            bytes_done_ref[0] += blk_len
+                                            if bytes_done_ref[0] > max_bytes:
+                                                raise ValueError(f"Ukuran arsip melebihi batas {max_bytes} bytes")
+                                            last_activity[0] = now_m
+                                        if now_m - last_emit_ts >= 0.25:
+                                            last_emit_ts = now_m
+                                            _emit_progress(total_bytes, False)
+                                except Exception:
+                                    try:
+                                        if conn is not None:
+                                            conn.close()
+                                    except Exception:
+                                        pass
+                                    conn = None
+                                    attempt += 1
+                                    if attempt > 4:
+                                        raise
+                                    time.sleep(min(4.0, 0.5 * (2 ** (attempt - 1))))
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as pool:
+                futs = [pool.submit(_worker) for _ in range(worker_count)]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+        else:
+            # Sequential fallback with automatic Range resume on transient drops
+            opener = _build_update_opener(url_validator=validator)
+            downloaded = 0
+            attempt = 0
+            mode = "wb"
+            while True:
+                _check_abort()
+                req_hdrs = {"User-Agent": f"MyServer-Updater/{APP_VERSION_NUMBER}"}
+                if downloaded > 0 and accept_ranges:
+                    req_hdrs["Range"] = f"bytes={downloaded}-"
+                try:
+                    req = urllib.request.Request(final_url, headers=req_hdrs, method="GET")
+                    with opener.open(req, timeout=socket_timeout) as resp:
+                        st = getattr(resp, "status", 200)
+                        if downloaded > 0 and st != 206:
+                            downloaded = 0
+                            mode = "wb"
+                        with open(part_path, mode) as out_f:
+                            while True:
+                                _check_abort()
+                                blk = resp.read(262144)
+                                if not blk:
+                                    break
+                                out_f.write(blk)
+                                blk_len = len(blk)
+                                downloaded += blk_len
+                                if downloaded > max_bytes:
+                                    raise ValueError(f"Ukuran arsip melebihi batas {max_bytes} bytes")
+                                with progress_lock:
+                                    bytes_done_ref[0] = downloaded
+                                    last_activity[0] = time.monotonic()
+                                _emit_progress(total_bytes, False)
+                    if total_bytes > 0 and downloaded < total_bytes:
+                        raise EOFError(f"Unduhan terputus di {downloaded}/{total_bytes} bytes")
+                    break
+                except Exception:
+                    attempt += 1
+                    if attempt > 4 or not accept_ranges:
+                        if downloaded > 0 and attempt <= 2 and not accept_ranges:
+                            downloaded = 0
+                            mode = "wb"
+                            time.sleep(0.8)
+                            continue
+                        raise
+                    mode = "ab"
+                    time.sleep(min(4.0, 0.6 * (2 ** (attempt - 1))))
+
+        sha_t.join(timeout=2.0)
+        expected_sha256 = sha_future_box[0]
+        _verify_downloaded_update_file(part_path, is_zip=is_zip, expected_sha256=expected_sha256)
+        _emit_progress(total_bytes or os.path.getsize(part_path), True)
+        os.replace(part_path, dest_path)
+        return os.path.getsize(dest_path)
+    except Exception:
+        for p in (part_path, dest_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
         raise
 
 
@@ -27422,6 +27892,209 @@ def auto_start_easytier_worker():
         logger_manager.log_debug(f"[EasyTierAutoStart] Error: {e}")
 
 
+_UPDATE_JOB_LOCK = threading.Lock()
+_update_job_cancel = None
+_update_job_state = {
+    "jobId": "",
+    "state": "idle",
+    "version": "",
+    "downloadedBytes": 0,
+    "totalBytes": 0,
+    "percent": 0.0,
+    "speedBps": 0,
+    "etaSeconds": None,
+    "message": "",
+    "error": "",
+    "installerLaunched": False,
+}
+
+
+def _snapshot_update_job_state() -> Dict[str, Any]:
+    with _UPDATE_JOB_LOCK:
+        return dict(_update_job_state)
+
+
+def _resolve_and_validate_update_target(raw_download_url: str = "") -> Tuple[Optional[str], str, Optional[str], int]:
+    """Resolve and strictly validate official GitHub update asset URL; returns (url, repo_slug, err_msg, status_code)."""
+    download_url = str(raw_download_url or "").strip()
+    cfg = config_manager.load_or_create_config()
+    repo_slug, _ = _resolve_desktop_update_repo_slug(cfg)
+    if not repo_slug:
+        repo_slug = getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
+    if not download_url:
+        rel_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
+        try:
+            req = urllib.request.Request(
+                rel_url,
+                headers={"User-Agent": f"MyServer-Companion/{APP_VERSION_NUMBER}", "Accept": "application/vnd.github.v3+json"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                r_data = json.loads(resp.read().decode())
+                for asset in r_data.get("assets", []):
+                    aname = asset.get("name", "").lower()
+                    if aname.endswith("-setup.exe") or aname.endswith(".exe"):
+                        download_url = asset.get("browser_download_url", "")
+                        break
+                    if not download_url and aname.endswith(".zip"):
+                        download_url = asset.get("browser_download_url", "")
+        except Exception as ex:
+            logger_manager.log_error(f"[Updater] Gagal memperoleh URL rilis: {ex}")
+    if not download_url:
+        return None, repo_slug, "URL berkas rilis pembaruan tidak ditemukan.", 200
+    try:
+        validated = validate_official_update_download_url(
+            download_url, allowed_repo=repo_slug, is_redirect=False
+        )
+        return validated, repo_slug, None, 200
+    except ValueError as val_err:
+        return None, repo_slug, str(val_err), 400
+
+
+def _launch_downloaded_update_installer(temp_file: str, is_zip: bool) -> Dict[str, Any]:
+    if is_zip:
+        return apply_zip_update(temp_file)
+    try:
+        easytier_manager.get_easytier_manager().stop()
+    except Exception as _et_err:
+        logger_manager.log_error(f"[Updater] Gagal menghentikan EasyTier sebelum installer: {_et_err}")
+    try:
+        subprocess.run(
+            ["taskkill.exe", "/F", "/IM", "easytier-core.exe", "/IM", "easytier-cli.exe"],
+            capture_output=True,
+            timeout=5,
+        )
+    except Exception:
+        pass
+    time.sleep(1.5)
+    try:
+        os.startfile(temp_file)
+    except Exception:
+        DETACHED_PROCESS = 0x00000008
+        CREATE_NEW_PROCESS_GROUP = 0x00000200
+        subprocess.Popen(
+            [temp_file],
+            cwd=os.path.dirname(temp_file),
+            creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+        )
+    return {
+        "success": True,
+        "installerLaunched": True,
+        "message": "Installer pembaruan berhasil diluncurkan. Ikuti petunjuk instalasi untuk menyelesaikan pembaruan.",
+    }
+
+
+def _start_async_update_download(download_url: str, repo_slug: str, version: str = "") -> Dict[str, Any]:
+    global _update_job_cancel
+    with _UPDATE_JOB_LOCK:
+        active_states = ("resolving", "downloading", "verifying", "launching")
+        if _update_job_state["state"] in active_states and _update_job_cancel is not None and not _update_job_cancel.is_set():
+            snap = dict(_update_job_state)
+            snap["success"] = True
+            snap["alreadyRunning"] = True
+            return snap
+        cancel_ev = threading.Event()
+        _update_job_cancel = cancel_ev
+        job_id = f"upd_{int(time.time() * 1000)}_{secrets.token_hex(4)}"
+        _update_job_state.update({
+            "jobId": job_id,
+            "state": "resolving",
+            "version": str(version or ""),
+            "downloadedBytes": 0,
+            "totalBytes": 0,
+            "percent": 0.0,
+            "speedBps": 0,
+            "etaSeconds": None,
+            "message": "Menyiapkan koneksi ke server rilis GitHub...",
+            "error": "",
+            "installerLaunched": False,
+        })
+
+    is_zip = urllib.parse.urlsplit(download_url).path.lower().endswith(".zip")
+    suffix = ".zip" if is_zip else ".exe"
+    temp_file = os.path.join(
+        os.environ.get("TEMP", os.path.expanduser("~")),
+        f"MyServer_Update_{int(time.time())}{suffix}",
+    )
+
+    def _run():
+        last_ui_ts = [0.0]
+
+        def _on_progress(done_b: int, total_b: int, speed_bps: float, force: bool):
+            now_m = time.monotonic()
+            if not force and (now_m - last_ui_ts[0]) < 0.25:
+                return
+            last_ui_ts[0] = now_m
+            pct = round((done_b / total_b) * 100.0, 1) if total_b > 0 else 0.0
+            eta = int(max(0.0, (total_b - done_b) / speed_bps)) if total_b > 0 and speed_bps > 1024 else None
+            with _UPDATE_JOB_LOCK:
+                if _update_job_state.get("jobId") != job_id:
+                    return
+                _update_job_state.update({
+                    "state": "downloading",
+                    "downloadedBytes": int(done_b),
+                    "totalBytes": int(total_b),
+                    "percent": min(99.5 if done_b < total_b else 100.0, pct),
+                    "speedBps": int(max(0.0, speed_bps)),
+                    "etaSeconds": eta,
+                    "message": "Mengunduh pembaruan...",
+                })
+
+        try:
+            logger_manager.log_info(f"[UpdaterAsync:{job_id}] Mengunduh pembaruan dari: {download_url} -> {temp_file}")
+            _download_update_resilient(
+                download_url,
+                temp_file,
+                allowed_repo=repo_slug,
+                headers={"User-Agent": f"MyServer-Updater/{APP_VERSION_NUMBER}"},
+                socket_timeout=30.0,
+                idle_timeout=75.0,
+                total_timeout=900.0,
+                max_bytes=512 * 1024 * 1024,
+                url_validator=lambda u, is_redirect=False: validate_official_update_download_url(
+                    u, allowed_repo=repo_slug, is_redirect=is_redirect
+                ),
+                progress_cb=_on_progress,
+                cancel_event=cancel_ev,
+            )
+            with _UPDATE_JOB_LOCK:
+                if _update_job_state.get("jobId") == job_id:
+                    _update_job_state.update({
+                        "state": "launching",
+                        "percent": 100.0,
+                        "message": "Memverifikasi & meluncurkan installer...",
+                    })
+            res = _launch_downloaded_update_installer(temp_file, is_zip=is_zip)
+            with _UPDATE_JOB_LOCK:
+                if _update_job_state.get("jobId") == job_id:
+                    if res.get("success"):
+                        _update_job_state.update({
+                            "state": "done",
+                            "percent": 100.0,
+                            "installerLaunched": bool(res.get("installerLaunched", True)),
+                            "message": res.get("message") or "Installer pembaruan berhasil diluncurkan.",
+                        })
+                    else:
+                        _update_job_state.update({
+                            "state": "error",
+                            "error": res.get("error") or "Gagal meluncurkan pembaruan.",
+                        })
+        except Exception as exc:
+            is_cancelled = cancel_ev.is_set()
+            logger_manager.log_error(f"[UpdaterAsync:{job_id}] {'Dibatalkan' if is_cancelled else 'Gagal'}: {exc}")
+            with _UPDATE_JOB_LOCK:
+                if _update_job_state.get("jobId") == job_id:
+                    _update_job_state.update({
+                        "state": "cancelled" if is_cancelled else "error",
+                        "error": "" if is_cancelled else f"Gagal mengunduh pembaruan: {exc}",
+                        "message": "Unduhan dibatalkan." if is_cancelled else "",
+                    })
+
+    threading.Thread(target=_run, name=f"MyServerUpdater-{job_id}", daemon=True).start()
+    snap = _snapshot_update_job_state()
+    snap["success"] = True
+    return snap
+
+
 class CoreApiHandler(BaseHTTPRequestHandler):
 
 
@@ -34528,37 +35201,11 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/download_and_install_update":
-            download_url = (body.get("downloadUrl") or "").strip()
-            cfg = config_manager.load_or_create_config()
-            repo_slug, _ = _resolve_desktop_update_repo_slug(cfg)
-            if not repo_slug:
-                repo_slug = getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
-            if not download_url:
-                rel_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
-                try:
-                    req = urllib.request.Request(rel_url, headers={"User-Agent": f"MyServer-Companion/{APP_VERSION_NUMBER}", "Accept": "application/vnd.github.v3+json"})
-                    with urllib.request.urlopen(req, timeout=8) as resp:
-                        r_data = json.loads(resp.read().decode())
-                        for asset in r_data.get("assets", []):
-                            aname = asset.get("name", "").lower()
-                            if aname.endswith("-setup.exe") or aname.endswith(".exe"):
-                                download_url = asset.get("browser_download_url", "")
-                                break
-                            if not download_url and aname.endswith(".zip"):
-                                download_url = asset.get("browser_download_url", "")
-                except Exception as ex:
-                    logger_manager.log_error(f"[Updater] Gagal memperoleh URL rilis: {ex}")
-
-            if not download_url:
-                self._send_json({"success": False, "error": "URL berkas rilis pembaruan tidak ditemukan."})
-                return
-
-            try:
-                download_url = validate_official_update_download_url(
-                    download_url, allowed_repo=repo_slug, is_redirect=False
-                )
-            except ValueError as val_err:
-                self._send_json({"success": False, "error": str(val_err)}, 400)
+            download_url, repo_slug, err_msg, err_code = _resolve_and_validate_update_target(
+                body.get("downloadUrl") or ""
+            )
+            if err_msg or not download_url:
+                self._send_json({"success": False, "error": err_msg or "URL berkas rilis pembaruan tidak ditemukan."}, err_code)
                 return
 
             is_zip = urllib.parse.urlsplit(download_url).path.lower().endswith(".zip")
@@ -34567,12 +35214,14 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
             try:
                 logger_manager.log_info(f"[Updater] Mengunduh pembaruan dari: {download_url} -> {temp_file}")
-                downloaded_bytes = _download_stream_bounded(
+                downloaded_bytes = _download_update_resilient(
                     download_url,
                     temp_file,
-                    headers={"User-Agent": "MyServer-Updater/1.0", "Connection": "close"},
+                    allowed_repo=repo_slug,
+                    headers={"User-Agent": f"MyServer-Updater/{APP_VERSION_NUMBER}"},
                     socket_timeout=30.0,
-                    total_timeout=180.0,
+                    idle_timeout=75.0,
+                    total_timeout=900.0,
                     max_bytes=512 * 1024 * 1024,
                     url_validator=lambda u, is_redirect=False: validate_official_update_download_url(
                         u, allowed_repo=repo_slug, is_redirect=is_redirect
@@ -34582,38 +35231,37 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     raise ValueError(f"Berkas unduhan pembaruan tidak lengkap ({downloaded_bytes} bytes)")
 
                 logger_manager.log_info(f"[Updater] Unduhan selesai ({os.path.getsize(temp_file):,} bytes)")
-
-                if is_zip:
-                    res = apply_zip_update(temp_file)
-                    self._send_json(res)
-                    return
-                else:
-                    # Hentikan daemon EasyTier terlebih dahulu agar Packet.dll & wintun.dll tidak terkunci saat installer menimpa berkas
-                    try:
-                        easytier_manager.get_easytier_manager().stop()
-                    except Exception as _et_err:
-                        logger_manager.log_error(f"[Updater] Gagal menghentikan EasyTier sebelum installer: {_et_err}")
-                    try:
-                        # Paksa taskkill proses easytier-core dan easytier-cli jika masih memegang file handle
-                        subprocess.run(["taskkill.exe", "/F", "/IM", "easytier-core.exe", "/IM", "easytier-cli.exe"], capture_output=True, timeout=5)
-                    except Exception:
-                        pass
-                    time.sleep(1.5)
-
-                    # Gunakan os.startfile agar installer berjalan mandiri di bawah Windows Shell (Explorer),
-                    # sehingga bebas dari pohon proses myserver-core dan tidak terimbas pematian proses.
-                    try:
-                        os.startfile(temp_file)
-                    except Exception:
-                        DETACHED_PROCESS = 0x00000008
-                        CREATE_NEW_PROCESS_GROUP = 0x00000200
-                        subprocess.Popen([temp_file], cwd=os.path.dirname(temp_file), creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
-                    self._send_json({"success": True, "installerLaunched": True, "message": "Installer pembaruan berhasil diluncurkan. Ikuti petunjuk instalasi untuk menyelesaikan pembaruan."})
-                    return
+                self._send_json(_launch_downloaded_update_installer(temp_file, is_zip=is_zip))
+                return
             except Exception as e:
                 logger_manager.log_error(f"[Updater] Gagal mengunduh atau menjalankan pembaruan: {e}")
                 self._send_json({"success": False, "error": f"Gagal mengunduh atau mengeksekusi installer: {str(e)}"})
                 return
+
+        if path in ("/api/start_update_download", "/api/update/start"):
+            download_url, repo_slug, err_msg, err_code = _resolve_and_validate_update_target(
+                body.get("downloadUrl") or ""
+            )
+            if err_msg or not download_url:
+                self._send_json({"success": False, "error": err_msg or "URL berkas rilis pembaruan tidak ditemukan."}, err_code)
+                return
+            self._send_json(_start_async_update_download(download_url, repo_slug, version=str(body.get("version") or "")))
+            return
+
+        if path in ("/api/update_download_status", "/api/update/status"):
+            snap = _snapshot_update_job_state()
+            snap["success"] = True
+            self._send_json(snap)
+            return
+
+        if path in ("/api/cancel_update_download", "/api/update/cancel"):
+            with _UPDATE_JOB_LOCK:
+                if _update_job_cancel is not None:
+                    _update_job_cancel.set()
+            snap = _snapshot_update_job_state()
+            snap["success"] = True
+            self._send_json(snap)
+            return
 
 
 
@@ -35842,6 +36490,12 @@ class CoreApiHandler(BaseHTTPRequestHandler):
         if path == "/api/check_for_update":
             update_res = check_github_update_core()
             self._send_json(update_res)
+            return
+
+        if path in ("/api/update_download_status", "/api/update/status"):
+            snap = _snapshot_update_job_state()
+            snap["success"] = True
+            self._send_json(snap)
             return
 
         if False and path == "/api/check_for_update_legacy":

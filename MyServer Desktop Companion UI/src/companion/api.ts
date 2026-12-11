@@ -63,6 +63,21 @@ import { APP_VERSION, APP_CHANNEL } from "./version"
 
  */
 
+export interface UpdateDownloadStatus {
+  success?: boolean
+  jobId?: string
+  state?: "idle" | "resolving" | "downloading" | "verifying" | "launching" | "done" | "error" | "cancelled"
+  version?: string
+  downloadedBytes?: number
+  totalBytes?: number
+  percent?: number
+  speedBps?: number
+  etaSeconds?: number | null
+  message?: string
+  error?: string
+  installerLaunched?: boolean
+}
+
 export interface CompanionApi {
 
   /** Push live metrics (about every 1-2 s). Return an unsubscribe function. */
@@ -152,6 +167,12 @@ export interface CompanionApi {
   installUpdateFromZip(filePath?: string): Promise<{ success: boolean; cancelled?: boolean; restarting?: boolean; error?: string }>
 
   downloadAndInstallUpdate?(downloadUrl?: string): Promise<{ success: boolean; installerLaunched?: boolean; message?: string; error?: string }>
+
+  startUpdateDownload?(downloadUrl?: string, version?: string): Promise<UpdateDownloadStatus>
+
+  getUpdateDownloadStatus?(): Promise<UpdateDownloadStatus>
+
+  cancelUpdateDownload?(): Promise<UpdateDownloadStatus>
 
 
 
@@ -1087,6 +1108,26 @@ export function createMockApi(): CompanionApi {
       await wait(1500)
 
       return { success: true, installerLaunched: true, message: "Installer pembaruan berhasil diluncurkan." }
+
+    },
+
+    async startUpdateDownload(_downloadUrl?: string, version?: string) {
+
+      await wait(250)
+
+      return { success: true, jobId: "mock_job", state: "done" as const, version: version || "", downloadedBytes: 52130612, totalBytes: 52130612, percent: 100, speedBps: 8500000, etaSeconds: 0, installerLaunched: true, message: "Installer pembaruan berhasil diluncurkan." }
+
+    },
+
+    async getUpdateDownloadStatus() {
+
+      return { success: true, jobId: "mock_job", state: "done" as const, downloadedBytes: 52130612, totalBytes: 52130612, percent: 100, speedBps: 8500000, etaSeconds: 0, installerLaunched: true, message: "Installer pembaruan berhasil diluncurkan." }
+
+    },
+
+    async cancelUpdateDownload() {
+
+      return { success: true, jobId: "mock_job", state: "cancelled" as const, message: "Unduhan dibatalkan." }
 
     },
 

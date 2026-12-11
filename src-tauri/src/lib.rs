@@ -614,7 +614,7 @@ async fn call_core_api(endpoint: String, payload: serde_json::Value) -> Result<s
         ) {
             300000
         } else if ep == "download_and_install_update" || ep == "install_update_from_zip" {
-            210000
+            900000
         } else if matches!(
             ep,
             "instabox/smart_reset"

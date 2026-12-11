@@ -1,4 +1,5 @@
 import ctypes
+import hashlib
 import http.client
 import http.server
 import io
@@ -369,6 +370,106 @@ class TestPhase10SecurityHardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 core._download_stream_bounded(valid_url, dest_path, url_validator=validator)
         self.assertFalse(os.path.exists(dest_path))
+
+        # Async update endpoints enforce URL validation + job status snapshot
+        st_bad_async, _, body_bad_async = self._raw_http(
+            "POST",
+            "/api/start_update_download",
+            payload={"downloadUrl": "https://evil.com/evil.exe"},
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_bad_async, 400)
+        self.assertIs(body_bad_async.get("success"), False)
+
+        st_stat, _, body_stat = self._raw_http(
+            "POST",
+            "/api/update_download_status",
+            payload={},
+            headers=auth_hdr,
+        )
+        self.assertEqual(st_stat, 200)
+        self.assertIs(body_stat.get("success"), True)
+        self.assertIn("state", body_stat)
+
+        # Verify magic-byte & SHA-256 verification catches corrupt / truncated files
+        good_zip = os.path.join(self.tmp_dir.name, "good.zip")
+        payload_bytes = b"PK\x03\x04" + b"A" * 2048
+        with open(good_zip, "wb") as fh:
+            fh.write(payload_bytes)
+        expected_sha = hashlib.sha256(payload_bytes).hexdigest()
+        core._verify_downloaded_update_file(good_zip, is_zip=True, expected_sha256=expected_sha)
+        with self.assertRaises(ValueError):
+            core._verify_downloaded_update_file(good_zip, is_zip=True, expected_sha256="0" * 64)
+        with self.assertRaises(ValueError):
+            core._verify_downloaded_update_file(good_zip, is_zip=False, expected_sha256=None)
+
+        # Parallel Range engine splits large payloads, stitches accurately, retries transient EOF, and verifies SHA-256
+        big_payload = b"MZ" + (b"0123456789ABCDEF" * (140 * 1024))  # ~2.24 MB (> 2 MB -> multi-part)
+        big_sha = hashlib.sha256(big_payload).hexdigest()
+        range_dest = os.path.join(self.tmp_dir.name, "parallel.exe")
+        injected_eof = [False]
+        eof_lock = threading.Lock()
+
+        class _FakeRangeResp:
+            def __init__(self, slice_bytes, inject_eof=False):
+                self.status = 206
+                self._buf = io.BytesIO(slice_bytes)
+                self._inject_eof = inject_eof
+
+            def read(self, n=-1):
+                if self._inject_eof:
+                    self._inject_eof = False
+                    # Return half then simulate early EOF on next read
+                    half = self._buf.read(min(n if n > 0 else 1024, 65536))
+                    self._buf = io.BytesIO(b"")
+                    return half
+                return self._buf.read(n)
+
+        class _FakeParallelConn:
+            def __init__(self, *_args, **_kwargs):
+                self._next_slice = b""
+                self._fail_once = False
+
+            def request(self, _method, _path, headers=None):
+                rng = str((headers or {}).get("Range") or "")
+                m = re.match(r"bytes=(\d+)-(\d+)", rng)
+                s_idx, e_idx = int(m.group(1)), int(m.group(2))
+                self._next_slice = big_payload[s_idx:e_idx + 1]
+                self._fail_once = False
+                if s_idx == 0:
+                    with eof_lock:
+                        if not injected_eof[0]:
+                            injected_eof[0] = True
+                            self._fail_once = True
+
+            def getresponse(self):
+                return _FakeRangeResp(self._next_slice, inject_eof=self._fail_once)
+
+            def close(self):
+                pass
+
+        progress_updates = []
+        with patch.object(
+            core,
+            "_probe_official_update_url",
+            return_value=("https://release-assets.githubusercontent.com/asset/MyServer-Setup.exe", len(big_payload), True),
+        ), patch.object(
+            core, "_fetch_update_expected_sha256", return_value=big_sha
+        ), patch.object(
+            core, "_HappyEyeballsHTTPSConnection", _FakeParallelConn
+        ), patch.object(
+            core.urllib.request, "getproxies", return_value={}
+        ):
+            dl_bytes = core._download_update_resilient(
+                "https://github.com/Gibranibang/My-Server-beta/releases/download/v4.11.21-beta/MyServer-Setup.exe",
+                range_dest,
+                allowed_repo="Gibranibang/My-Server-beta",
+                progress_cb=lambda d, t, _sp, f: progress_updates.append((d, t, f)),
+            )
+        self.assertEqual(dl_bytes, len(big_payload))
+        with open(range_dest, "rb") as fh:
+            self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), big_sha)
+        self.assertTrue(any(f for _, _, f in progress_updates))
 
     def test_04_browser_url_validation_and_rust_invariants(self):
         """SECH-02: Core browser launcher rejects unsafe schemes; src-tauri/src/lib.rs uses ShellExecuteW + CSPRNG."""

@@ -938,12 +938,13 @@ def _build_laser_bgra_bitmap(size: int = _LASER_SIZE) -> bytes:
 
 
 class _LaserOverlayManager:
-    """Click-through topmost Win32 layered red laser dot locked to the active presentation monitor."""
+    """Click-through topmost Win32 layered red laser dot spanning all connected monitors."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active = False
         self._bounds: Tuple[int, int, int, int] = (0, 0, 1920, 1080)
+        self._monitors: List[Tuple[int, int, int, int]] = [(0, 0, 1920, 1080)]
         self._x = 960
         self._y = 540
         self._hwnd: Optional[int] = None
@@ -952,6 +953,70 @@ class _LaserOverlayManager:
         self._sync_msg = 0x8000 + 101  # WM_APP + 101
         self._close_msg = 0x0010       # WM_CLOSE
         self._bgra_bytes: Optional[bytes] = None
+
+    def _query_monitor_rects(self) -> List[Tuple[int, int, int, int]]:
+        if sys.platform != "win32":
+            return []
+        try:
+            import ctypes.wintypes as wintypes
+
+            user32 = ctypes.windll.user32
+            rects: List[Tuple[int, int, int, int]] = []
+            MONITORENUMPROC = ctypes.WINFUNCTYPE(
+                wintypes.BOOL,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.RECT),
+                ctypes.c_ssize_t,
+            )
+            user32.EnumDisplayMonitors.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                MONITORENUMPROC,
+                ctypes.c_ssize_t,
+            ]
+            user32.EnumDisplayMonitors.restype = wintypes.BOOL
+
+            @MONITORENUMPROC
+            def _cb(_hmon, _hdc, lprect, _data):
+                if lprect:
+                    rc = lprect.contents
+                    l, t, r, b = int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+                    if r > l and b > t:
+                        rects.append((l, t, r, b))
+                return True
+
+            user32.EnumDisplayMonitors(None, None, _cb, 0)
+            if rects:
+                return rects
+
+            vx = int(user32.GetSystemMetrics(76) or 0)  # SM_XVIRTUALSCREEN
+            vy = int(user32.GetSystemMetrics(77) or 0)  # SM_YVIRTUALSCREEN
+            vw = int(user32.GetSystemMetrics(78) or 0)  # SM_CXVIRTUALSCREEN
+            vh = int(user32.GetSystemMetrics(79) or 0)  # SM_CYVIRTUALSCREEN
+            if vw > 0 and vh > 0:
+                return [(vx, vy, vx + vw, vy + vh)]
+        except Exception:
+            pass
+        return []
+
+    @staticmethod
+    def _clamp_to_monitors(x: int, y: int, monitors: List[Tuple[int, int, int, int]]) -> Tuple[int, int]:
+        if not monitors:
+            return x, y
+        for l, t, r, b in monitors:
+            if l <= x < r and t <= y < b:
+                return x, y
+        best_x, best_y = x, y
+        best_dist = None
+        for l, t, r, b in monitors:
+            cx = max(l, min(r - 1, x))
+            cy = max(t, min(b - 1, y))
+            dist = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_x, best_y = cx, cy
+        return best_x, best_y
 
     def _query_active_monitor_bounds(self) -> Tuple[int, int, int, int]:
         if sys.platform != "win32":
@@ -1223,24 +1288,26 @@ class _LaserOverlayManager:
 
         if action == "start" or not self._active:
             bounds = self._query_active_monitor_bounds()
+            monitors = self._query_monitor_rects()
+            if not monitors:
+                monitors = [bounds]
+            elif bounds not in monitors:
+                monitors = [bounds] + monitors
             with self._lock:
                 self._bounds = bounds
+                self._monitors = monitors
                 self._x = (bounds[0] + bounds[2]) // 2
                 self._y = (bounds[1] + bounds[3]) // 2
                 self._active = True
             self._ensure_overlay_window()
             if action == "move" and (dx != 0 or dy != 0):
                 with self._lock:
-                    l, t, r, b = self._bounds
-                    self._x = max(l, min(r - 1, self._x + dx))
-                    self._y = max(t, min(b - 1, self._y + dy))
+                    self._x, self._y = self._clamp_to_monitors(self._x + dx, self._y + dy, self._monitors)
             self._notify_window()
             return True
 
         with self._lock:
-            l, t, r, b = self._bounds
-            self._x = max(l, min(r - 1, self._x + dx))
-            self._y = max(t, min(b - 1, self._y + dy))
+            self._x, self._y = self._clamp_to_monitors(self._x + dx, self._y + dy, self._monitors)
         self._notify_window()
         return True
 

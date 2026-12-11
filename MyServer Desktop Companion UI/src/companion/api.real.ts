@@ -2553,6 +2553,36 @@ export function createRealApi(): CompanionApi {
       return { success: false, error: "Metode pembaruan otomatis tidak tersedia." }
     },
 
+    async startUpdateDownload(downloadUrl?: string, version?: string) {
+      const api = await getPyApi()
+      if (api && api.start_update_download) {
+        const res = await api.start_update_download({
+          downloadUrl: downloadUrl || "",
+          version: version || "",
+        })
+        if (res) return res
+      }
+      return { success: false, state: "error" as const, error: "Layanan pengunduh latar belakang tidak tersedia." }
+    },
+
+    async getUpdateDownloadStatus() {
+      const api = await getPyApi()
+      if (api && api.update_download_status) {
+        const res = await api.update_download_status({})
+        if (res) return res
+      }
+      return { success: false, state: "idle" as const }
+    },
+
+    async cancelUpdateDownload() {
+      const api = await getPyApi()
+      if (api && api.cancel_update_download) {
+        const res = await api.cancel_update_download({})
+        if (res) return res
+      }
+      return { success: false, state: "cancelled" as const }
+    },
+
     async joinZeroTier(): Promise<void> {
 
       try {

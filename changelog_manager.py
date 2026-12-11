@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.22",
+        "channel": "Beta",
+        "date": "2026-12-11",
+        "highlights": [
+            "Mesin In-App Updater baru berkecepatan tinggi: koneksi paralel multi-range HTTP/1.1+Keep-Alive (4 worker), TCP connect Happy-Eyeballs anti-macet IPv6, auto-retry & resume parsial saat putus, verifikasi checksum SHA-256 otomatis, serta progress bar real-time (%, MB, kecepatan & tombol Batal) tanpa terputus timeout 180 detik.",
+            "Laser Pointer merah mode Presentasi kini mendukung penuh konfigurasi multi-monitor Windows (bebas melintasi layar utama maupun layar kedua secara mulus)."
+        ]
+    },
+    {
         "version": "4.11.21",
         "channel": "Beta",
         "date": "2026-12-11",

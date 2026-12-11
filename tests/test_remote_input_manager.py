@@ -305,6 +305,22 @@ class TestRemoteInputManager(unittest.TestCase):
             self.assertTrue(laser.handle_event({"type": "laser", "action": "stop", "dx": 0, "dy": 0}))
             self.assertFalse(laser._active)
 
+        # Multi-monitor crossing: starts centered on active monitor, moves seamlessly onto secondary monitor
+        with mock.patch.object(laser, "_query_active_monitor_bounds", return_value=(0, 0, 1920, 1080)), \
+             mock.patch.object(laser, "_query_monitor_rects", return_value=[(0, 0, 1920, 1080), (1920, 0, 3840, 1200)]):
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "start", "dx": 0, "dy": 0}))
+            self.assertEqual((laser._x, laser._y), (960, 540))
+            for _ in range(5):
+                self.assertTrue(laser.handle_event({"type": "laser", "action": "move", "dx": 250, "dy": 0}))
+            # 960 + 1250 = 2210 -> cleanly inside Monitor 2
+            self.assertEqual((laser._x, laser._y), (2210, 540))
+            # Going above Monitor 2 top edge clamps to y=0 inside Monitor 2
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "move", "dx": 0, "dy": -250}))
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "move", "dx": 0, "dy": -250}))
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "move", "dx": 0, "dy": -250}))
+            self.assertEqual((laser._x, laser._y), (2210, 0))
+            laser.stop()
+
         coalesced = rim.coalesce_remote_events([
             {"type": "laser", "action": "start", "dx": 0, "dy": 0},
             {"type": "laser", "action": "move", "dx": 10, "dy": -5},

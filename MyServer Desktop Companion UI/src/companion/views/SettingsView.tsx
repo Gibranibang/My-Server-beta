@@ -1,4 +1,4 @@
-import { useId, useState, useEffect } from "react"
+import { useId, useState, useEffect, useRef } from "react"
 import {
   AppWindow,
   Archive,
@@ -181,6 +181,14 @@ export default function SettingsView() {
   })
   const [installingUpdate, setInstallingUpdate] = useState(false)
   const [downloadProgress, setDownloadProgress] = useState("")
+  const [downloadPercent, setDownloadPercent] = useState<number | null>(null)
+  const updateMountedRef = useRef(true)
+  useEffect(() => {
+    updateMountedRef.current = true
+    return () => {
+      updateMountedRef.current = false
+    }
+  }, [])
   const [zipUpdateState, setZipUpdateState] = useState<"idle" | "busy" | "done">("idle")
   const [backupState, setBackupState] = useState<AsyncState>("idle")
   const [restoreState, setRestoreState] = useState<AsyncState>("idle")
@@ -331,12 +339,69 @@ export default function SettingsView() {
     }
   }
 
+  const formatUpdateProgressLabel = (st: {
+    state?: string
+    downloadedBytes?: number
+    totalBytes?: number
+    percent?: number
+    speedBps?: number
+    etaSeconds?: number | null
+  }) => {
+    const state = st.state || "downloading"
+    if (state === "resolving") return isId ? "Menghubungkan CDN GitHub..." : "Connecting to GitHub CDN..."
+    if (state === "verifying" || state === "launching") return isId ? "Memverifikasi & menyiapkan installer..." : "Verifying & launching installer..."
+    const pct = typeof st.percent === "number" ? Math.min(100, Math.max(0, st.percent)) : 0
+    const dlMb = ((st.downloadedBytes || 0) / (1024 * 1024)).toFixed(1)
+    const totMb = st.totalBytes ? (st.totalBytes / (1024 * 1024)).toFixed(1) : ""
+    const speedMb = (st.speedBps || 0) >= 1024 * 1024
+      ? `${((st.speedBps || 0) / (1024 * 1024)).toFixed(1)} MB/s`
+      : (st.speedBps || 0) > 0
+        ? `${Math.round((st.speedBps || 0) / 1024)} KB/s`
+        : ""
+    const parts = [`${Math.round(pct)}%`, totMb ? `${dlMb}/${totMb} MB` : `${dlMb} MB`]
+    if (speedMb) parts.push(speedMb)
+    if (typeof st.etaSeconds === "number" && st.etaSeconds > 0 && st.etaSeconds < 3600) {
+      parts.push(`~${st.etaSeconds}s`)
+    }
+    return parts.join(" · ")
+  }
+
   const handleDownloadAndInstall = async () => {
     if (!updateInfo) return
     setInstallingUpdate(true)
-    setDownloadProgress(isId ? "Mengunduh pembaruan..." : "Downloading update...")
+    setDownloadPercent(0)
+    setDownloadProgress(isId ? "Menyiapkan unduhan cepat..." : "Preparing fast download...")
     try {
-      if (typeof api.downloadAndInstallUpdate === "function") {
+      if (typeof api.startUpdateDownload === "function" && typeof api.getUpdateDownloadStatus === "function") {
+        const startRes = await api.startUpdateDownload(updateInfo.downloadUrl, updateInfo.version)
+        if (!startRes || startRes.success === false) {
+          throw new Error(startRes?.error || (isId ? "Gagal memulai unduhan pembaruan" : "Failed to start update download"))
+        }
+        let st = startRes
+        while (
+          updateMountedRef.current &&
+          st.state &&
+          !["done", "error", "cancelled", "idle"].includes(st.state)
+        ) {
+          if (typeof st.percent === "number") setDownloadPercent(st.percent)
+          setDownloadProgress(formatUpdateProgressLabel(st))
+          await new Promise((resolve) => setTimeout(resolve, 400))
+          if (!updateMountedRef.current) return
+          st = await api.getUpdateDownloadStatus()
+        }
+        if (!updateMountedRef.current) return
+        if (st.state === "done") {
+          setDownloadPercent(100)
+          notify(
+            st.message || (isId ? "Installer pembaruan berhasil diluncurkan!" : "Update installer launched!"),
+            "success"
+          )
+        } else if (st.state === "cancelled") {
+          notify(isId ? "Unduhan pembaruan dibatalkan." : "Update download cancelled.", "neutral")
+        } else {
+          notify(st.error || (isId ? "Gagal mengunduh pembaruan" : "Failed to download update"), "danger")
+        }
+      } else if (typeof api.downloadAndInstallUpdate === "function") {
         const res = await api.downloadAndInstallUpdate(updateInfo.downloadUrl)
         if (res.success) {
           notify(
@@ -354,8 +419,19 @@ export default function SettingsView() {
     } catch (err) {
       notify(errorText(err), "danger")
     } finally {
-      setInstallingUpdate(false)
-      setDownloadProgress("")
+      if (updateMountedRef.current) {
+        setInstallingUpdate(false)
+        setDownloadProgress("")
+        setDownloadPercent(null)
+      }
+    }
+  }
+
+  const handleCancelUpdateDownload = async () => {
+    if (typeof api.cancelUpdateDownload === "function") {
+      try {
+        await api.cancelUpdateDownload()
+      } catch (_) {}
     }
   }
 
@@ -627,6 +703,30 @@ export default function SettingsView() {
                 >
                   {isId ? `Unduh & Pasang v${updateInfo.version}` : `Download & Install v${updateInfo.version}`}
                 </Button>
+                {installingUpdate && (
+                  <div className="flex flex-col gap-1 rounded-control border border-line bg-surface-sunken px-2.5 py-2">
+                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-muted">
+                      <div
+                        className="h-full rounded-full bg-brand transition-[width] duration-200"
+                        style={{ width: `${Math.min(100, Math.max(4, downloadPercent ?? 8))}%` }}
+                      />
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-mono text-nano text-ink-subtle">
+                        {downloadProgress || (isId ? "Menghubungkan..." : "Connecting...")}
+                      </span>
+                      {typeof api.cancelUpdateDownload === "function" && (
+                        <button
+                          type="button"
+                          onClick={handleCancelUpdateDownload}
+                          className="shrink-0 text-nano font-semibold text-danger hover:underline cursor-pointer"
+                        >
+                          {isId ? "Batal" : "Cancel"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
                 <div className="grid grid-cols-2 gap-1.5">
                   <Button
                     size="sm"

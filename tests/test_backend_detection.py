@@ -949,7 +949,7 @@ class TestBackendDetection(unittest.TestCase):
         with open(lib_rs_path, "r", encoding="utf-8") as f:
             lib_src = f.read()
         self.assertIn("download_and_install_update", lib_src)
-        self.assertIn("210000", lib_src)
+        self.assertIn("900000", lib_src)
         self.assertIn("420000", lib_src)
 
     def test_open_file_manager_routes_backend_target_to_backend_url(self):

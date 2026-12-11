@@ -785,6 +785,14 @@ class _Win32InputDriver:
             if dx != 0:
                 self._emit_mouse(data=dx, flags=self.MOUSEEVENTF_HWHEEL)
             return True
+        if ev_type == "zoom":
+            delta = max(-240, min(240, int(ev.get("delta", 0))))
+            if delta == 0:
+                return False
+            self._emit_vk(0x11, up=False)  # VK_CONTROL down
+            self._emit_mouse(data=delta, flags=self.MOUSEEVENTF_WHEEL)
+            self._emit_vk(0x11, up=True)   # VK_CONTROL up
+            return True
         if ev_type == "media":
             act = str(ev.get("action") or "").lower()
             if act in ("present_start", "present_current"):
@@ -1612,6 +1620,12 @@ def coalesce_remote_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 "dx": max(-240, min(240, int(prev.get("dx", 0)) + int(ev.get("dx", 0)))),
                 "dy": max(-240, min(240, int(prev.get("dy", 0)) + int(ev.get("dy", 0)))),
             }
+        elif et == "zoom" and out and str(out[-1].get("type") or "").lower() == "zoom":
+            prev = out[-1]
+            out[-1] = {
+                "type": "zoom",
+                "delta": max(-240, min(240, int(prev.get("delta", 0)) + int(ev.get("delta", 0)))),
+            }
         else:
             out.append(ev)
     return out
@@ -1625,6 +1639,8 @@ _UDP_TYPE_MOVE = 3
 _UDP_TYPE_RELEASE = 4
 _UDP_TYPE_LASER = 5
 _UDP_TYPE_CLICK = 6
+_UDP_TYPE_ZOOM = 7
+_UDP_TYPE_SCROLL = 8
 _UDP_CLICK_BUTTONS = ("left", "right", "middle")
 _UDP_CLICK_ACTIONS = ("click", "down", "up", "dblclick")
 
@@ -1762,6 +1778,23 @@ class _DirectUdpServer:
                 "type": "click",
                 "button": _UDP_CLICK_BUTTONS[btn_idx],
                 "action": _UDP_CLICK_ACTIONS[act_idx],
+            }
+        if pkt_type == _UDP_TYPE_ZOOM:
+            if len(payload) != 2:
+                return None
+            (delta,) = struct.unpack("<h", payload)
+            return pkt_type, seq, {
+                "type": "zoom",
+                "delta": max(-240, min(240, int(delta))),
+            }
+        if pkt_type == _UDP_TYPE_SCROLL:
+            if len(payload) != 4:
+                return None
+            dx, dy = struct.unpack("<hh", payload)
+            return pkt_type, seq, {
+                "type": "scroll",
+                "dx": max(-240, min(240, int(dx))),
+                "dy": max(-240, min(240, int(dy))),
             }
         return None
 

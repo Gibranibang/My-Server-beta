@@ -1,39 +1,94 @@
 # Changelog MyServer Desktop
 
-## [v4.10.1 - Beta] - 2026-12-04
-### Syncthing Controls & Device Pause
-- Restored per-device Pause/Resume controls and status badges in Connected Devices with instant cache sync and persistent `/rest/config/devices/{id}` updates.
-- Added Edit Device modal (name, pause, auto-accept, introducer, compression, send/receive rate limits, custom addresses).
-- Added essential folder options in Edit Folder modal: Ignore Permissions, Watch for Changes (FS Watcher), Ignore Deletes, Rescan Interval, Pull Order, and Minimum Free Disk (%).
-- Added global Bandwidth & Discovery controls (rate limits, Local/Global Discovery, Relaying, NAT Traversal) in Syncthing Technical Settings.
+## [v4.11.24 - Beta] - 2026-12-11
+
+
+## [v4.11.23 - Beta] - 2026-12-11
+
+
+## [v4.11.22 - Beta] - 2026-12-11
+
+
+## [v4.11.21 - Beta] - 2026-12-11
+
+
+## [v4.11.20 - Beta] - 2026-12-11
+
+
+## [v4.11.19 - Beta] - 2026-12-11
+
+
+## [v4.11.18 - Beta] - 2026-12-11
+
+
+## [v4.11.17 - Beta] - 2026-12-10
+
+
+## [v4.11.16 - Beta] - 2026-12-10
+
+
+## [v4.11.15 - Beta] - 2026-12-10
+
+
+## [v4.11.14 - Beta] - 2026-12-09
+
+
+## [v4.11.13 - Beta] - 2026-12-09
+
+
+## [v4.11.12 - Beta] - 2026-12-09
+
+
+## [v4.11.11 - Beta] - 2026-10-30
+
+
+## [v4.11.10 - Beta] - 2026-10-30
+
+
+## [v4.11.9 - Beta] - 2026-10-30
+
+
+## [v4.11.8 - Beta] - 2026-10-30
+
+
+## [v4.11.7 - Beta] - 2026-10-30
+
+
+## [v4.11.6 - Beta] - 2026-10-30
+
+
+## [v4.11.5 - Beta] - 2026-10-30
+
+
+## [v4.11.4 - Beta] - 2026-10-30
+
+
+## [v4.11.3 - Beta] - 2026-10-30
+
+
+## [v4.11.2 - Beta] - 2026-10-30
+
+
+## [v4.11.1 - Beta] - 2026-10-30
+
+
+## [v4.10.1 - beta] - 2026-12-04
+
 
 ## [v4.10.0 - Beta] - 2026-12-04
-- Pemisahan Jalur OTA & Toggle Beta: Desktop mendukung kanal Stable (`Gibranibang/My-Server-Stable`) dan Beta (`Gibranibang/My-Server-beta`), sedangkan OTA Backend diarahkan ke repo mandiri `Gibranibang/My-Server-Backend` (bundled Backend v2.5.0).
-- Perbaikan Backup & Restore `.zip` serta relokasi Data & Pemeliharaan ke Settings dengan rollback otomatis.
-- Perombakan Syncthing Essentials 80/20 (tab Lokal/Server, default `autoAcceptFolders` nonaktif, pending folders path picker, versioning, `.stignore`, QR Device ID) dan pemisahan pengaturan teknis ke tombol `(...)` kartu Backup.
-- Penyatuan identitas perangkat multi-channel (`X-MyServer-Device-Id`, `known_ips`, rich heartbeat) dan SSE handoff (`desktop_open_explorer`, `device_revoked`, `acl_changed`).
+
 
 ## [v4.9.6 - Beta] - 2026-11-27
 
-- Perbaikan Target Klik File Manager -> Backend File Manager (`myserver_core_service.py`): Memperbaiki `/api/open_file_manager` agar ketika Options diatur ke **Backend File Manager**, klik kartu File Manager membuka URL Backend alih-alih Windows File Explorer.
-- Connected Devices Deduplication & Mobile Gallery UI (Bundled Backend v2.2.8): Menyatukan & membersihkan entri Connected Devices duplikat/usang berdasarkan pasangan `(ip_address, user_id)` pada [database.py](app/database.py), [devices.py](app/routers/devices.py), dan [dashboard_service.py](app/services/dashboard_service.py), serta memperbaiki scrollable chip container pada modal pemilihan banyak folder Gallery dan auto-layout grid filter toolbar + dropdown `All folders` di mode mobile (`explorer.html`).
 
 ## [v4.9.5 - Beta] - 2026-11-27
 
-- Gallery Tanggal Asli & Ekspansi Format Media (Bundled Backend v2.2.7): Membaca EXIF `DateTimeOriginal` foto (termasuk HEIC/HEIF via `pillow-heif`) dan `creation_time` video (MP4 `mvhd`/ffprobe) dengan cache SQLite `media_metadata` + `dos filetimes = yes` Samba, serta memperluas format foto, video, dan audio.
-- Pembersihan UX Menu Options & Pintasan Baru (`SettingsView.tsx`, `Companion.tsx`, `myserver_core_service.py`): Menghapus duplikasi checkbox auto-update & theme, menyatukan tombol Check/Download update, menambahkan pemilih target Dashboard kiri atas (`ZimaOS` / `Backend`), opsi ke-3 `Backend File Manager`, memperbaiki overflow tombol Log, serta menambahkan animasi accordion mulus.
-- Perbaikan Spam Notifikasi Startup (`store.tsx`): Mencegah notifikasi Syncthing 100% dan transisi koneksi saat baru membuka aplikasi atau menyalakan laptop berulang kali hingga penuh.
 
 ## [v4.9.4 - Beta] - 2026-11-27
 
-- Registrasi & Heartbeat Perangkat Desktop ke Backend (`myserver_core_service.py`): Desktop otomatis mendaftarkan hostname, IP LAN, dan MAC ke `/api/v1/devices/register` dan `/heartbeat` setiap 60 detik sehingga muncul real-time di modal Connected Devices Admin.
-- Bundled Backend v2.2.6: Mencatat klien `/api/v1/auth/verify` serta klien aktif `smbd` (`smbstatus`), dan memperbaiki tinggi baris widget Disks (`flex-shrink: 0`) agar tetap dapat di-scroll vertikal tanpa terhimpit.
 
 ## [v4.9.3 - Beta] - 2026-11-26
 
-- Perbaikan SMB Backend Auto-Connect Saat Startup (`myserver_core_service.py`): Melewati cooldown kegagalan saat retry `startup_auto`, fallback otomatis ke host SMB aktif yang terjangkau, self-heal mode SMB Backend 1x, dan pemulihan tertunda setelah EasyTier aktif.
-- Preservasi Sesi Akun SMB Backend Saat Switch Server (`myserver_core_service.py`, `FilesView.tsx`): Membersihkan pool HTTP keep-alive & cache URL/JWT Backend pada pergantian server/rute/profil, melewati probe live saat transisi `switch_server`, serta sinkronisasi ulang `getFileManagerSource()` saat `activeServerId` berubah.
-- Perbaikan Progress Per-File & Auto-Clear HTTP Clipboard (`http_transfer_manager.py`): Memperbarui `bytes_done`, `bytes_total`, dan status per-item secara real-time untuk upload/download serta membersihkan HTTP Clipboard otomatis ketika transfer selesai.
 
 ## [v4.9.2 - Beta] - 2026-11-25
 

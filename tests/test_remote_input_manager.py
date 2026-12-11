@@ -271,6 +271,10 @@ class TestRemoteInputManager(unittest.TestCase):
         self.assertEqual(udp.decode_packet(pkt_cr), (rim._UDP_TYPE_CLICK, 9, {"type": "click", "button": "right", "action": "click"}))
         pkt_bad_clk = _sign(rim._UDP_TYPE_CLICK, 10, struct.pack("<BB", 5, 1))
         self.assertIsNone(udp.decode_packet(pkt_bad_clk))
+        pkt_zm = _sign(rim._UDP_TYPE_ZOOM, 11, struct.pack("<h", 90))
+        self.assertEqual(udp.decode_packet(pkt_zm), (rim._UDP_TYPE_ZOOM, 11, {"type": "zoom", "delta": 90}))
+        pkt_sc = _sign(rim._UDP_TYPE_SCROLL, 12, struct.pack("<hh", -12, 48))
+        self.assertEqual(udp.decode_packet(pkt_sc), (rim._UDP_TYPE_SCROLL, 12, {"type": "scroll", "dx": -12, "dy": 48}))
 
     def test_presentation_foreground_actions_and_laser_overlay(self):
         drv = rim._Win32InputDriver()

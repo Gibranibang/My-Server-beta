@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.24",
+        "channel": "Beta",
+        "date": "2026-12-11",
+        "highlights": [
+            "Dukungan Pinch In/Out (Ctrl+Wheel) & Scroll 2-jari ultra-mulus berbasis Direct UDP + WebSocket Relay di Touchpad Remote Control.",
+            "Peningkatan antarmuka Remote Control (mode Portrait & Floating Editor Xbox) serta dukungan kustomisasi tambah/hapus tombol Xbox dan widget RS/LS Touch Stick Area."
+        ]
+    },
+    {
         "version": "4.11.23",
         "channel": "Beta",
         "date": "2026-12-11",

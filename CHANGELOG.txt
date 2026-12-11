@@ -1,41 +1,151 @@
 ===================================================
-[v4.10.1 - Beta] - 2026-12-04
-- Restored per-device Pause/Resume controls and Edit Device modal in Syncthing Desktop.
-- Added Ignore Permissions, FS Watcher, Ignore Deletes, Rescan Interval, Pull Order, Min Free Disk (%), and Global Bandwidth & Discovery controls.
+[v4.11.24 - Beta] - 2026-12-11
+Catatan:
+===================================================
 
+===================================================
+[v4.11.23 - Beta] - 2026-12-11
+Catatan:
+===================================================
+
+===================================================
+[v4.11.22 - Beta] - 2026-12-11
+Catatan:
+===================================================
+
+===================================================
+[v4.11.21 - Beta] - 2026-12-11
+Catatan:
+===================================================
+
+===================================================
+[v4.11.20 - Beta] - 2026-12-11
+Catatan:
+===================================================
+
+===================================================
+[v4.11.19 - Beta] - 2026-12-11
+Catatan:
+===================================================
+
+===================================================
+[v4.11.18 - Beta] - 2026-12-11
+Catatan:
+===================================================
+
+===================================================
+[v4.11.17 - Beta] - 2026-12-10
+Catatan:
+===================================================
+
+===================================================
+[v4.11.16 - Beta] - 2026-12-10
+Catatan:
+===================================================
+
+===================================================
+[v4.11.15 - Beta] - 2026-12-10
+Catatan:
+===================================================
+
+===================================================
+[v4.11.14 - Beta] - 2026-12-09
+Catatan:
+===================================================
+
+===================================================
+[v4.11.13 - Beta] - 2026-12-09
+Catatan:
+===================================================
+
+===================================================
+[v4.11.12 - Beta] - 2026-12-09
+Catatan:
+===================================================
+
+===================================================
+[v4.11.11 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.10 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.9 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.8 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.7 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.6 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.5 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.4 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.3 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.2 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.11.1 - Beta] - 2026-10-30
+Catatan:
+===================================================
+
+===================================================
+[v4.10.1 - beta] - 2026-12-04
+Catatan:
+===================================================
+
+===================================================
 [v4.10.0 - Beta] - 2026-12-04
-- Pemisahan Jalur OTA & Toggle Beta (Stable: My-Server-Stable, Beta: My-Server-beta, Backend: My-Server-Backend v2.5.0).
-- Perbaikan Backup & Restore Konfigurasi (.zip) + relokasi Data & Pemeliharaan ke Settings.
-- Syncthing Essentials 80/20 (tab Lokal/Server, default autoAcceptFolders nonaktif, pending folders, versioning, .stignore, QR Device ID) & split pengaturan teknis ke tombol (...) kartu Backup.
-- Penyatuan identitas perangkat multi-channel & SSE handoff (Open in Windows Explorer, device_revoked, acl_changed).
+Catatan:
+===================================================
 
+===================================================
 [v4.9.6 - Beta] - 2026-11-27
 Catatan:
-1. Perbaikan Klik Kartu File Manager -> Backend File Manager (`myserver_core_service.py`): Memastikan opsi Backend File Manager membuka UI Backend, bukan Windows File Explorer.
-2. Deduplikasi Connected Devices & Perbaikan UI Mobile Gallery (Backend v2.2.8): Mencocokkan devices lama/ganda berdasarkan IP & owner, serta memperbaiki auto-layout chip pemilih folder Gallery dan panjang dropdown All folders di layar mobile.
 ===================================================
 
 ===================================================
 [v4.9.5 - Beta] - 2026-11-27
 Catatan:
-1. Gallery Tanggal Asli & Ekspansi Format Media (Bundled Backend v2.2.7): Ekstraksi EXIF DateTimeOriginal & video creation_time dengan cache SQLite media_metadata, Samba dos filetimes = yes, dukungan HEIC/HEIF, serta format foto/video/audio tambahan.
-2. Pembersihan UX Options, Pintasan Dashboard & File Manager: Penyatuan tombol update, penghapusan duplikasi kontrol, opsi target Dashboard (ZimaOS/Backend) & Backend File Manager, perbaikan layout tombol Log, dan animasi accordion mulus.
-3. Anti-Spam Notifikasi Startup: Mencegah notifikasi Syncthing 100% berulang saat boot atau baru membuka MyServer Desktop.
 ===================================================
 
 ===================================================
 [v4.9.4 - Beta] - 2026-11-27
 Catatan:
-1. Registrasi & Heartbeat Perangkat Desktop ke Backend (`myserver_core_service.py`): Desktop otomatis mendaftarkan hostname, IP LAN, dan MAC ke `/api/v1/devices/register` dan `/heartbeat` setiap 60 detik.
-2. Bundled Backend v2.2.6: Mencatat klien `/api/v1/auth/verify` serta klien aktif `smbd` (`smbstatus`), dan memperbaiki tinggi baris widget Disks (`flex-shrink: 0`) agar tetap dapat di-scroll vertikal tanpa terhimpit.
 ===================================================
 
 ===================================================
 [v4.9.3 - Beta] - 2026-11-26
 Catatan:
-1. Perbaikan SMB Backend Auto-Connect Saat Startup (`myserver_core_service.py`): Melewati cooldown kegagalan saat retry `startup_auto`, fallback otomatis ke host SMB aktif yang terjangkau, self-heal mode SMB Backend 1x, dan pemulihan tertunda setelah EasyTier aktif.
-2. Preservasi Sesi Akun SMB Backend Saat Switch Server (`myserver_core_service.py`, `FilesView.tsx`): Membersihkan pool HTTP keep-alive & cache URL/JWT Backend pada pergantian server/rute/profil, melewati probe live saat transisi `switch_server`, serta sinkronisasi ulang `getFileManagerSource()` saat `activeServerId` berubah.
-3. Perbaikan Progress Per-File & Auto-Clear HTTP Clipboard (`http_transfer_manager.py`): Memperbarui `bytes_done`, `bytes_total`, dan status per-item secara real-time untuk upload/download serta membersihkan HTTP Clipboard otomatis ketika transfer selesai.
 ===================================================
 
 ===================================================

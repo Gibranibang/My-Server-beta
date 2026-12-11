@@ -19,7 +19,11 @@ import urllib.request
 import uuid
 
 _STOP_EVENT = threading.Event()
+_RECONNECT_WAKE = threading.Event()
+_POLL_WAKE = threading.Event()
 _SSE_CONNECTED = threading.Event()
+_ACTIVE_SSE_RESP_LOCK = threading.Lock()
+_ACTIVE_SSE_RESP = None
 _START_LOCK = threading.Lock()
 _EVENT_LOCK = threading.Lock()
 
@@ -38,6 +42,23 @@ _LAST_REMOTE_WRITE_TS = 0.0
 _WORKER_START_TS = int(time.time())
 _CACHED_DEVICE_ID = None
 _ACTIVE_SESSION_SCOPE = ("", "", "")
+
+
+def notify_connection_changed() -> None:
+    """Reset clipboard cursor and break active SSE/poll waits immediately on account or server switch."""
+    global _LAST_CLIP_ID, _ACTIVE_SESSION_SCOPE
+    with _EVENT_LOCK:
+        _LAST_CLIP_ID = None
+        _ACTIVE_SESSION_SCOPE = ("", "", "")
+    _RECONNECT_WAKE.set()
+    _POLL_WAKE.set()
+    with _ACTIVE_SSE_RESP_LOCK:
+        resp = _ACTIVE_SSE_RESP
+    if resp is not None and hasattr(resp, "close"):
+        try:
+            resp.close()
+        except Exception:
+            pass
 
 
 def _ensure_session_scope(conn: dict) -> tuple:
@@ -588,7 +609,8 @@ def _extract_clip_item(payload):
 def _poll_latest_loop(get_connection_fn):
     while not _STOP_EVENT.is_set():
         wait_s = 20.0 if _SSE_CONNECTED.is_set() else 5.0
-        _STOP_EVENT.wait(wait_s)
+        _POLL_WAKE.wait(wait_s)
+        _POLL_WAKE.clear()
         if _STOP_EVENT.is_set():
             break
         try:
@@ -616,19 +638,21 @@ def _poll_latest_loop(get_connection_fn):
 
 
 def _sse_loop(get_connection_fn):
+    global _ACTIVE_SSE_RESP
     backoff = 4.0
     while not _STOP_EVENT.is_set():
+        _RECONNECT_WAKE.clear()
         try:
             conn = get_connection_fn() or {}
             scope = _ensure_session_scope(conn)
             if not conn.get("receive_text", True) and not conn.get("receive_image", True):
                 _SSE_CONNECTED.clear()
-                _STOP_EVENT.wait(8.0)
+                _RECONNECT_WAKE.wait(8.0)
                 continue
             backend_url, token, active_user = scope
             if not backend_url or not token:
                 _SSE_CONNECTED.clear()
-                _STOP_EVENT.wait(5.0)
+                _RECONNECT_WAKE.wait(5.0)
                 continue
 
             req = urllib.request.Request(
@@ -639,11 +663,13 @@ def _sse_loop(get_connection_fn):
                 },
             )
             with urllib.request.urlopen(req, timeout=45) as resp:
+                with _ACTIVE_SSE_RESP_LOCK:
+                    _ACTIVE_SSE_RESP = resp
                 _SSE_CONNECTED.set()
                 backoff = 4.0
                 event_type = ""
                 for raw_line in resp:
-                    if _STOP_EVENT.is_set():
+                    if _STOP_EVENT.is_set() or _RECONNECT_WAKE.is_set():
                         break
                     cur_conn = get_connection_fn() or conn
                     cur_scope = (
@@ -653,6 +679,7 @@ def _sse_loop(get_connection_fn):
                     )
                     if cur_scope != scope:
                         _ensure_session_scope(cur_conn)
+                        _RECONNECT_WAKE.set()
                         break
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if line.startswith("event:"):
@@ -670,9 +697,14 @@ def _sse_loop(get_connection_fn):
                         event_type = ""
         except Exception:
             _SSE_CONNECTED.clear()
-            _STOP_EVENT.wait(backoff)
-            backoff = min(backoff * 2.0, 30.0)
+            if _RECONNECT_WAKE.is_set():
+                backoff = 4.0
+            else:
+                _RECONNECT_WAKE.wait(backoff)
+                backoff = min(backoff * 2.0, 30.0)
         finally:
+            with _ACTIVE_SSE_RESP_LOCK:
+                _ACTIVE_SSE_RESP = None
             _SSE_CONNECTED.clear()
 
 
@@ -777,4 +809,13 @@ def start_clipboard_sync_worker(get_connection_fn) -> None:
 
 def stop_clipboard_sync_worker() -> None:
     _STOP_EVENT.set()
+    _RECONNECT_WAKE.set()
+    _POLL_WAKE.set()
     _SSE_CONNECTED.clear()
+    with _ACTIVE_SSE_RESP_LOCK:
+        resp = _ACTIVE_SSE_RESP
+    if resp is not None and hasattr(resp, "close"):
+        try:
+            resp.close()
+        except Exception:
+            pass

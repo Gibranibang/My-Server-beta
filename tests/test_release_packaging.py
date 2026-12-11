@@ -249,10 +249,11 @@ class TestReleasePackaging(unittest.TestCase):
 
     def test_installer_iss_bundles_zerotier_msi_and_keeps_version_4_6_1(self):
         import build_installer_package
+        import myserver_core_service as core
 
-        self.assertEqual(build_installer_package.VERSION, "4.11.16")
+        self.assertEqual(build_installer_package.VERSION, core.APP_VERSION_NUMBER)
         iss_text = _read_text(os.path.join(BETA_DIR, "installer.iss"))
-        self.assertIn('#define MyAppVersion "4.11.16"', iss_text)
+        self.assertIn(f'#define MyAppVersion "{core.APP_VERSION_NUMBER}"', iss_text)
         self.assertIn(
             r'Source: "dist\staging_payload\resources\deps\zerotier\ZeroTier One.msi"; DestDir: "{app}\resources\deps\zerotier"; Flags: ignoreversion',
             iss_text,

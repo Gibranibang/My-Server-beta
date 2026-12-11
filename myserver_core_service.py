@@ -418,7 +418,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.18"
+APP_VERSION_NUMBER = "4.11.19"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -3409,69 +3409,38 @@ def run_app_window(url, title=None, width=1150, height=750, target_server_id=Non
 
 
             srv_id = srv.get("id", "srv_default")
-
-
-
             act_p = srv.get("active_profile", "Admin")
-
-
+            smb_cfg_w = config_manager.get_server_smb_source_config(srv) if hasattr(config_manager, "get_server_smb_source_config") else {}
+            smb_src_w = str((smb_cfg_w or {}).get("source") or srv.get("smb_source") or "zimaos").strip().lower()
+            is_backend_fm = False
+            try:
+                b_cands_w = _get_backend_url_candidates(cfg, srv=srv) or []
+                clean_origin_w = f"{urllib.parse.urlparse(clean_u).scheme.lower()}://{urllib.parse.urlparse(clean_u).netloc.lower()}"
+                is_backend_fm = any(
+                    f"{urllib.parse.urlparse(c).scheme.lower()}://{urllib.parse.urlparse(c).netloc.lower()}" == clean_origin_w
+                    for c in b_cands_w
+                )
+            except Exception:
+                is_backend_fm = False
 
             creds = config_manager.get_server_credentials(srv, act_p)
-
-
-
             u_name = creds.get("username", "")
-
-
-
             p_pass = creds.get("password", "")
-
-
-
-
-
-
-
             base_dir = config_manager.get_base_dir()
-
-
-
+            profile_folder = (
+                f"_backend_{_sanitize_profile_folder_name(smb_cfg_w.get('username') or 'default')}"
+                if (is_backend_fm and smb_src_w == "backend")
+                else _sanitize_profile_folder_name(act_p)
+            )
             profile_dir = os.path.abspath(
-
-
-
                 os.path.join(
-
-
-
                     base_dir,
-
-
-
                     "data",
-
-
-
                     "servers",
-
-
-
                     _sanitize_profile_folder_name(srv_id),
-
-
-
                     "profiles",
-
-
-
-                    _sanitize_profile_folder_name(act_p),
-
-
-
+                    profile_folder,
                 )
-
-
-
             )
 
 
@@ -3645,33 +3614,33 @@ def run_app_window(url, title=None, width=1150, height=750, target_server_id=Non
 
 
         def on_sub_loaded():
-
             try:
-
                 if is_dashboard:
-
                     cur_cfg = config_manager.load_or_create_config()
-
                     cur_s = config_manager.get_active_server(cur_cfg)
-
                     cur_p = cur_s.get("active_profile", "Admin") if cur_s else "Admin"
-
                     saved_creds = config_manager.get_server_credentials(cur_s, cur_p) if cur_s else {}
-
                     cur_u = saved_creds.get("username", u_name)
-
                     cur_pw = saved_creds.get("password", p_pass)
-
                     autologin_js = generate_autologin_js(cur_u, cur_pw, access_token=jwt_token, refresh_token=jwt_refresh)
-
                     sub_win.evaluate_js(SHORTCUT_JS + "\n" + autologin_js)
-
+                elif is_backend_fm:
+                    b_tok = _resolve_backend_bearer_token_for_url(f"{clean_u.rstrip('/')}/api/v1/auth/me", force_refresh=False) or ""
+                    dev_id_w = str(_get_desktop_device_identity().get("device_id") or "")
+                    inject_js = (
+                        "(function(){try{"
+                        f"const did={json.dumps(dev_id_w)};"
+                        "if(did)localStorage.setItem('myserver_desktop_device_id',did);"
+                        f"const bt={json.dumps(b_tok)};"
+                        "if(bt&&localStorage.getItem('myserver_auth_token')!==bt){"
+                        "localStorage.setItem('myserver_auth_token',bt);location.reload();"
+                        "}"
+                        "}catch(e){}})();"
+                    )
+                    sub_win.evaluate_js(SHORTCUT_JS + "\n" + inject_js)
                 else:
-
                     sub_win.evaluate_js(SHORTCUT_JS)
-
             except Exception:
-
                 pass
 
 
@@ -5125,13 +5094,39 @@ def _resolve_backend_bearer_token_for_url(url, force_refresh=False):
         srv_id = srv.get("id")
         req_path = parsed.path or ""
         smb_cfg = config_manager.get_server_smb_source_config(srv) if hasattr(config_manager, "get_server_smb_source_config") else {}
+        smb_source = str((smb_cfg or {}).get("source") or srv.get("smb_source") or "zimaos").strip().lower()
+        if smb_source not in ("zimaos", "backend"):
+            smb_source = "zimaos"
         smb_role = str((smb_cfg or {}).get("role") or "").strip().lower()
         prefer_admin_creds = req_path.startswith("/api/v1/vms") and smb_role not in ("admin", "root")
-        stored_tok = "" if prefer_admin_creds else str((smb_cfg or {}).get("access_token") or "").strip()
+
+        if prefer_admin_creds:
+            stored_tok = ""
+            uname = ""
+            pwd = ""
+        elif smb_source == "backend":
+            stored_tok = str((smb_cfg or {}).get("access_token") or "").strip()
+            uname = str((smb_cfg or {}).get("username") or "").strip()
+            pwd = str((smb_cfg or {}).get("password") or "")
+        else:
+            # CR-02: Mode ZimaOS selalu mengabaikan sisa backend_smb_auth
+            stored_tok = ""
+            uname = ""
+            pwd = ""
+
         if stored_tok and not force_refresh:
             return stored_tok
 
-        cache_key = (str(srv_id), base_url, "admin" if prefer_admin_creds else "default")
+        if (prefer_admin_creds or smb_source == "zimaos") and (not uname or not pwd) and hasattr(config_manager, "get_server_credentials"):
+            creds_dict = config_manager.get_server_credentials(srv)
+            if isinstance(creds_dict, dict):
+                uname = str(creds_dict.get("username") or "").strip()
+                pwd = str(creds_dict.get("password") or "")
+        if not uname or not pwd:
+            return ""
+
+        cache_scope = "admin" if prefer_admin_creds else smb_source
+        cache_key = (str(srv_id), base_url, cache_scope, uname.lower())
         now_m = time.monotonic()
         with _BACKEND_JWT_CACHE_LOCK:
             cached = _BACKEND_JWT_CACHE.get(cache_key)
@@ -5141,22 +5136,12 @@ def _resolve_backend_bearer_token_for_url(url, force_refresh=False):
                 if float(cached.get("fail_until") or 0.0) > now_m:
                     return ""
 
-        uname = "" if prefer_admin_creds else str((smb_cfg or {}).get("username") or "").strip()
-        pwd = "" if prefer_admin_creds else str((smb_cfg or {}).get("password") or "")
-        if (not uname or not pwd) and hasattr(config_manager, "get_server_credentials"):
-            creds_dict = config_manager.get_server_credentials(srv)
-            if isinstance(creds_dict, dict):
-                uname = str(creds_dict.get("username") or "").strip()
-                pwd = str(creds_dict.get("password") or "")
-        if not uname or not pwd:
-            return ""
-
         v_status, v_data = _verify_backend_account(base_url, uname, pwd)
         if v_status == 200 and isinstance(v_data, dict) and v_data.get("access_token"):
             fresh_tok = str(v_data.get("access_token") or "").strip()
             with _BACKEND_JWT_CACHE_LOCK:
                 _BACKEND_JWT_CACHE[cache_key] = {"token": fresh_tok, "fail_until": 0.0}
-            if not prefer_admin_creds and smb_cfg.get("hasCredentials"):
+            if not prefer_admin_creds and smb_source == "backend" and smb_cfg.get("hasCredentials"):
                 try:
                     _persist_refreshed_backend_token(srv_id, fresh_tok, v_data)
                 except Exception:
@@ -16527,6 +16512,161 @@ def _get_desktop_device_identity():
     }
 
 
+_PRESENCE_WAKE_EVENT = threading.Event()
+_PRESENCE_RESET_LOCK = threading.Lock()
+_PRESENCE_RESET_GEN = 0
+_SSE_ACTIVE_RESP_LOCK = threading.Lock()
+_SSE_ACTIVE_RESP = None
+_SSE_CONNECTED_META = {}
+
+
+def _get_local_backend_auth_snapshot(cfg=None, srv=None, target_server_id=None):
+    """Membaca konteks akun Backend aktif secara lokal tanpa I/O jaringan (CR-02 strict isolation)."""
+    try:
+        c = cfg if isinstance(cfg, dict) else (config_manager.load_or_create_config() if config_manager else {})
+        s = srv if isinstance(srv, dict) else (_select_target_server(c, target_server_id=target_server_id) if c else None)
+        if not isinstance(s, dict):
+            return {"server_id": "", "backend_url": "", "smb_source": "zimaos", "username": "", "token": "", "device_id": ""}
+        srv_id = str(s.get("id") or "")
+        b_url = str(_get_active_server_backend_url(c, target_server_id=srv_id) or "").strip().rstrip("/")
+        smb_cfg = (
+            config_manager.get_server_smb_source_config(s)
+            if (config_manager and hasattr(config_manager, "get_server_smb_source_config"))
+            else {}
+        )
+        smb_source = str((smb_cfg or {}).get("source") or s.get("smb_source") or "zimaos").strip().lower()
+        if smb_source not in ("zimaos", "backend"):
+            smb_source = "zimaos"
+        tok = ""
+        uname = ""
+        if smb_source == "backend":
+            uname = str((smb_cfg or {}).get("username") or "").strip().lower()
+            tok = str((smb_cfg or {}).get("access_token") or "").strip()
+        else:
+            creds = (
+                config_manager.get_server_credentials(s)
+                if (config_manager and hasattr(config_manager, "get_server_credentials"))
+                else {}
+            )
+            uname = str((creds or {}).get("username") or "").strip().lower()
+            if b_url and uname:
+                with _BACKEND_JWT_CACHE_LOCK:
+                    c_ent = _BACKEND_JWT_CACHE.get((srv_id, b_url, "zimaos", uname))
+                    if isinstance(c_ent, dict) and c_ent.get("token"):
+                        tok = str(c_ent["token"]).strip()
+        dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
+        return {
+            "server_id": srv_id,
+            "backend_url": b_url,
+            "smb_source": smb_source,
+            "username": uname,
+            "token": tok,
+            "device_id": dev_id,
+        }
+    except Exception:
+        return {"server_id": "", "backend_url": "", "smb_source": "zimaos", "username": "", "token": "", "device_id": ""}
+
+
+def _signal_sse_reconnect():
+    """Memicu reconnect instan pada listener SSE dengan menutup stream aktif secara aman."""
+    _SSE_CONFIG_RECONNECT_NEEDED.set()
+    with _SSE_ACTIVE_RESP_LOCK:
+        resp = _SSE_ACTIVE_RESP
+    if resp is not None and hasattr(resp, "close"):
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+
+def _disconnect_backend_realtime_session(backend_url, token, device_id=""):
+    """Memberitahu Backend secara eksplisit agar sesi SSE & Remote WebSocket akun lama ditutup instan."""
+    b_url = str(backend_url or "").strip().rstrip("/")
+    tok = str(token or "").strip()
+    if not b_url or not tok:
+        return
+
+    def _run():
+        try:
+            headers = {
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+                "User-Agent": f"MyServer-Core/{APP_VERSION_NUMBER}",
+            }
+            if device_id:
+                headers["X-MyServer-Device-Id"] = str(device_id).strip()
+            req = urllib.request.Request(
+                f"{b_url}/api/v1/events/disconnect",
+                data=b"{}",
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=2.0):
+                pass
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True, name="backend-sse-disconnect").start()
+
+
+def _notify_ecosystem_context_changed(reason="account_switch", prev_snapshot=None, reset_presence=True):
+    """Menyinkronkan seluruh subsistem ekosistem (SSE, Presence, Clipboard, Remote, Cache) saat akun/server berubah."""
+    global _PRESENCE_RESET_GEN
+    targets = []
+    if isinstance(prev_snapshot, dict):
+        prev_url = str(prev_snapshot.get("backend_url") or "").strip().rstrip("/")
+        prev_tok = str(prev_snapshot.get("token") or "").strip()
+        prev_dev = str(prev_snapshot.get("device_id") or "").strip()
+        if prev_url and prev_tok:
+            targets.append((prev_url, prev_tok, prev_dev))
+    with _SSE_ACTIVE_RESP_LOCK:
+        meta = dict(_SSE_CONNECTED_META) if isinstance(_SSE_CONNECTED_META, dict) else {}
+    m_url = str(meta.get("url") or "").strip().rstrip("/")
+    m_tok = str(meta.get("token") or "").strip()
+    m_dev = str(meta.get("device_id") or "").strip()
+    if m_url and m_tok and (m_url, m_tok, m_dev) not in targets:
+        targets.append((m_url, m_tok, m_dev))
+    for d_url, d_tok, d_dev in targets:
+        _disconnect_backend_realtime_session(d_url, d_tok, d_dev)
+
+    with _BACKEND_JWT_CACHE_LOCK:
+        _BACKEND_JWT_CACHE.clear()
+    try:
+        _backend_url_cache.clear()
+    except Exception:
+        pass
+    try:
+        _clear_backend_http_pool()
+    except Exception:
+        pass
+    try:
+        with _PENDING_CROSS_OPEN_LOCK:
+            _PENDING_CROSS_OPEN_QUEUE.clear()
+    except Exception:
+        pass
+
+    _signal_sse_reconnect()
+
+    if reset_presence:
+        with _PRESENCE_RESET_LOCK:
+            _PRESENCE_RESET_GEN += 1
+        _PRESENCE_WAKE_EVENT.set()
+
+    try:
+        import clipboard_sync_manager
+        if hasattr(clipboard_sync_manager, "notify_connection_changed"):
+            clipboard_sync_manager.notify_connection_changed()
+    except Exception:
+        pass
+
+    try:
+        import remote_input_manager
+        if hasattr(remote_input_manager, "notify_connection_changed"):
+            remote_input_manager.notify_connection_changed()
+    except Exception:
+        pass
+
+
 def _sync_desktop_device_presence_once(registered_keys):
     """Mendaftarkan / mengirim heartbeat perangkat Desktop ke setiap server yang memiliki akun terautentikasi."""
     if not config_manager:
@@ -16550,11 +16690,36 @@ def _sync_desktop_device_presence_once(registered_keys):
             continue
         try:
             smb_cfg = config_manager.get_server_smb_source_config(srv)
-            uname = str((smb_cfg or {}).get("username") or "").strip().lower()
-            has_auth = bool(
-                (smb_cfg or {}).get("access_token")
-                or ((smb_cfg or {}).get("hasCredentials") and uname and (smb_cfg or {}).get("password"))
-            )
+            smb_source = str((smb_cfg or {}).get("source") or srv.get("smb_source") or "zimaos").strip().lower()
+            if smb_source not in ("zimaos", "backend"):
+                smb_source = "zimaos"
+
+            if smb_source == "backend":
+                eff_cfg = dict(smb_cfg or {})
+                uname = str(eff_cfg.get("username") or "").strip().lower()
+                has_auth = bool(
+                    eff_cfg.get("access_token")
+                    or (eff_cfg.get("hasCredentials") and uname and eff_cfg.get("password"))
+                )
+            else:
+                creds = (
+                    config_manager.get_server_credentials(srv)
+                    if hasattr(config_manager, "get_server_credentials")
+                    else {}
+                )
+                uname = str((creds or {}).get("username") or "").strip().lower()
+                pwd = str((creds or {}).get("password") or "")
+                if not uname or not pwd:
+                    continue
+                eff_cfg = {
+                    "source": "zimaos",
+                    "username": uname,
+                    "password": pwd,
+                    "access_token": "",
+                    "hasCredentials": True,
+                }
+                has_auth = True
+
             if not has_auth:
                 continue
             backend_url = _get_active_server_backend_url(cfg, target_server_id=srv_id)
@@ -16577,19 +16742,28 @@ def _sync_desktop_device_presence_once(registered_keys):
             elif b_low.startswith("https://"):
                 active_route = "Remote"
 
-            reg_key = (srv_id, uname)
+            reg_key = (srv_id, smb_source, uname)
             if reg_key not in registered_keys:
                 reg_payload = dict(ident)
+                reg_payload["username"] = uname
                 reg_payload["smb_drive"] = smb_drive
                 reg_payload["route"] = active_route
-                code, _, _ = _backend_authenticated_request(
-                    backend_url,
-                    "/api/v1/devices/register",
-                    smb_cfg,
-                    srv_id,
-                    method="POST",
-                    json_body=reg_payload,
-                )
+                if smb_source == "backend":
+                    code, _, _ = _backend_authenticated_request(
+                        backend_url,
+                        "/api/v1/devices/register",
+                        eff_cfg,
+                        srv_id,
+                        method="POST",
+                        json_body=reg_payload,
+                    )
+                else:
+                    ok_r, _, code = _backend_http_request(
+                        f"{backend_url.rstrip('/')}/api/v1/devices/register",
+                        method="POST",
+                        json_body=reg_payload,
+                        headers={"X-MyServer-Device-Id": ident["device_id"]},
+                    )
                 if code == 200:
                     registered_keys.add(reg_key)
             else:
@@ -16602,15 +16776,23 @@ def _sync_desktop_device_presence_once(registered_keys):
                     "smb_drive": smb_drive,
                     "route": active_route,
                 }
-                code, _, _ = _backend_authenticated_request(
-                    backend_url,
-                    "/api/v1/devices/heartbeat",
-                    smb_cfg,
-                    srv_id,
-                    method="POST",
-                    json_body=hb_payload,
-                )
-                if code == 404:
+                if smb_source == "backend":
+                    code, _, _ = _backend_authenticated_request(
+                        backend_url,
+                        "/api/v1/devices/heartbeat",
+                        eff_cfg,
+                        srv_id,
+                        method="POST",
+                        json_body=hb_payload,
+                    )
+                else:
+                    _, _, code = _backend_http_request(
+                        f"{backend_url.rstrip('/')}/api/v1/devices/heartbeat",
+                        method="POST",
+                        json_body=hb_payload,
+                        headers={"X-MyServer-Device-Id": ident["device_id"]},
+                    )
+                if code in (401, 403, 404):
                     registered_keys.discard(reg_key)
         except Exception:
             pass
@@ -16619,10 +16801,17 @@ def _sync_desktop_device_presence_once(registered_keys):
 def _desktop_device_presence_loop():
     """Loop daemon latar belakang untuk menjaga status perangkat Desktop tetap live di Backend."""
     registered_keys = set()
-    time.sleep(3.0)
+    last_reset_gen = -1
+    _PRESENCE_WAKE_EVENT.wait(3.0)
     while True:
+        _PRESENCE_WAKE_EVENT.clear()
+        with _PRESENCE_RESET_LOCK:
+            cur_gen = _PRESENCE_RESET_GEN
+        if cur_gen != last_reset_gen:
+            registered_keys.clear()
+            last_reset_gen = cur_gen
         _sync_desktop_device_presence_once(registered_keys)
-        time.sleep(60.0)
+        _PRESENCE_WAKE_EVENT.wait(60.0)
 
 
 def _persist_refreshed_backend_token(server_id, new_token, auth_data=None):
@@ -16947,6 +17136,7 @@ def _handle_smb_source_request(body=None):
         }
 
     auto_mount = bool(body.get("autoMount", True))
+    prev_auth_snap = _get_local_backend_auth_snapshot(cfg, srv, target_server_id=srv_id)
 
     if target_source == "backend":
         if not backend_url:
@@ -17186,6 +17376,17 @@ def _handle_smb_source_request(body=None):
 
         with _state_lock:
             _cached_state["smb_source"] = "backend"
+            _cached_state["smb_username"] = uname
+        account_changed = (
+            prev_auth_snap.get("smb_source") != "backend"
+            or prev_auth_snap.get("username", "").lower() != str(uname or "").strip().lower()
+            or prev_auth_snap.get("token", "") != str(active_token or "").strip()
+        )
+        if account_changed:
+            _notify_ecosystem_context_changed(
+                reason="smb_source_backend",
+                prev_snapshot=prev_auth_snap,
+            )
         if auto_mount:
             rebind_storage_pipeline("switch_source_backend", pre_unmounted=True)
 
@@ -17248,6 +17449,11 @@ def _handle_smb_source_request(body=None):
 
     with _state_lock:
         _cached_state["smb_source"] = "zimaos"
+        _cached_state["smb_username"] = ""
+    _notify_ecosystem_context_changed(
+        reason="smb_source_zimaos",
+        prev_snapshot=prev_auth_snap,
+    )
     if auto_mount:
         rebind_storage_pipeline("switch_source_zimaos", pre_unmounted=True)
 
@@ -20059,7 +20265,16 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         if (config_manager and hasattr(config_manager, "get_server_smb_source_config"))
         else {}
     )
-    active_user = str((smb_cfg or {}).get("username") or "").strip().lower()
+    smb_source = str((smb_cfg or {}).get("source") or srv_s.get("smb_source") or "zimaos").strip().lower()
+    if smb_source == "backend":
+        active_user = str((smb_cfg or {}).get("username") or "").strip().lower()
+    else:
+        creds_sse = (
+            config_manager.get_server_credentials(srv_s)
+            if (config_manager and hasattr(config_manager, "get_server_credentials"))
+            else {}
+        )
+        active_user = str((creds_sse or {}).get("username") or "").strip().lower()
     local_dev_id = str(_get_desktop_device_identity().get("device_id") or "").strip()
 
     if ev_name == "device_revoked":
@@ -25919,11 +26134,7 @@ def dialog_config_credentials():
 
             config_manager.save_config(cfg)
 
-
-
-
-
-
+            _notify_ecosystem_context_changed(reason="credentials_updated")
 
             logger_manager.log_info(f"[CoreService] Kredensial untuk '{act_p}' berhasil diperbarui.")
 
@@ -34068,7 +34279,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                         pass
                 if "allowCrossAccountOpen" in settings:
                     cfg["allow_cross_account_open"] = bool(settings["allowCrossAccountOpen"])
-                    _SSE_CONFIG_RECONNECT_NEEDED.set()
+                    _signal_sse_reconnect()
                     if not cfg["allow_cross_account_open"]:
                         with _PENDING_CROSS_OPEN_LOCK:
                             _PENDING_CROSS_OPEN_QUEUE.clear()
@@ -34739,7 +34950,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
                     urls = _get_backend_url_candidates(cfg, srv=srv) or []
                     url = str(urls[0]).strip().rstrip("/") if urls else ""
-                    tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/vms", force_refresh=False) if url else ""
+                    tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/clipboard/push", force_refresh=False) if url else ""
                     return {"backend_url": url, "token": tok or ""}
                 file_path = str((body or {}).get("path") or "").strip()
                 ok, msg = clipboard_sync_manager.push_image_file_to_backend(_get_clip_conn_req, file_path)
@@ -36012,37 +36223,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
             if target_srv:
-
-
-
-
-
-
-
+                prev_auth_snap = _get_local_backend_auth_snapshot(cfg)
                 cfg["active_server_id"] = server_id
-
-
-
-
-
-
-
                 config_manager.save_config(cfg)
-
-
-
-
-
-
-
                 s_name = target_srv.get("name", "MyServer")
-
-
-
-
-
-
-
                 logger_manager.log_info(f"[CoreService] Server aktif beralih ke: {server_id} ({s_name})")
                 switch_epoch = _bump_metrics_switch_epoch(reset_client=True)
                 switch_smb_gen = _bump_smb_pipeline_epoch(suppress_auto_sec=12.0)
@@ -36054,10 +36238,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     _auto_route_smb_tracker["pending_since_ts"] = 0.0
                 smb_mount_manager.clear_smb_share_cache()
                 smb_mount_manager.invalidate_smb_host_cache()
-                _clear_backend_http_pool()
-                _backend_url_cache.clear()
-                with _BACKEND_JWT_CACHE_LOCK:
-                    _BACKEND_JWT_CACHE.clear()
+                _notify_ecosystem_context_changed(
+                    reason="switch_server",
+                    prev_snapshot=prev_auth_snap,
+                )
                 target_smb_cfg = (
                     config_manager.get_server_smb_source_config(target_srv)
                     if hasattr(config_manager, "get_server_smb_source_config")
@@ -36482,6 +36666,18 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                 _backend_url_cache.clear()
                 with _BACKEND_JWT_CACHE_LOCK:
                     _BACKEND_JWT_CACHE.clear()
+                _signal_sse_reconnect()
+                _PRESENCE_WAKE_EVENT.set()
+                try:
+                    import remote_input_manager
+                    remote_input_manager.notify_connection_changed()
+                except Exception:
+                    pass
+                try:
+                    import clipboard_sync_manager
+                    clipboard_sync_manager.notify_connection_changed()
+                except Exception:
+                    pass
                 _set_smb_sync_state(True, reason="switch_route", message="Menyinkronkan partisi SMB rute baru...")
 
 
@@ -36759,38 +36955,18 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
             if srv:
-
-
-
-
-
-
-
+                prev_auth_snap = _get_local_backend_auth_snapshot(cfg, srv)
                 srv["active_profile"] = p_name
-
-
-
-
-
-
-
                 config_manager.save_config(cfg)
-
-
-
-
-
-
-
                 logger_manager.log_info(f"[CoreService] Profil aktif beralih ke: {p_name}")
                 _bump_metrics_switch_epoch(reset_client=True)
                 prof_smb_gen = _bump_smb_pipeline_epoch(suppress_auto_sec=10.0)
                 smb_mount_manager.clear_smb_share_cache()
                 smb_mount_manager.invalidate_smb_host_cache()
-                _clear_backend_http_pool()
-                _backend_url_cache.clear()
-                with _BACKEND_JWT_CACHE_LOCK:
-                    _BACKEND_JWT_CACHE.clear()
+                _notify_ecosystem_context_changed(
+                    reason="switch_profile",
+                    prev_snapshot=prev_auth_snap,
+                )
                 clear_smb_mount_failure_cooldown(srv.get("id"))
 
                 with _drives_cache_lock:
@@ -37543,6 +37719,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
             invalidate_active_route_cache()
+            _notify_ecosystem_context_changed(reason="save_server")
 
 
 
@@ -39085,7 +39262,8 @@ def vm_power_scheduler_loop():
 
 
 def _backend_sse_listener_loop():
-    """Listener SSE opsional /api/v1/events/stream untuk invalidasi instan status SMB tanpa menunggu polling."""
+    """Listener SSE /api/v1/events/stream untuk invalidasi & aksi Desktop real-time per akun aktif."""
+    global _SSE_ACTIVE_RESP, _SSE_CONNECTED_META
     force_refresh_next = False
     was_forced = False
     while True:
@@ -39096,26 +39274,35 @@ def _backend_sse_listener_loop():
             if not srv_s or not b_url:
                 force_refresh_next = False
                 was_forced = False
-                time.sleep(20.0)
+                _SSE_CONFIG_RECONNECT_NEEDED.wait(20.0)
+                _SSE_CONFIG_RECONNECT_NEEDED.clear()
                 continue
             connected_srv_id = str(srv_s.get("id") or "")
             connected_url = b_url
+            conn_snap = _get_local_backend_auth_snapshot(cfg_s, srv_s, target_server_id=connected_srv_id)
+            connected_scope = (
+                conn_snap.get("smb_source", "zimaos"),
+                conn_snap.get("username", ""),
+            )
+            connected_stored_tok = conn_snap.get("token", "")
             tok = _resolve_backend_bearer_token_for_url(
                 f"{b_url}/api/v1/events/stream",
                 force_refresh=force_refresh_next,
             )
             was_forced = force_refresh_next
             force_refresh_next = False
-            if not tok:
+            if not tok and connected_scope[0] == "backend":
                 smb_cfg = config_manager.get_server_smb_source_config(srv_s) if hasattr(config_manager, "get_server_smb_source_config") else {}
                 tok = str((smb_cfg or {}).get("access_token") or "").strip()
             if not tok:
-                time.sleep(30.0)
+                _SSE_CONFIG_RECONNECT_NEEDED.wait(20.0)
+                _SSE_CONFIG_RECONNECT_NEEDED.clear()
                 continue
             sse_headers = {"Authorization": f"Bearer {tok}", "Accept": "text/event-stream"}
             connected_cross_open = bool((cfg_s or {}).get("allow_cross_account_open", False))
             sse_headers["X-MyServer-Cross-Open"] = "1" if connected_cross_open else "0"
             _SSE_CONFIG_RECONNECT_NEEDED.clear()
+            _sse_dev_id = ""
             try:
                 _sse_ident = _get_desktop_device_identity()
                 _sse_dev_id = str(_sse_ident.get("device_id") or "").strip()
@@ -39133,17 +39320,32 @@ def _backend_sse_listener_loop():
                 headers=sse_headers,
             )
             with urllib.request.urlopen(sse_req, timeout=45.0) as resp:
+                with _SSE_ACTIVE_RESP_LOCK:
+                    _SSE_ACTIVE_RESP = resp
+                    _SSE_CONNECTED_META = {"url": connected_url, "token": tok, "device_id": _sse_dev_id}
                 current_ev_name = ""
                 for raw_line in resp:
                     cfg_now = config_manager.load_or_create_config() if config_manager else {}
                     srv_now = config_manager.get_active_server(cfg_now) if config_manager else None
                     b_url_now = _get_active_server_backend_url(cfg_now)
                     allow_cross_now = bool((cfg_now or {}).get("allow_cross_account_open", False))
+                    cur_snap = _get_local_backend_auth_snapshot(
+                        cfg_now,
+                        srv_now,
+                        target_server_id=str((srv_now or {}).get("id") or ""),
+                    )
+                    cur_scope = (
+                        cur_snap.get("smb_source", "zimaos"),
+                        cur_snap.get("username", ""),
+                    )
+                    cur_stored_tok = cur_snap.get("token", "")
                     if (
                         _SSE_CONFIG_RECONNECT_NEEDED.is_set()
                         or allow_cross_now != connected_cross_open
                         or str((srv_now or {}).get("id") or "") != connected_srv_id
                         or b_url_now != connected_url
+                        or cur_scope != connected_scope
+                        or (cur_stored_tok and connected_stored_tok and cur_stored_tok != connected_stored_tok)
                     ):
                         _SSE_CONFIG_RECONNECT_NEEDED.clear()
                         break
@@ -39162,9 +39364,19 @@ def _backend_sse_listener_loop():
                 force_refresh_next = True
                 time.sleep(1.0)
                 continue
-            time.sleep(30.0)
+            if _SSE_CONFIG_RECONNECT_NEEDED.is_set():
+                _SSE_CONFIG_RECONNECT_NEEDED.clear()
+                continue
+            _SSE_CONFIG_RECONNECT_NEEDED.wait(30.0)
         except Exception:
-            time.sleep(30.0)
+            if _SSE_CONFIG_RECONNECT_NEEDED.is_set():
+                _SSE_CONFIG_RECONNECT_NEEDED.clear()
+                continue
+            _SSE_CONFIG_RECONNECT_NEEDED.wait(30.0)
+        finally:
+            with _SSE_ACTIVE_RESP_LOCK:
+                _SSE_ACTIVE_RESP = None
+                _SSE_CONNECTED_META = {}
 
 
 def start_server(port=DEFAULT_PORT, parent_pid=0):
@@ -40206,11 +40418,12 @@ if __name__ == "__main__":
                     if (srv and hasattr(config_manager, "get_server_smb_source_config"))
                     else {}
                 )
-                uname = str((smb_cfg or {}).get("username") or "").strip().lower()
-                if not uname and srv and hasattr(config_manager, "get_server_credentials"):
-                    creds = config_manager.get_server_credentials(srv)
-                    if isinstance(creds, dict):
-                        uname = str(creds.get("username") or "").strip().lower()
+                smb_source = str((smb_cfg or {}).get("source") or (srv.get("smb_source") if srv else "") or "zimaos").strip().lower()
+                if smb_source == "backend":
+                    uname = str((smb_cfg or {}).get("username") or "").strip().lower()
+                else:
+                    creds = config_manager.get_server_credentials(srv) if (srv and hasattr(config_manager, "get_server_credentials")) else {}
+                    uname = str((creds or {}).get("username") or "").strip().lower()
                 return {
                     "backend_url": url,
                     "token": tok or "",
@@ -40242,7 +40455,8 @@ if __name__ == "__main__":
                 tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/remote/targets", force_refresh=force_refresh) if url else ""
                 if not tok and srv and hasattr(config_manager, "get_server_smb_source_config"):
                     smb_cfg = config_manager.get_server_smb_source_config(srv) or {}
-                    tok = str(smb_cfg.get("access_token") or "").strip()
+                    if str(smb_cfg.get("source") or "zimaos").strip().lower() == "backend":
+                        tok = str(smb_cfg.get("access_token") or "").strip()
                 ident = _get_desktop_device_identity()
                 return {
                     "enabled": True,

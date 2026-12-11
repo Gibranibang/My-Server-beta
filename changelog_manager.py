@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.19",
+        "channel": "Beta",
+        "date": "2026-12-11",
+        "highlights": [
+            "Sinkronisasi instan perpindahan akun & server Desktop di seluruh ekosistem (SSE, Remote Control, Clipboard Sync, Presence, WebView, dan Open/Copy to Desktop): akun lama langsung diputus via /api/v1/events/disconnect agar Android langsung melihat perangkat pindah ke akun baru tanpa nyangkut di akun lama.",
+            "Perbaikan isolasi cache JWT per-username & CR-02 ZimaOS vs Backend, serta perbaikan /api/clipboard/send_file untuk user non-admin."
+        ]
+    },
+    {
         "version": "4.11.18",
         "channel": "Beta",
         "date": "2026-12-11",

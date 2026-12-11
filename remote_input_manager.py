@@ -34,6 +34,12 @@ def wake_remote_input_worker() -> None:
     """Wake the worker loop immediately when remote input is toggled ON."""
     _WORKER_WAKE.set()
 
+
+def notify_connection_changed() -> None:
+    """Drop active remote input WebSocket and wake worker immediately when account/server changes."""
+    _WORKER_WAKE.set()
+    disconnect_active_remote_session()
+
 _NAV_VK_MAP = {
     "enter": 0x0D,
     "backspace": 0x08,
@@ -1153,6 +1159,8 @@ def _worker_loop(
             _WORKER_WAKE.wait(3.0)
             continue
 
+        conn_sig = (True, backend_url, token, device_id)
+
         ws_base = backend_url.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
         qs = urllib.parse.urlencode(
             {"token": token, "device_id": device_id, "device_name": device_name}
@@ -1194,6 +1202,7 @@ def _worker_loop(
             while not _WORKER_STOP.is_set():
                 now_m = time.monotonic()
                 if (now_m - last_cfg_check) >= 2.5 or _WORKER_WAKE.is_set():
+                    woke_now = _WORKER_WAKE.is_set()
                     _WORKER_WAKE.clear()
                     last_cfg_check = now_m
                     cur_cfg = {}
@@ -1201,8 +1210,18 @@ def _worker_loop(
                         cur_cfg = get_conn_fn() or {}
                     except Exception:
                         pass
-                    if not bool(cur_cfg.get("enabled", False)):
-                        break
+                    cur_sig = (
+                        bool(cur_cfg.get("enabled", False)),
+                        str(cur_cfg.get("backend_url") or "").strip().rstrip("/"),
+                        str(cur_cfg.get("token") or "").strip(),
+                        str(cur_cfg.get("device_id") or "").strip(),
+                    )
+                    if not cur_sig[0] or cur_sig != conn_sig or woke_now:
+                        if woke_now and cur_sig == conn_sig:
+                            pass
+                        else:
+                            _WORKER_WAKE.set()
+                            break
                 if time.time() - last_ping > 20.0:
                     ws.send_text("ping")
                     last_ping = time.time()
@@ -1276,6 +1295,9 @@ def _worker_loop(
                 if _ACTIVE_WS is ws:
                     _ACTIVE_WS = None
             ws.close()
+        if _WORKER_WAKE.is_set():
+            backoff = 2.0
+            continue
         _WORKER_WAKE.wait(backoff)
         backoff = min(20.0, backoff * 1.5)
 

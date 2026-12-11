@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.20",
+        "channel": "Beta",
+        "date": "2026-12-11",
+        "highlights": [
+            "Optimasi latency dan stabilitas Xbox Controller: penghapusan double-smoothing interpolator agar update analog/gyro langsung instan, pre-warm ViGEmBus saat session_start, serta reset input tanpa unplug-replug device virtual XInput.",
+            "Fitur Presentation & Laser Pointer merah berbasis gyro: deteksi pintar jendela aktif (F5 PowerPoint/WPS, Ctrl+F5 Google Slides, Ctrl+L PDF) serta overlay Win32 layered click-through multi-monitor yang aktif saat tombol ditahan.",
+            "Dukungan penuh Direct LAN UDP untuk gerakan cursor dan laser pointer, serta aturan inbound firewall otomatis pada installer Windows."
+        ]
+    },
+    {
         "version": "4.11.19",
         "channel": "Beta",
         "date": "2026-12-11",

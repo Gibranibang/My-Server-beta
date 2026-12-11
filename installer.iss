@@ -3,7 +3,7 @@
 ; Industry Standard Windows Setup Engine
 
 #define MyAppName "My-Server by algitha BETA"
-#define MyAppVersion "4.11.19"
+#define MyAppVersion "4.11.20"
 #define MyAppPublisher "Algitha Project"
 #define MyAppURL "https://github.com/Gibranibang/My-Server-beta"
 #define MyAppExeName "MyServer-Beta.exe"
@@ -21,7 +21,7 @@ DefaultDirName={code:GetInstallDir}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=dist
-OutputBaseFilename=MyServer-v4.11.19-Beta-Setup
+OutputBaseFilename=MyServer-v4.11.20-Beta-Setup
 SetupIconFile=app_icon.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -114,7 +114,12 @@ Root: HKCU; Subkey: "Software\Classes\AppUserModelId\com.algithaproject.myserver
 Filename: "msiexec.exe"; Parameters: "/i ""{app}\resources\deps\zerotier\ZeroTier One.msi"" /qn /norestart"; StatusMsg: "Installing ZeroTier One service..."; Flags: runhidden waituntilterminated; Check: NeedsZeroTierInstall
 Filename: "{sys}\sc.exe"; Parameters: "config ZeroTierOneService start= auto"; Flags: runhidden waituntilterminated
 Filename: "{sys}\sc.exe"; Parameters: "start ZeroTierOneService"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Desktop Core UDP"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MyServer Desktop Core UDP"" dir=in action=allow program=""{app}\myserver-core.exe"" enable=yes profile=any protocol=UDP"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Desktop Core UDP"""; Flags: runhidden waituntilterminated
 
 [Code]
 var

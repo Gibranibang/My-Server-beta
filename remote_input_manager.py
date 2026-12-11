@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import select
 import socket
@@ -54,6 +55,8 @@ _NAV_VK_MAP = {
     "end": 0x23,
     "pageup": 0x21,
     "pagedown": 0x22,
+    "f5": 0x74,
+    "f11": 0x7A,
 }
 
 _MEDIA_VK_MAP = {
@@ -66,7 +69,11 @@ _MEDIA_VK_MAP = {
     "seek_back": 0x25,  # Left arrow (universal seek back in VLC/mpv/YouTube)
     "seek_fwd": 0x27,   # Right arrow (universal seek forward)
     "fullscreen": 0x46,  # 'F' key (VLC/mpv/PotPlayer/YouTube fullscreen)
+    "blackout": 0x42,   # 'B' key (Black screen in PowerPoint/Slides/Impress/Canva)
 }
+
+_BROWSER_PROCS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe"}
+_PDF_PROCS = {"acrobat.exe", "acrord32.exe", "foxitpdfreader.exe", "foxitreader.exe"}
 
 
 def build_ws_frame(opcode: int, payload: bytes, masked: bool = True) -> bytes:
@@ -512,6 +519,73 @@ class _Win32InputDriver:
         inp.ki = self._KEYBDINPUT(wVk=vk, wScan=0, dwFlags=(self.KEYEVENTF_KEYUP if up else 0), time=0, dwExtraInfo=0)
         self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))
 
+    def _emit_vk_combo(self, mods: List[int], vk: int) -> None:
+        for mod in mods:
+            self._emit_vk(mod, up=False)
+        self._emit_vk(vk, up=False)
+        self._emit_vk(vk, up=True)
+        for mod in reversed(mods):
+            self._emit_vk(mod, up=True)
+
+    def _get_foreground_app_info(self) -> Tuple[str, str]:
+        if sys.platform != "win32":
+            return "", ""
+        try:
+            user32 = ctypes.windll.user32
+            k32 = ctypes.windll.kernel32
+            user32.GetForegroundWindow.restype = ctypes.c_void_p
+            user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+            user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return "", ""
+            title_buf = ctypes.create_unicode_buffer(512)
+            user32.GetWindowTextW(hwnd, title_buf, 512)
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            proc_name = ""
+            if pid.value:
+                handle = k32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+                if handle:
+                    try:
+                        pbuf = ctypes.create_unicode_buffer(512)
+                        plen = ctypes.c_ulong(512)
+                        if k32.QueryFullProcessImageNameW(handle, 0, pbuf, ctypes.byref(plen)):
+                            proc_name = os.path.basename(pbuf.value).lower()
+                    finally:
+                        k32.CloseHandle(handle)
+            return proc_name, str(title_buf.value or "").lower()
+        except Exception:
+            return "", ""
+
+    def _dispatch_present_action(self, act: str) -> bool:
+        proc, title = self._get_foreground_app_info()
+        if act == "present_current":
+            if proc in _BROWSER_PROCS and "slides" in title:
+                self._emit_vk_combo([0x11], 0x74)  # Ctrl+F5
+            elif proc in _PDF_PROCS:
+                self._emit_vk_combo([0x11], 0x4C)  # Ctrl+L
+            else:
+                self._emit_vk_combo([0x10], 0x74)  # Shift+F5 (PowerPoint / WPS / Impress)
+            return True
+        if act == "present_start":
+            if proc in _BROWSER_PROCS:
+                if "slides" in title or "google slides" in title:
+                    self._emit_vk_combo([0x11], 0x74)  # Ctrl+F5
+                else:
+                    self._emit_vk(0x7A, up=False)  # F11
+                    self._emit_vk(0x7A, up=True)
+            elif proc in _PDF_PROCS:
+                self._emit_vk_combo([0x11], 0x4C)  # Ctrl+L
+            else:
+                self._emit_vk(0x74, up=False)  # F5 (PowerPoint / WPS / Impress / default)
+                self._emit_vk(0x74, up=True)
+            return True
+        return False
+
     def _emit_unicode_char(self, code_unit: int) -> None:
         if not self._ensure_init():
             return
@@ -555,7 +629,10 @@ class _Win32InputDriver:
                 self._emit_mouse(data=dx, flags=self.MOUSEEVENTF_HWHEEL)
             return True
         if ev_type == "media":
-            vk = _MEDIA_VK_MAP.get(str(ev.get("action") or "").lower())
+            act = str(ev.get("action") or "").lower()
+            if act in ("present_start", "present_current"):
+                return self._dispatch_present_action(act)
+            vk = _MEDIA_VK_MAP.get(act)
             if not vk:
                 return False
             self._emit_vk(vk, up=False)
@@ -601,7 +678,7 @@ _GAMEPAD_FALLBACK_BIT_VK = {
 
 
 class _VirtualXboxGamepad:
-    """Lazy virtual Xbox 360 gamepad via vgamepad + ViGEmBus with safe fallback & 240Hz micro-interpolator."""
+    """Virtual Xbox 360 gamepad via vgamepad + ViGEmBus with safe keyboard fallback and zero-lag direct updates."""
 
     def __init__(self, driver: _Win32InputDriver):
         self._driver = driver
@@ -617,88 +694,23 @@ class _VirtualXboxGamepad:
         self._cur_buttons = 0
         self._cur_lt = 0
         self._cur_rt = 0
-        self._cur_lx = 0.0
-        self._cur_ly = 0.0
-        self._cur_rx = 0.0
-        self._cur_ry = 0.0
-        self._target_lx = 0
-        self._target_ly = 0
-        self._target_rx = 0
-        self._target_ry = 0
-        self._interp_stop = threading.Event()
-        self._interp_wake = threading.Event()
-        self._interp_thread: Optional[threading.Thread] = None
+        self._cur_lx = 0
+        self._cur_ly = 0
+        self._cur_rx = 0
+        self._cur_ry = 0
 
     def start_interpolator(self) -> None:
-        if self._interp_thread is not None and self._interp_thread.is_alive():
-            return
-        self._interp_stop.clear()
-        self._interp_wake.clear()
-        self._interp_thread = threading.Thread(
-            target=self._interp_loop,
-            name="RemoteGamepadInterpolator",
-            daemon=True,
-        )
-        self._interp_thread.start()
+        """Retained for API compatibility; analog sticks now apply directly with zero smoothing lag."""
+        return None
 
     def stop_interpolator(self) -> None:
-        self._interp_stop.set()
-        self._interp_wake.set()
-        t = self._interp_thread
-        self._interp_thread = None
-        if t is not None and t.is_alive() and t is not threading.current_thread():
-            try:
-                t.join(timeout=0.3)
-            except Exception:
-                pass
+        """Retained for API compatibility."""
+        return None
 
-    def _interp_loop(self) -> None:
-        _boost_current_thread_priority()
-        while not self._interp_stop.is_set():
-            self._interp_wake.wait(0.05)
-            if self._interp_stop.is_set():
-                break
-            self._interp_wake.clear()
-            while not self._interp_stop.is_set():
-                changed = False
-                with self._gp_lock:
-                    if self._gp is None or self._backend != "xinput":
-                        break
-                    dx_l = self._target_lx - self._cur_lx
-                    dy_l = self._target_ly - self._cur_ly
-                    dx_r = self._target_rx - self._cur_rx
-                    dy_r = self._target_ry - self._cur_ry
-                    if abs(dx_l) < 1.0 and abs(dy_l) < 1.0 and abs(dx_r) < 1.0 and abs(dy_r) < 1.0:
-                        break
-                    for attr_cur, target_val in (
-                        ("_cur_lx", self._target_lx),
-                        ("_cur_ly", self._target_ly),
-                        ("_cur_rx", self._target_rx),
-                        ("_cur_ry", self._target_ry),
-                    ):
-                        cur_val = getattr(self, attr_cur)
-                        diff = target_val - cur_val
-                        if abs(diff) <= 32:
-                            next_val = float(target_val)
-                        else:
-                            next_val = cur_val + diff * 0.48
-                        if int(round(next_val)) != int(round(cur_val)):
-                            changed = True
-                        setattr(self, attr_cur, next_val)
-                    if changed:
-                        try:
-                            self._gp.left_joystick(
-                                x_value=max(-32768, min(32767, int(round(self._cur_lx)))),
-                                y_value=max(-32768, min(32767, int(round(self._cur_ly)))),
-                            )
-                            self._gp.right_joystick(
-                                x_value=max(-32768, min(32767, int(round(self._cur_rx)))),
-                                y_value=max(-32768, min(32767, int(round(self._cur_ry)))),
-                            )
-                            self._gp.update()
-                        except Exception:
-                            break
-                time.sleep(0.004)
+    def prewarm(self, log_fn: Optional[Callable[[str], None]] = None) -> str:
+        """Initialize the virtual XInput device at session start so the first press has zero cold-start delay."""
+        with self._gp_lock:
+            return self._ensure_backend(log_fn=log_fn)
 
     def _ensure_backend(self, log_fn: Optional[Callable[[str], None]] = None) -> str:
         if self._gp is not None:
@@ -757,40 +769,28 @@ class _VirtualXboxGamepad:
             mode = self._ensure_backend(log_fn=log_fn)
             if mode == "xinput" and self._gp is not None:
                 try:
-                    interp_running = self._interp_thread is not None and self._interp_thread.is_alive()
-                    self._target_lx = lx
-                    self._target_ly = ly
-                    self._target_rx = rx
-                    self._target_ry = ry
-
-                    immediate_buttons = (
+                    if (
                         buttons != self._cur_buttons
                         or lt != self._cur_lt
                         or rt != self._cur_rt
-                    )
-                    # Snap immediately if not interpolating, resetting to center, or huge digital jump
-                    snap_l = (not interp_running) or (lx == 0 and ly == 0) or abs(lx - self._cur_lx) > 18000 or abs(ly - self._cur_ly) > 18000
-                    snap_r = (not interp_running) or (rx == 0 and ry == 0) or abs(rx - self._cur_rx) > 18000 or abs(ry - self._cur_ry) > 18000
-                    if snap_l:
-                        self._cur_lx = float(lx)
-                        self._cur_ly = float(ly)
-                    if snap_r:
-                        self._cur_rx = float(rx)
-                        self._cur_ry = float(ry)
-
-                    self._cur_buttons = buttons
-                    self._cur_lt = lt
-                    self._cur_rt = rt
-
-                    if immediate_buttons or snap_l or snap_r:
+                        or lx != self._cur_lx
+                        or ly != self._cur_ly
+                        or rx != self._cur_rx
+                        or ry != self._cur_ry
+                    ):
+                        self._cur_buttons = buttons
+                        self._cur_lt = lt
+                        self._cur_rt = rt
+                        self._cur_lx = lx
+                        self._cur_ly = ly
+                        self._cur_rx = rx
+                        self._cur_ry = ry
                         self._gp.report.wButtons = buttons
                         self._gp.left_trigger(value=lt)
                         self._gp.right_trigger(value=rt)
-                        self._gp.left_joystick(x_value=int(round(self._cur_lx)), y_value=int(round(self._cur_ly)))
-                        self._gp.right_joystick(x_value=int(round(self._cur_rx)), y_value=int(round(self._cur_ry)))
+                        self._gp.left_joystick(x_value=lx, y_value=ly)
+                        self._gp.right_joystick(x_value=rx, y_value=ry)
                         self._gp.update()
-                    if interp_running and not (snap_l and snap_r):
-                        self._interp_wake.set()
                     return True
                 except Exception as exc:
                     self._gp = None
@@ -842,54 +842,427 @@ class _VirtualXboxGamepad:
                 self._driver._emit_mouse(dx=mdx, dy=mdy, flags=self._driver.MOUSEEVENTF_MOVE)
             return True
 
+    def _reset_active_outputs_locked(self) -> None:
+        self._cur_buttons = 0
+        self._cur_lt = 0
+        self._cur_rt = 0
+        self._cur_lx = 0
+        self._cur_ly = 0
+        self._cur_rx = 0
+        self._cur_ry = 0
+        if self._gp is not None:
+            try:
+                self._gp.report.wButtons = 0
+                self._gp.left_trigger(value=0)
+                self._gp.right_trigger(value=0)
+                self._gp.left_joystick(x_value=0, y_value=0)
+                self._gp.right_joystick(x_value=0, y_value=0)
+                self._gp.update()
+            except Exception:
+                pass
+        for vk in list(self._held_vks):
+            try:
+                self._driver._emit_vk(vk, up=True)
+            except Exception:
+                pass
+        self._held_vks.clear()
+        if self._held_lt:
+            try:
+                self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_RIGHTUP)
+            except Exception:
+                pass
+            self._held_lt = False
+        if self._held_rt:
+            try:
+                self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_LEFTUP)
+            except Exception:
+                pass
+            self._held_rt = False
+
+    def reset_inputs(self) -> None:
+        """Zero all buttons/triggers/sticks cleanly without unplugging the virtual XInput controller."""
+        with self._gp_lock:
+            self._reset_active_outputs_locked()
+
     def release(self) -> None:
         self.stop_interpolator()
         with self._gp_lock:
-            self._cur_buttons = 0
-            self._cur_lt = 0
-            self._cur_rt = 0
-            self._cur_lx = 0.0
-            self._cur_ly = 0.0
-            self._cur_rx = 0.0
-            self._cur_ry = 0.0
-            self._target_lx = 0
-            self._target_ly = 0
-            self._target_rx = 0
-            self._target_ry = 0
-            if self._gp is not None:
-                try:
-                    self._gp.report.wButtons = 0
-                    self._gp.left_trigger(value=0)
-                    self._gp.right_trigger(value=0)
-                    self._gp.left_joystick(x_value=0, y_value=0)
-                    self._gp.right_joystick(x_value=0, y_value=0)
-                    self._gp.update()
-                except Exception:
-                    pass
-                self._gp = None
-            for vk in list(self._held_vks):
-                try:
-                    self._driver._emit_vk(vk, up=True)
-                except Exception:
-                    pass
-            self._held_vks.clear()
-            if self._held_lt:
-                try:
-                    self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_RIGHTUP)
-                except Exception:
-                    pass
-                self._held_lt = False
-            if self._held_rt:
-                try:
-                    self._driver._emit_mouse(flags=self._driver.MOUSEEVENTF_LEFTUP)
-                except Exception:
-                    pass
-                self._held_rt = False
+            self._reset_active_outputs_locked()
+            self._gp = None
             self._backend = None
             self._status_sent = False
 
 
 _GAMEPAD = _VirtualXboxGamepad(_DRIVER)
+
+_LASER_SIZE = 36
+_LASER_HALF = _LASER_SIZE // 2
+
+
+def _build_laser_bgra_bitmap(size: int = _LASER_SIZE) -> bytes:
+    """Build premultiplied 32-bit BGRA bitmap for a crisp glowing crimson presentation laser dot."""
+    buf = bytearray(size * size * 4)
+    center = (size - 1) / 2.0
+    max_r = (size / 2.0) - 1.0
+    for y in range(size):
+        for x in range(size):
+            r = math.hypot(x - center, y - center)
+            if r > max_r:
+                continue
+            if r <= 4.0:
+                alpha = 255
+                red = 255
+                core = int(110 + (1.0 - r / 4.0) * 145)
+                green = core
+                blue = core
+            elif r <= 7.0:
+                t = (r - 4.0) / 3.0
+                alpha = int(255 * (1.0 - t * 0.25))
+                red = 255
+                green = int(32 * (1.0 - t))
+                blue = int(32 * (1.0 - t))
+            else:
+                t = (r - 7.0) / max(1.0, max_r - 7.0)
+                alpha = int(185 * ((1.0 - t) ** 2.3))
+                red = 255
+                green = 16
+                blue = 16
+            if alpha <= 0:
+                continue
+            idx = (y * size + x) * 4
+            buf[idx] = (blue * alpha) // 255
+            buf[idx + 1] = (green * alpha) // 255
+            buf[idx + 2] = (red * alpha) // 255
+            buf[idx + 3] = alpha
+    return bytes(buf)
+
+
+class _LaserOverlayManager:
+    """Click-through topmost Win32 layered red laser dot locked to the active presentation monitor."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = False
+        self._bounds: Tuple[int, int, int, int] = (0, 0, 1920, 1080)
+        self._x = 960
+        self._y = 540
+        self._hwnd: Optional[int] = None
+        self._thread: Optional[threading.Thread] = None
+        self._ready = threading.Event()
+        self._sync_msg = 0x8000 + 101  # WM_APP + 101
+        self._close_msg = 0x0010       # WM_CLOSE
+        self._bgra_bytes: Optional[bytes] = None
+
+    def _query_active_monitor_bounds(self) -> Tuple[int, int, int, int]:
+        if sys.platform != "win32":
+            return (0, 0, 1920, 1080)
+        try:
+            import ctypes.wintypes as wintypes
+
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+            user32.MonitorFromWindow.restype = ctypes.c_void_p
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(MONITORINFO)]
+            user32.GetMonitorInfoW.restype = wintypes.BOOL
+
+            fg = user32.GetForegroundWindow()
+            hmon = user32.MonitorFromWindow(fg, 2)  # MONITOR_DEFAULTTONEAREST
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    l, t, r, b = int(mi.rcMonitor.left), int(mi.rcMonitor.top), int(mi.rcMonitor.right), int(mi.rcMonitor.bottom)
+                    if r > l and b > t:
+                        return (l, t, r, b)
+            w = int(user32.GetSystemMetrics(0) or 1920)
+            h = int(user32.GetSystemMetrics(1) or 1080)
+            return (0, 0, max(320, w), max(240, h))
+        except Exception:
+            return (0, 0, 1920, 1080)
+
+    def _ensure_overlay_window(self) -> None:
+        if sys.platform != "win32":
+            return
+        if self._hwnd and self._thread is not None and self._thread.is_alive():
+            return
+        self._ready.clear()
+        self._thread = threading.Thread(
+            target=self._win32_loop,
+            name="RemoteLaserOverlay",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(1.0)
+
+    def _win32_loop(self) -> None:
+        try:
+            import ctypes.wintypes as wintypes
+
+            user32 = ctypes.windll.user32
+            gdi32 = ctypes.windll.gdi32
+            kernel32 = ctypes.windll.kernel32
+            LRESULT = ctypes.c_ssize_t
+            WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.DefWindowProcW.restype = LRESULT
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.UINT,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.ShowWindow.restype = wintypes.BOOL
+
+            class WNDCLASSEXW(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.UINT),
+                    ("style", wintypes.UINT),
+                    ("lpfnWndProc", WNDPROC),
+                    ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int),
+                    ("hInstance", wintypes.HINSTANCE),
+                    ("hIcon", wintypes.HICON),
+                    ("hCursor", wintypes.HANDLE),
+                    ("hbrBackground", wintypes.HBRUSH),
+                    ("lpszMenuName", wintypes.LPCWSTR),
+                    ("lpszClassName", wintypes.LPCWSTR),
+                    ("hIconSm", wintypes.HICON),
+                ]
+
+            class BITMAPINFOHEADER(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", wintypes.DWORD),
+                    ("biWidth", wintypes.LONG),
+                    ("biHeight", wintypes.LONG),
+                    ("biPlanes", wintypes.WORD),
+                    ("biBitCount", wintypes.WORD),
+                    ("biCompression", wintypes.DWORD),
+                    ("biSizeImage", wintypes.DWORD),
+                    ("biXPelsPerMeter", wintypes.LONG),
+                    ("biYPelsPerMeter", wintypes.LONG),
+                    ("biClrUsed", wintypes.DWORD),
+                    ("biClrImportant", wintypes.DWORD),
+                ]
+
+            class BITMAPINFO(ctypes.Structure):
+                _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+            class BLENDFUNCTION(ctypes.Structure):
+                _fields_ = [
+                    ("BlendOp", ctypes.c_ubyte),
+                    ("BlendFlags", ctypes.c_ubyte),
+                    ("SourceConstantAlpha", ctypes.c_ubyte),
+                    ("AlphaFormat", ctypes.c_ubyte),
+                ]
+
+            mgr = self
+
+            def _sync_hwnd_state(hwnd_val: int) -> None:
+                with mgr._lock:
+                    is_on = mgr._active
+                    px = mgr._x
+                    py = mgr._y
+                if is_on:
+                    user32.SetWindowPos(
+                        hwnd_val,
+                        wintypes.HWND(-1),  # HWND_TOPMOST
+                        int(px - _LASER_HALF),
+                        int(py - _LASER_HALF),
+                        _LASER_SIZE,
+                        _LASER_SIZE,
+                        0x0001 | 0x0010 | 0x0040,  # SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                    )
+                else:
+                    user32.ShowWindow(hwnd_val, 0)  # SW_HIDE
+
+            @WNDPROC
+            def _wnd_proc(hwnd_val, msg, wparam, lparam):
+                if msg == mgr._sync_msg:
+                    _sync_hwnd_state(hwnd_val)
+                    return 0
+                if msg == 0x0010:  # WM_CLOSE
+                    user32.DestroyWindow(hwnd_val)
+                    return 0
+                if msg == 0x0002:  # WM_DESTROY
+                    user32.PostQuitMessage(0)
+                    return 0
+                return user32.DefWindowProcW(hwnd_val, msg, wparam, lparam)
+
+            h_inst = kernel32.GetModuleHandleW(None)
+            cls_name = f"MyServerLaserDot_{id(self)}"
+            wc = WNDCLASSEXW()
+            wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+            wc.lpfnWndProc = _wnd_proc
+            wc.hInstance = h_inst
+            wc.lpszClassName = cls_name
+            user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+            user32.RegisterClassExW(ctypes.byref(wc))
+
+            ex_style = 0x00080000 | 0x00000020 | 0x00000008 | 0x00000080 | 0x08000000
+            # WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+            hwnd = user32.CreateWindowExW(
+                ex_style,
+                cls_name,
+                "",
+                0x80000000,  # WS_POPUP
+                0,
+                0,
+                _LASER_SIZE,
+                _LASER_SIZE,
+                None,
+                None,
+                h_inst,
+                None,
+            )
+            if not hwnd:
+                self._ready.set()
+                return
+
+            if self._bgra_bytes is None:
+                self._bgra_bytes = _build_laser_bgra_bitmap(_LASER_SIZE)
+
+            hdc_screen = user32.GetDC(0)
+            hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = _LASER_SIZE
+            bmi.bmiHeader.biHeight = -_LASER_SIZE  # top-down DIB
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = 0  # BI_RGB
+            bits_ptr = ctypes.c_void_p()
+            h_bmp = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
+            if h_bmp and bits_ptr.value:
+                ctypes.memmove(bits_ptr, self._bgra_bytes, len(self._bgra_bytes))
+                old_bmp = gdi32.SelectObject(hdc_mem, h_bmp)
+                pt_dst = wintypes.POINT(self._x - _LASER_HALF, self._y - _LASER_HALF)
+                sz = wintypes.SIZE(_LASER_SIZE, _LASER_SIZE)
+                pt_src = wintypes.POINT(0, 0)
+                blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER, AC_SRC_ALPHA
+                user32.UpdateLayeredWindow.argtypes = [
+                    wintypes.HWND,
+                    wintypes.HDC,
+                    ctypes.POINTER(wintypes.POINT),
+                    ctypes.POINTER(wintypes.SIZE),
+                    wintypes.HDC,
+                    ctypes.POINTER(wintypes.POINT),
+                    wintypes.COLORREF,
+                    ctypes.POINTER(BLENDFUNCTION),
+                    wintypes.DWORD,
+                ]
+                user32.UpdateLayeredWindow(
+                    hwnd,
+                    hdc_screen,
+                    ctypes.byref(pt_dst),
+                    ctypes.byref(sz),
+                    hdc_mem,
+                    ctypes.byref(pt_src),
+                    0,
+                    ctypes.byref(blend),
+                    2,  # ULW_ALPHA
+                )
+                gdi32.SelectObject(hdc_mem, old_bmp)
+            if h_bmp:
+                gdi32.DeleteObject(h_bmp)
+            gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(0, hdc_screen)
+
+            self._hwnd = int(hwnd)
+            self._ready.set()
+            _sync_hwnd_state(hwnd)
+
+            msg_struct = wintypes.MSG()
+            while user32.GetMessageW(ctypes.byref(msg_struct), None, 0, 0) > 0:
+                user32.TranslateMessage(ctypes.byref(msg_struct))
+                user32.DispatchMessageW(ctypes.byref(msg_struct))
+
+            self._hwnd = None
+            try:
+                user32.UnregisterClassW(cls_name, h_inst)
+            except Exception:
+                pass
+        except Exception:
+            self._hwnd = None
+            self._ready.set()
+
+    def _notify_window(self) -> None:
+        if sys.platform != "win32":
+            return
+        hwnd = self._hwnd
+        if hwnd:
+            try:
+                ctypes.windll.user32.PostMessageW(ctypes.c_void_p(hwnd), self._sync_msg, 0, 0)
+            except Exception:
+                pass
+
+    def handle_event(self, ev: Dict[str, Any]) -> bool:
+        action = str(ev.get("action") or "move").strip().lower()
+        dx = max(-250, min(250, int(ev.get("dx", 0))))
+        dy = max(-250, min(250, int(ev.get("dy", 0))))
+        if action == "stop":
+            self.stop()
+            return True
+        if action not in ("start", "move"):
+            return False
+
+        if action == "start" or not self._active:
+            bounds = self._query_active_monitor_bounds()
+            with self._lock:
+                self._bounds = bounds
+                self._x = (bounds[0] + bounds[2]) // 2
+                self._y = (bounds[1] + bounds[3]) // 2
+                self._active = True
+            self._ensure_overlay_window()
+            if action == "move" and (dx != 0 or dy != 0):
+                with self._lock:
+                    l, t, r, b = self._bounds
+                    self._x = max(l, min(r - 1, self._x + dx))
+                    self._y = max(t, min(b - 1, self._y + dy))
+            self._notify_window()
+            return True
+
+        with self._lock:
+            l, t, r, b = self._bounds
+            self._x = max(l, min(r - 1, self._x + dx))
+            self._y = max(t, min(b - 1, self._y + dy))
+        self._notify_window()
+        return True
+
+    def stop(self) -> None:
+        with self._lock:
+            was_active = self._active
+            self._active = False
+        if was_active:
+            self._notify_window()
+
+    def shutdown(self) -> None:
+        self.stop()
+        if sys.platform == "win32":
+            hwnd = self._hwnd
+            if hwnd:
+                try:
+                    ctypes.windll.user32.PostMessageW(ctypes.c_void_p(hwnd), self._close_msg, 0, 0)
+                except Exception:
+                    pass
+
+
+_LASER = _LaserOverlayManager()
 
 
 def coalesce_remote_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -921,6 +1294,20 @@ def coalesce_remote_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 "dx": max(-200, min(200, int(prev.get("dx", 0)) + int(ev.get("dx", 0)))),
                 "dy": max(-200, min(200, int(prev.get("dy", 0)) + int(ev.get("dy", 0)))),
             }
+        elif (
+            et == "laser"
+            and str(ev.get("action") or "").lower() == "move"
+            and out
+            and str(out[-1].get("type") or "").lower() == "laser"
+            and str(out[-1].get("action") or "").lower() == "move"
+        ):
+            prev = out[-1]
+            out[-1] = {
+                "type": "laser",
+                "action": "move",
+                "dx": max(-250, min(250, int(prev.get("dx", 0)) + int(ev.get("dx", 0)))),
+                "dy": max(-250, min(250, int(prev.get("dy", 0)) + int(ev.get("dy", 0)))),
+            }
         elif et == "scroll" and out and str(out[-1].get("type") or "").lower() == "scroll":
             prev = out[-1]
             out[-1] = {
@@ -939,6 +1326,7 @@ _UDP_TYPE_PING = 1
 _UDP_TYPE_GAMEPAD = 2
 _UDP_TYPE_MOVE = 3
 _UDP_TYPE_RELEASE = 4
+_UDP_TYPE_LASER = 5
 
 
 class _DirectUdpServer:
@@ -1048,6 +1436,17 @@ class _DirectUdpServer:
             }
         if pkt_type == _UDP_TYPE_RELEASE:
             return pkt_type, seq, {"type": "gamepad_release"}
+        if pkt_type == _UDP_TYPE_LASER:
+            if len(payload) != 5:
+                return None
+            mode, dx, dy = struct.unpack("<Bhh", payload)
+            act = "start" if mode == 1 else ("move" if mode == 2 else "stop")
+            return pkt_type, seq, {
+                "type": "laser",
+                "action": act,
+                "dx": max(-250, min(250, int(dx))),
+                "dy": max(-250, min(250, int(dy))),
+            }
         return None
 
     def _send_pong(self, addr: Tuple[str, int], seq: int) -> None:
@@ -1114,13 +1513,16 @@ def dispatch_remote_input_event(ev: Dict[str, Any], log_fn: Optional[Callable[[s
     if ev_type == "gamepad_state":
         return _GAMEPAD.apply_state(ev, log_fn=log_fn)
     if ev_type == "gamepad_release":
-        _GAMEPAD.release()
+        _GAMEPAD.reset_inputs()
         return True
+    if ev_type == "laser":
+        return _LASER.handle_event(ev)
     return _DRIVER.dispatch(ev)
 
 
 def disconnect_active_remote_session() -> None:
     """Immediately drop any active controller/agent WebSocket (e.g. on toggle-off or revoke)."""
+    _LASER.shutdown()
     _GAMEPAD.release()
     with _ACTIVE_WS_LOCK:
         ws = _ACTIVE_WS
@@ -1196,6 +1598,7 @@ def _worker_loop(
                 if udp_srv is not None:
                     udp_srv.stop()
                     udp_srv = None
+                _LASER.stop()
                 _GAMEPAD.release()
                 timer_scope.release()
 
@@ -1245,7 +1648,8 @@ def _worker_loop(
                     mtype = str(parsed.get("type") or "").lower()
                     if mtype == "session_start":
                         timer_scope.acquire()
-                        _GAMEPAD.start_interpolator()
+                        _GAMEPAD.prewarm(log_fn=log_fn)
+                        _push_gamepad_status_if_ready()
                         if udp_srv is not None:
                             udp_srv.stop()
                             udp_srv = None
@@ -1289,6 +1693,7 @@ def _worker_loop(
             if udp_srv is not None:
                 udp_srv.stop()
                 udp_srv = None
+            _LASER.shutdown()
             _GAMEPAD.release()
             timer_scope.release()
             with _ACTIVE_WS_LOCK:

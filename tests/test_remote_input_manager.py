@@ -85,8 +85,43 @@ class TestRemoteInputManager(unittest.TestCase):
             fake_instance.right_joystick.assert_called_with(x_value=1000, y_value=-2000)
             st = gp_mgr.consume_status_notification()
             self.assertEqual(st, {"type": "gamepad_status", "backend": "xinput", "vigem_installed": True})
+            gp_mgr.reset_inputs()
+            self.assertIsNotNone(gp_mgr._gp)
+            self.assertEqual(fake_instance.report.wButtons, 0)
             gp_mgr.release()
             self.assertIsNone(gp_mgr._gp)
+
+    def test_virtual_xbox_gamepad_prewarm_and_direct_analog_without_interp_lag(self):
+        drv = rim._Win32InputDriver()
+        gp_mgr = rim._VirtualXboxGamepad(drv)
+
+        class _FakeReport:
+            def __init__(self):
+                self.wButtons = 0
+
+        fake_instance = mock.MagicMock()
+        fake_instance.report = _FakeReport()
+        fake_vg = mock.MagicMock()
+        fake_vg.VX360Gamepad.return_value = fake_instance
+
+        with mock.patch.dict(sys.modules, {"vgamepad": fake_vg}):
+            mode = gp_mgr.prewarm()
+            self.assertEqual(mode, "xinput")
+            st = gp_mgr.consume_status_notification()
+            self.assertEqual(st, {"type": "gamepad_status", "backend": "xinput", "vigem_installed": True})
+
+            fake_instance.update.reset_mock()
+            # Small incremental analog gyro steer (< 18000) must apply immediately with zero smoothing delay
+            gp_mgr.apply_state({"type": "gamepad_state", "buttons": 0, "lt": 0, "rt": 255, "lx": 1200, "ly": 0, "rx": 0, "ry": 0})
+            self.assertEqual(fake_instance.update.call_count, 1)
+            fake_instance.left_joystick.assert_called_with(x_value=1200, y_value=0)
+            gp_mgr.apply_state({"type": "gamepad_state", "buttons": 0, "lt": 0, "rt": 255, "lx": 2400, "ly": 0, "rx": 0, "ry": 0})
+            self.assertEqual(fake_instance.update.call_count, 2)
+            fake_instance.left_joystick.assert_called_with(x_value=2400, y_value=0)
+            # Duplicate identical state is skipped cleanly
+            gp_mgr.apply_state({"type": "gamepad_state", "buttons": 0, "lt": 0, "rt": 255, "lx": 2400, "ly": 0, "rx": 0, "ry": 0})
+            self.assertEqual(fake_instance.update.call_count, 2)
+            gp_mgr.release()
 
     def test_virtual_xbox_gamepad_keyboard_fallback_and_release(self):
         drv = rim._Win32InputDriver()
@@ -183,6 +218,60 @@ class TestRemoteInputManager(unittest.TestCase):
         pkt_rel = _sign(rim._UDP_TYPE_RELEASE, 2)
         dec_rel = udp.decode_packet(pkt_rel)
         self.assertEqual(dec_rel, (rim._UDP_TYPE_RELEASE, 2, {"type": "gamepad_release"}))
+
+        # Valid move with seq 3 -> accepted
+        pkt_mv = _sign(rim._UDP_TYPE_MOVE, 3, struct.pack("<hh", 18, -12))
+        self.assertEqual(udp.decode_packet(pkt_mv), (rim._UDP_TYPE_MOVE, 3, {"type": "move", "dx": 18, "dy": -12}))
+
+        # Valid laser start/move/stop with seq 4..6 -> accepted
+        pkt_l1 = _sign(rim._UDP_TYPE_LASER, 4, struct.pack("<Bhh", 1, 0, 0))
+        self.assertEqual(udp.decode_packet(pkt_l1), (rim._UDP_TYPE_LASER, 4, {"type": "laser", "action": "start", "dx": 0, "dy": 0}))
+        pkt_l2 = _sign(rim._UDP_TYPE_LASER, 5, struct.pack("<Bhh", 2, 24, -16))
+        self.assertEqual(udp.decode_packet(pkt_l2), (rim._UDP_TYPE_LASER, 5, {"type": "laser", "action": "move", "dx": 24, "dy": -16}))
+        pkt_l3 = _sign(rim._UDP_TYPE_LASER, 6, struct.pack("<Bhh", 0, 0, 0))
+        self.assertEqual(udp.decode_packet(pkt_l3), (rim._UDP_TYPE_LASER, 6, {"type": "laser", "action": "stop", "dx": 0, "dy": 0}))
+
+    def test_presentation_foreground_actions_and_laser_overlay(self):
+        drv = rim._Win32InputDriver()
+        with mock.patch.object(drv, "_emit_vk") as m_vk, \
+             mock.patch.object(drv, "_emit_vk_combo") as m_combo:
+            with mock.patch.object(drv, "_get_foreground_app_info", return_value=("powerpnt.exe", "deck.pptx - powerpoint")):
+                self.assertTrue(drv.dispatch({"type": "media", "action": "present_start"}))
+                m_vk.assert_any_call(0x74, up=False)
+                m_vk.assert_any_call(0x74, up=True)
+                self.assertTrue(drv.dispatch({"type": "media", "action": "present_current"}))
+                m_combo.assert_called_with([0x10], 0x74)
+            m_vk.reset_mock()
+            m_combo.reset_mock()
+            with mock.patch.object(drv, "_get_foreground_app_info", return_value=("chrome.exe", "my deck - google slides")):
+                self.assertTrue(drv.dispatch({"type": "media", "action": "present_start"}))
+                m_combo.assert_called_with([0x11], 0x74)
+            self.assertTrue(drv.dispatch({"type": "media", "action": "blackout"}))
+            m_vk.assert_any_call(0x42, up=False)
+            self.assertTrue(drv.dispatch({"type": "key", "name": "f5"}))
+            m_vk.assert_any_call(0x74, up=False)
+
+        bmp = rim._build_laser_bgra_bitmap()
+        self.assertEqual(len(bmp), rim._LASER_SIZE * rim._LASER_SIZE * 4)
+
+        laser = rim._LaserOverlayManager()
+        with mock.patch.object(laser, "_query_active_monitor_bounds", return_value=(100, 50, 1100, 850)):
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "start", "dx": 0, "dy": 0}))
+            self.assertTrue(laser._active)
+            self.assertEqual((laser._x, laser._y), (600, 450))
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "move", "dx": 9999, "dy": -9999}))
+            self.assertEqual((laser._x, laser._y), (850, 200))
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "stop", "dx": 0, "dy": 0}))
+            self.assertFalse(laser._active)
+
+        coalesced = rim.coalesce_remote_events([
+            {"type": "laser", "action": "start", "dx": 0, "dy": 0},
+            {"type": "laser", "action": "move", "dx": 10, "dy": -5},
+            {"type": "laser", "action": "move", "dx": 15, "dy": -8},
+            {"type": "laser", "action": "stop", "dx": 0, "dy": 0},
+        ])
+        self.assertEqual(len(coalesced), 3)
+        self.assertEqual(coalesced[1], {"type": "laser", "action": "move", "dx": 25, "dy": -13})
 
 
 if __name__ == "__main__":

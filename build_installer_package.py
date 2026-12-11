@@ -22,7 +22,7 @@ import zipfile
 BASE_BETA = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(BASE_BETA, "dist")
 STAGING_DIR = os.path.join(DIST_DIR, "staging_payload")
-VERSION = "4.11.19"
+VERSION = "4.11.20"
 APP_NAME = "My-Server by algitha BETA"
 
 ZEROTIER_MSI_FILENAME = "ZeroTier One.msi"
@@ -391,7 +391,12 @@ Root: HKCU; Subkey: "Software\\Classes\\AppUserModelId\\com.algithaproject.myser
 Filename: "msiexec.exe"; Parameters: "/i ""{{app}}\\resources\\deps\\zerotier\\ZeroTier One.msi"" /qn /norestart"; StatusMsg: "Installing ZeroTier One service..."; Flags: runhidden waituntilterminated; Check: NeedsZeroTierInstall
 Filename: "{{sys}}\\sc.exe"; Parameters: "config ZeroTierOneService start= auto"; Flags: runhidden waituntilterminated
 Filename: "{{sys}}\\sc.exe"; Parameters: "start ZeroTierOneService"; Flags: runhidden waituntilterminated
+Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall delete rule name=\"\"MyServer Desktop Core UDP\"\""; Flags: runhidden waituntilterminated
+Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall add rule name=\"\"MyServer Desktop Core UDP\"\" dir=in action=allow program=\"\"{{app}}\\myserver-core.exe\"\" enable=yes profile=any protocol=UDP"; Flags: runhidden waituntilterminated
 Filename: "{{app}}\\{{#MyAppExeName}}"; Description: "{{cm:LaunchProgram,{{#MyAppName}}}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+
+[UninstallRun]
+Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall delete rule name=\"\"MyServer Desktop Core UDP\"\""; Flags: runhidden waituntilterminated
 
 [Code]
 var

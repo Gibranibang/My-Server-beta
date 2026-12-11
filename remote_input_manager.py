@@ -1327,6 +1327,9 @@ _UDP_TYPE_GAMEPAD = 2
 _UDP_TYPE_MOVE = 3
 _UDP_TYPE_RELEASE = 4
 _UDP_TYPE_LASER = 5
+_UDP_TYPE_CLICK = 6
+_UDP_CLICK_BUTTONS = ("left", "right", "middle")
+_UDP_CLICK_ACTIONS = ("click", "down", "up", "dblclick")
 
 
 class _DirectUdpServer:
@@ -1447,6 +1450,17 @@ class _DirectUdpServer:
                 "dx": max(-250, min(250, int(dx))),
                 "dy": max(-250, min(250, int(dy))),
             }
+        if pkt_type == _UDP_TYPE_CLICK:
+            if len(payload) != 2:
+                return None
+            btn_idx, act_idx = struct.unpack("<BB", payload)
+            if btn_idx >= len(_UDP_CLICK_BUTTONS) or act_idx >= len(_UDP_CLICK_ACTIONS):
+                return None
+            return pkt_type, seq, {
+                "type": "click",
+                "button": _UDP_CLICK_BUTTONS[btn_idx],
+                "action": _UDP_CLICK_ACTIONS[act_idx],
+            }
         return None
 
     def _send_pong(self, addr: Tuple[str, int], seq: int) -> None:
@@ -1510,6 +1524,12 @@ class _DirectUdpServer:
 def dispatch_remote_input_event(ev: Dict[str, Any], log_fn: Optional[Callable[[str], None]] = None) -> bool:
     """Public dispatcher entry point (easy to mock in unit tests)."""
     ev_type = str(ev.get("type") or "").lower()
+    if ev_type == "gamepad_prepare":
+        _GAMEPAD.prewarm(log_fn=log_fn)
+        return True
+    if ev_type == "gamepad_disconnect":
+        _GAMEPAD.release()
+        return True
     if ev_type == "gamepad_state":
         return _GAMEPAD.apply_state(ev, log_fn=log_fn)
     if ev_type == "gamepad_release":
@@ -1648,8 +1668,6 @@ def _worker_loop(
                     mtype = str(parsed.get("type") or "").lower()
                     if mtype == "session_start":
                         timer_scope.acquire()
-                        _GAMEPAD.prewarm(log_fn=log_fn)
-                        _push_gamepad_status_if_ready()
                         if udp_srv is not None:
                             udp_srv.stop()
                             udp_srv = None
@@ -1678,7 +1696,7 @@ def _worker_loop(
                             on_toast_fn("Remote Control Terputus", "Sesi kontrol jarak jauh selesai.")
                     elif mtype not in ("pong", "ping"):
                         dispatch_remote_input_event(parsed, log_fn=log_fn)
-                        if mtype == "gamepad_state":
+                        if mtype in ("gamepad_prepare", "gamepad_state"):
                             _push_gamepad_status_if_ready()
         except Exception as exc:
             err_s = str(exc)

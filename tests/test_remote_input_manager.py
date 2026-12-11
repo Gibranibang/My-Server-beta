@@ -123,6 +123,37 @@ class TestRemoteInputManager(unittest.TestCase):
             self.assertEqual(fake_instance.update.call_count, 2)
             gp_mgr.release()
 
+    def test_gamepad_lifecycle_prepare_release_and_disconnect_via_dispatcher(self):
+        fake_instance = mock.MagicMock()
+        fake_instance.report = mock.MagicMock(wButtons=0)
+        fake_vg = mock.MagicMock()
+        fake_vg.VX360Gamepad.return_value = fake_instance
+
+        saved_gp = rim._GAMEPAD
+        rim._GAMEPAD = rim._VirtualXboxGamepad(rim._DRIVER)
+        try:
+            with mock.patch.dict(sys.modules, {"vgamepad": fake_vg}):
+                # Normal mouse/laser events never plug in VX360Gamepad
+                with mock.patch.object(rim._DRIVER, "_emit_mouse"):
+                    self.assertTrue(rim.dispatch_remote_input_event({"type": "move", "dx": 5, "dy": -3}))
+                self.assertEqual(fake_vg.VX360Gamepad.call_count, 0)
+
+                # Explicit prepare plugs in VX360Gamepad when entering Xbox layout
+                self.assertTrue(rim.dispatch_remote_input_event({"type": "gamepad_prepare"}))
+                self.assertEqual(fake_vg.VX360Gamepad.call_count, 1)
+                self.assertIsNotNone(rim._GAMEPAD._gp)
+
+                # In-game gamepad_release resets inputs without unplugging VX360Gamepad
+                self.assertTrue(rim.dispatch_remote_input_event({"type": "gamepad_release"}))
+                self.assertIsNotNone(rim._GAMEPAD._gp)
+
+                # Explicit gamepad_disconnect unplugs VX360Gamepad when leaving Xbox layout
+                self.assertTrue(rim.dispatch_remote_input_event({"type": "gamepad_disconnect"}))
+                self.assertIsNone(rim._GAMEPAD._gp)
+        finally:
+            rim._GAMEPAD.release()
+            rim._GAMEPAD = saved_gp
+
     def test_virtual_xbox_gamepad_keyboard_fallback_and_release(self):
         drv = rim._Win32InputDriver()
         gp_mgr = rim._VirtualXboxGamepad(drv)
@@ -231,6 +262,16 @@ class TestRemoteInputManager(unittest.TestCase):
         pkt_l3 = _sign(rim._UDP_TYPE_LASER, 6, struct.pack("<Bhh", 0, 0, 0))
         self.assertEqual(udp.decode_packet(pkt_l3), (rim._UDP_TYPE_LASER, 6, {"type": "laser", "action": "stop", "dx": 0, "dy": 0}))
 
+        # Valid click down/up/right/dblclick with seq 7..9 + invalid bounds rejected
+        pkt_cd = _sign(rim._UDP_TYPE_CLICK, 7, struct.pack("<BB", 0, 1))
+        self.assertEqual(udp.decode_packet(pkt_cd), (rim._UDP_TYPE_CLICK, 7, {"type": "click", "button": "left", "action": "down"}))
+        pkt_cu = _sign(rim._UDP_TYPE_CLICK, 8, struct.pack("<BB", 0, 2))
+        self.assertEqual(udp.decode_packet(pkt_cu), (rim._UDP_TYPE_CLICK, 8, {"type": "click", "button": "left", "action": "up"}))
+        pkt_cr = _sign(rim._UDP_TYPE_CLICK, 9, struct.pack("<BB", 1, 0))
+        self.assertEqual(udp.decode_packet(pkt_cr), (rim._UDP_TYPE_CLICK, 9, {"type": "click", "button": "right", "action": "click"}))
+        pkt_bad_clk = _sign(rim._UDP_TYPE_CLICK, 10, struct.pack("<BB", 5, 1))
+        self.assertIsNone(udp.decode_packet(pkt_bad_clk))
+
     def test_presentation_foreground_actions_and_laser_overlay(self):
         drv = rim._Win32InputDriver()
         with mock.patch.object(drv, "_emit_vk") as m_vk, \
@@ -272,6 +313,19 @@ class TestRemoteInputManager(unittest.TestCase):
         ])
         self.assertEqual(len(coalesced), 3)
         self.assertEqual(coalesced[1], {"type": "laser", "action": "move", "dx": 25, "dy": -13})
+
+
+        coalesced = rim.coalesce_remote_events([
+            {"type": "click", "button": "left", "action": "down"},
+            {"type": "move", "dx": 10, "dy": 5},
+            {"type": "move", "dx": 8, "dy": -2},
+            {"type": "click", "button": "left", "action": "up"},
+        ])
+        self.assertEqual(coalesced, [
+            {"type": "click", "button": "left", "action": "down"},
+            {"type": "move", "dx": 18, "dy": 3},
+            {"type": "click", "button": "left", "action": "up"},
+        ])
 
 
 if __name__ == "__main__":

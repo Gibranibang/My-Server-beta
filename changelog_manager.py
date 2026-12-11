@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.21",
+        "channel": "Beta",
+        "date": "2026-12-11",
+        "highlights": [
+            "Sinkronisasi status Xbox Controller kini terpisah ke `gamepad_prepare` dan `gamepad_disconnect`, sehingga controller virtual ViGEmBus hanya aktif ketika layout Xbox benar-benar dibuka (bukan saat memakai Touchpad/Presentation).",
+            "Dukungan penuh Direct LAN UDP untuk aksi klik terurut (`click`/`down`/`up`/`dblclick`) agar fitur double-tap & drag (tap-and-a-half drag) dan seleksi teks di Touchpad berjalan mulus tanpa delay atau race condition."
+        ]
+    },
+    {
         "version": "4.11.20",
         "channel": "Beta",
         "date": "2026-12-11",

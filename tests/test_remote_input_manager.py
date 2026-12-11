@@ -305,9 +305,10 @@ class TestRemoteInputManager(unittest.TestCase):
             self.assertTrue(laser.handle_event({"type": "laser", "action": "stop", "dx": 0, "dy": 0}))
             self.assertFalse(laser._active)
 
-        # Multi-monitor crossing: starts centered on active monitor, moves seamlessly onto secondary monitor
+        # Multi-monitor crossing: starts centered on active monitor, moves seamlessly onto secondary monitor; scope_active locks back
         with mock.patch.object(laser, "_query_active_monitor_bounds", return_value=(0, 0, 1920, 1080)), \
              mock.patch.object(laser, "_query_monitor_rects", return_value=[(0, 0, 1920, 1080), (1920, 0, 3840, 1200)]):
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "scope_all", "dx": 0, "dy": 0}))
             self.assertTrue(laser.handle_event({"type": "laser", "action": "start", "dx": 0, "dy": 0}))
             self.assertEqual((laser._x, laser._y), (960, 540))
             for _ in range(5):
@@ -319,7 +320,34 @@ class TestRemoteInputManager(unittest.TestCase):
             self.assertTrue(laser.handle_event({"type": "laser", "action": "move", "dx": 0, "dy": -250}))
             self.assertTrue(laser.handle_event({"type": "laser", "action": "move", "dx": 0, "dy": -250}))
             self.assertEqual((laser._x, laser._y), (2210, 0))
+            # Locking back to active display pulls dot cleanly onto Monitor 1
+            self.assertTrue(laser.handle_event({"type": "laser", "action": "scope_active", "dx": 0, "dy": 0}))
+            self.assertEqual((laser._x, laser._y), (1919, 0))
             laser.stop()
+
+        # Smart Slide Show detection prefers PowerPoint Slide Show monitor over Presenter View focus monitor
+        m1 = (0, 0, 1920, 1080)
+        m2 = (1920, 0, 3840, 1080)
+        picked = rim._select_presentation_spawn_bounds(
+            [
+                ("powerpoint presenter view", "pptframeclass", m1),
+                ("powerpoint slide show - [deck.pptx]", "screenclass", m2),
+            ],
+            [m1, m2],
+            m1,
+            fg_title="powerpoint presenter view",
+        )
+        self.assertEqual(picked, m2)
+        picked_browser = rim._select_presentation_spawn_bounds(
+            [
+                ("presenter view - google slides", "chrome_widgetwin_1", m1),
+                ("deck - google slides", "chrome_widgetwin_1", m2),
+            ],
+            [m1, m2],
+            m1,
+            fg_title="presenter view - google slides",
+        )
+        self.assertEqual(picked_browser, m2)
 
         coalesced = rim.coalesce_remote_events([
             {"type": "laser", "action": "start", "dx": 0, "dy": 0},

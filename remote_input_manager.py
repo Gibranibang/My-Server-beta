@@ -206,6 +206,163 @@ def _collect_local_lan_ipv4s() -> List[str]:
     return candidates[:8]
 
 
+def _open_ipv4_first_socket(host: str, port: int, timeout: float = 20.0) -> socket.socket:
+    """Connect TCP preferring IPv4 first so broken IPv6 DNS does not stall WebSocket agent startup."""
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        v4 = [ai for ai in infos if ai[0] == socket.AF_INET]
+        v6 = [ai for ai in infos if ai[0] == socket.AF_INET6]
+        last_err = None
+        for af, stype, proto, _, sa in (v4 + v6):
+            s = socket.socket(af, stype, proto)
+            s.settimeout(timeout)
+            try:
+                s.connect(sa)
+                return s
+            except Exception as exc:
+                last_err = exc
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        pass
+    return socket.create_connection((host, port), timeout=timeout)
+
+
+_FW_CHECKED_ONCE = False
+_FW_CHECK_LOCK = threading.Lock()
+
+
+def _ensure_udp_firewall_rule_async(log_fn: Optional[Callable[[str], None]] = None) -> None:
+    """Silently ensure Windows Firewall allows inbound UDP for current executable when elevated (no UAC prompts)."""
+    global _FW_CHECKED_ONCE
+    if sys.platform != "win32":
+        return
+    with _FW_CHECK_LOCK:
+        if _FW_CHECKED_ONCE:
+            return
+        _FW_CHECKED_ONCE = True
+
+    def _run():
+        try:
+            is_admin = bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            is_admin = False
+        if not is_admin:
+            return
+        exe_path = os.path.abspath(sys.executable or "")
+        if not exe_path or not os.path.isfile(exe_path):
+            return
+        try:
+            import subprocess
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            rule_name = "MyServer Desktop Core UDP"
+            chk = subprocess.run(
+                ["netsh", "advfirewall", "firewall", "show", "rule", f"name={rule_name}", "verbose"],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                creationflags=no_win,
+            )
+            out_l = (chk.stdout or "").lower()
+            if chk.returncode == 0 and exe_path.lower() in out_l and "allow" in out_l:
+                return
+            subprocess.run(
+                ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule_name}"],
+                capture_output=True,
+                timeout=6,
+                creationflags=no_win,
+            )
+            subprocess.run(
+                [
+                    "netsh",
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    f"name={rule_name}",
+                    "dir=in",
+                    "action=allow",
+                    f"program={exe_path}",
+                    "enable=yes",
+                    "profile=any",
+                    "protocol=UDP",
+                ],
+                capture_output=True,
+                timeout=6,
+                creationflags=no_win,
+            )
+            if log_fn:
+                log_fn(f"[RemoteInput] Aturan firewall Direct UDP disinkronkan untuk {os.path.basename(exe_path)}")
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, name="MyServerUdpFirewallSync", daemon=True).start()
+
+
+def _select_presentation_spawn_bounds(
+    window_infos: List[Tuple[str, str, Tuple[int, int, int, int]]],
+    monitors: List[Tuple[int, int, int, int]],
+    fg_bounds: Tuple[int, int, int, int],
+    fg_title: str = "",
+) -> Tuple[int, int, int, int]:
+    """Choose the best monitor for the laser dot, preferring Slide Show screens over Presenter View."""
+    if not monitors:
+        return fg_bounds
+
+    def _monitor_for_rect(rect: Tuple[int, int, int, int]) -> Optional[Tuple[int, int, int, int]]:
+        cx = (rect[0] + rect[2]) // 2
+        cy = (rect[1] + rect[3]) // 2
+        for ml, mt, mr, mb in monitors:
+            if ml <= cx < mr and mt <= cy < mb:
+                return (ml, mt, mr, mb)
+        return None
+
+    # 1. Explicit Slide Show window (e.g. PowerPoint 'screenClass', WPS / Impress Slide Show)
+    for title_l, cls_l, wrect in window_infos:
+        if "presenter view" in title_l:
+            continue
+        is_slide_cls = cls_l == "screenclass"
+        is_slide_title = (
+            "powerpoint slide show" in title_l
+            or "wps presentation slide show" in title_l
+            or ("slide show" in title_l and "presenter" not in title_l)
+            or ("peragaan slide" in title_l and "presenter" not in title_l)
+        )
+        if is_slide_cls or is_slide_title:
+            matched = _monitor_for_rect(wrect)
+            if matched is not None:
+                return matched
+
+    # 2. If foreground window is Presenter View (or notes window) across 2+ monitors, prefer the projection monitor
+    fg_l = str(fg_title or "").lower()
+    has_presenter_fg = "presenter view" in fg_l or any(
+        "presenter view" in t_l for t_l, _, _ in window_infos
+    )
+    if has_presenter_fg and len(monitors) > 1:
+        # First check any non-foreground monitor covered fullscreen by a browser/PDF/deck window
+        for title_l, _cls_l, wrect in window_infos:
+            if "presenter view" in title_l:
+                continue
+            matched = _monitor_for_rect(wrect)
+            if matched is None or matched == fg_bounds:
+                continue
+            mw = max(1, matched[2] - matched[0])
+            mh = max(1, matched[3] - matched[1])
+            ww = max(0, wrect[2] - wrect[0])
+            wh = max(0, wrect[3] - wrect[1])
+            if ww >= int(mw * 0.9) and wh >= int(mh * 0.9):
+                return matched
+        for m in monitors:
+            if m != fg_bounds:
+                return m
+
+    return fg_bounds
+
+
 class _SimpleWsClient:
     """Minimal blocking RFC 6455 WebSocket client over ws:// or wss:// with TCP_NODELAY and non-blocking drain."""
 
@@ -228,7 +385,7 @@ class _SimpleWsClient:
         if parsed.query:
             path_q = f"{path_q}?{parsed.query}"
 
-        raw_sock = socket.create_connection((host, port), timeout=self.timeout)
+        raw_sock = _open_ipv4_first_socket(host, port, timeout=self.timeout)
         try:
             raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         except Exception:
@@ -943,6 +1100,7 @@ class _LaserOverlayManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._active = False
+        self._multi_monitor = True
         self._bounds: Tuple[int, int, int, int] = (0, 0, 1920, 1080)
         self._monitors: List[Tuple[int, int, int, int]] = [(0, 0, 1920, 1080)]
         self._x = 960
@@ -1041,6 +1199,7 @@ class _LaserOverlayManager:
             user32.GetMonitorInfoW.restype = wintypes.BOOL
 
             fg = user32.GetForegroundWindow()
+            fg_bounds = (0, 0, max(320, int(user32.GetSystemMetrics(0) or 1920)), max(240, int(user32.GetSystemMetrics(1) or 1080)))
             hmon = user32.MonitorFromWindow(fg, 2)  # MONITOR_DEFAULTTONEAREST
             if hmon:
                 mi = MONITORINFO()
@@ -1048,10 +1207,53 @@ class _LaserOverlayManager:
                 if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
                     l, t, r, b = int(mi.rcMonitor.left), int(mi.rcMonitor.top), int(mi.rcMonitor.right), int(mi.rcMonitor.bottom)
                     if r > l and b > t:
-                        return (l, t, r, b)
-            w = int(user32.GetSystemMetrics(0) or 1920)
-            h = int(user32.GetSystemMetrics(1) or 1080)
-            return (0, 0, max(320, w), max(240, h))
+                        fg_bounds = (l, t, r, b)
+
+            # Query visible top-level windows to detect Slide Show displays (over Presenter View focus)
+            monitors = self._query_monitor_rects() or [fg_bounds]
+            if len(monitors) > 1:
+                WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, ctypes.c_ssize_t)
+                user32.EnumWindows.argtypes = [WNDENUMPROC, ctypes.c_ssize_t]
+                user32.EnumWindows.restype = wintypes.BOOL
+                user32.IsWindowVisible.argtypes = [wintypes.HWND]
+                user32.IsWindowVisible.restype = wintypes.BOOL
+                user32.IsIconic.argtypes = [wintypes.HWND]
+                user32.IsIconic.restype = wintypes.BOOL
+                user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+                user32.GetWindowRect.restype = wintypes.BOOL
+                user32.GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+                user32.GetWindowTextW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+
+                win_infos: List[Tuple[str, str, Tuple[int, int, int, int]]] = []
+                tbuf = ctypes.create_unicode_buffer(256)
+                cbuf = ctypes.create_unicode_buffer(128)
+
+                @WNDENUMPROC
+                def _win_cb(hwnd_val, _lparam):
+                    try:
+                        if not user32.IsWindowVisible(hwnd_val) or user32.IsIconic(hwnd_val):
+                            return True
+                        rc = wintypes.RECT()
+                        if not user32.GetWindowRect(hwnd_val, ctypes.byref(rc)):
+                            return True
+                        wl, wt, wr, wb = int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
+                        if (wr - wl) < 200 or (wb - wt) < 150:
+                            return True
+                        user32.GetWindowTextW(hwnd_val, tbuf, 256)
+                        user32.GetClassNameW(hwnd_val, cbuf, 128)
+                        win_infos.append((str(tbuf.value or "").lower(), str(cbuf.value or "").lower(), (wl, wt, wr, wb)))
+                    except Exception:
+                        pass
+                    return True
+
+                user32.EnumWindows(_win_cb, 0)
+                fg_title = ""
+                if fg:
+                    user32.GetWindowTextW(fg, tbuf, 256)
+                    fg_title = str(tbuf.value or "").lower()
+                return _select_presentation_spawn_bounds(win_infos, monitors, fg_bounds, fg_title=fg_title)
+
+            return fg_bounds
         except Exception:
             return (0, 0, 1920, 1080)
 
@@ -1070,6 +1272,7 @@ class _LaserOverlayManager:
         self._ready.wait(1.0)
 
     def _win32_loop(self) -> None:
+        _boost_current_thread_priority()
         try:
             import ctypes.wintypes as wintypes
 
@@ -1137,23 +1340,38 @@ class _LaserOverlayManager:
                 ]
 
             mgr = self
+            is_shown = False
 
             def _sync_hwnd_state(hwnd_val: int) -> None:
+                nonlocal is_shown
                 with mgr._lock:
                     is_on = mgr._active
                     px = mgr._x
                     py = mgr._y
                 if is_on:
-                    user32.SetWindowPos(
-                        hwnd_val,
-                        wintypes.HWND(-1),  # HWND_TOPMOST
-                        int(px - _LASER_HALF),
-                        int(py - _LASER_HALF),
-                        _LASER_SIZE,
-                        _LASER_SIZE,
-                        0x0001 | 0x0010 | 0x0040,  # SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
-                    )
-                else:
+                    if not is_shown:
+                        is_shown = True
+                        user32.SetWindowPos(
+                            hwnd_val,
+                            wintypes.HWND(-1),  # HWND_TOPMOST
+                            int(px - _LASER_HALF),
+                            int(py - _LASER_HALF),
+                            _LASER_SIZE,
+                            _LASER_SIZE,
+                            0x0001 | 0x0010 | 0x0040,  # SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW
+                        )
+                    else:
+                        user32.SetWindowPos(
+                            hwnd_val,
+                            None,
+                            int(px - _LASER_HALF),
+                            int(py - _LASER_HALF),
+                            0,
+                            0,
+                            0x0004 | 0x0001 | 0x0010,  # SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE
+                        )
+                elif is_shown:
+                    is_shown = False
                     user32.ShowWindow(hwnd_val, 0)  # SW_HIDE
 
             @WNDPROC
@@ -1283,6 +1501,16 @@ class _LaserOverlayManager:
         if action == "stop":
             self.stop()
             return True
+        if action in ("scope_active", "scope_all"):
+            allow_multi = action == "scope_all"
+            with self._lock:
+                self._multi_monitor = allow_multi
+                if self._active:
+                    rects = self._monitors if allow_multi else [self._bounds]
+                    self._x, self._y = self._clamp_to_monitors(self._x, self._y, rects)
+            if self._active:
+                self._notify_window()
+            return True
         if action not in ("start", "move"):
             return False
 
@@ -1302,12 +1530,14 @@ class _LaserOverlayManager:
             self._ensure_overlay_window()
             if action == "move" and (dx != 0 or dy != 0):
                 with self._lock:
-                    self._x, self._y = self._clamp_to_monitors(self._x + dx, self._y + dy, self._monitors)
+                    rects = self._monitors if self._multi_monitor else [self._bounds]
+                    self._x, self._y = self._clamp_to_monitors(self._x + dx, self._y + dy, rects)
             self._notify_window()
             return True
 
         with self._lock:
-            self._x, self._y = self._clamp_to_monitors(self._x + dx, self._y + dy, self._monitors)
+            rects = self._monitors if self._multi_monitor else [self._bounds]
+            self._x, self._y = self._clamp_to_monitors(self._x + dx, self._y + dy, rects)
         self._notify_window()
         return True
 
@@ -1510,7 +1740,12 @@ class _DirectUdpServer:
             if len(payload) != 5:
                 return None
             mode, dx, dy = struct.unpack("<Bhh", payload)
-            act = "start" if mode == 1 else ("move" if mode == 2 else "stop")
+            act = (
+                "start" if mode == 1 else
+                ("move" if mode == 2 else
+                 ("scope_active" if mode == 3 else
+                  ("scope_all" if mode == 4 else "stop")))
+            )
             return pkt_type, seq, {
                 "type": "laser",
                 "action": act,
@@ -1735,6 +1970,7 @@ def _worker_loop(
                     mtype = str(parsed.get("type") or "").lower()
                     if mtype == "session_start":
                         timer_scope.acquire()
+                        _ensure_udp_firewall_rule_async(log_fn=log_fn)
                         if udp_srv is not None:
                             udp_srv.stop()
                             udp_srv = None
@@ -1762,6 +1998,29 @@ def _worker_loop(
                         if on_toast_fn:
                             on_toast_fn("Remote Control Terputus", "Sesi kontrol jarak jauh selesai.")
                     elif mtype not in ("pong", "ping"):
+                        is_ws_pointer_move = (
+                            mtype == "move"
+                            or (mtype == "laser" and str(parsed.get("action") or "").lower() == "move")
+                        )
+                        if is_ws_pointer_move:
+                            mdx = int(parsed.get("dx", 0))
+                            mdy = int(parsed.get("dy", 0))
+                            steps = 3 if max(abs(mdx), abs(mdy)) >= 9 else (2 if max(abs(mdx), abs(mdy)) >= 4 else 1)
+                            if steps > 1:
+                                rem_x, rem_y = mdx, mdy
+                                for idx in range(steps):
+                                    sx = rem_x // (steps - idx)
+                                    sy = rem_y // (steps - idx)
+                                    rem_x -= sx
+                                    rem_y -= sy
+                                    if sx != 0 or sy != 0:
+                                        sub_ev = dict(parsed)
+                                        sub_ev["dx"] = sx
+                                        sub_ev["dy"] = sy
+                                        dispatch_remote_input_event(sub_ev, log_fn=log_fn)
+                                    if idx < steps - 1:
+                                        time.sleep(0.004)
+                                continue
                         dispatch_remote_input_event(parsed, log_fn=log_fn)
                         if mtype in ("gamepad_prepare", "gamepad_state"):
                             _push_gamepad_status_if_ready()

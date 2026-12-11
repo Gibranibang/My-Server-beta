@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.23",
+        "channel": "Beta",
+        "date": "2026-12-11",
+        "highlights": [
+            "Smart Slide Show Spawn pada Laser Pointer: otomatis mendeteksi layar Slide Show (PowerPoint/WPS/Slides) alih-alih muncul di layar Presenter View pribadi, serta mendukung switch `1 Screen` (terkunci) vs `All Screens` (multi-monitor).",
+            "Stabilitas Multi-User & Jalur WebSocket Relay: elevasi prioritas thread overlay laser + penghindaran redraw `SWP_SHOWWINDOW` berulang, micro-step smoothing di jalur WS Relay, IPv4-first WebSocket handshake, serta sinkronisasi firewall UDP saat runtime."
+        ]
+    },
+    {
         "version": "4.11.22",
         "channel": "Beta",
         "date": "2026-12-11",

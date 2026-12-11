@@ -37,6 +37,24 @@ _LAST_WRITTEN_SEQ = 0
 _LAST_REMOTE_WRITE_TS = 0.0
 _WORKER_START_TS = int(time.time())
 _CACHED_DEVICE_ID = None
+_ACTIVE_SESSION_SCOPE = ("", "", "")
+
+
+def _ensure_session_scope(conn: dict) -> tuple:
+    """Reset per-account cursor when backend URL, token, or username changes."""
+    global _ACTIVE_SESSION_SCOPE, _LAST_CLIP_ID, _WORKER_START_TS
+    cfg = conn if isinstance(conn, dict) else {}
+    scope = (
+        str(cfg.get("backend_url") or "").strip().rstrip("/"),
+        str(cfg.get("token") or "").strip(),
+        str(cfg.get("username") or "").strip().lower(),
+    )
+    with _EVENT_LOCK:
+        if scope != _ACTIVE_SESSION_SCOPE:
+            _ACTIVE_SESSION_SCOPE = scope
+            _LAST_CLIP_ID = None
+            _WORKER_START_TS = int(time.time())
+    return scope
 
 
 def _get_device_id() -> str:
@@ -536,6 +554,26 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict
                     pass
 
 
+def _extract_event_user(payload) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    data_obj = payload.get("data")
+    if isinstance(data_obj, dict) and data_obj.get("user") is not None:
+        return str(data_obj.get("user") or "").strip().lower()
+    if payload.get("user") is not None:
+        return str(payload.get("user") or "").strip().lower()
+    return ""
+
+
+def _should_accept_clip_payload(payload, conn: dict) -> bool:
+    """Reject cross-account SSE/clipboard events if payload carries another user's identity."""
+    ev_user = _extract_event_user(payload)
+    active_user = str((conn or {}).get("username") or "").strip().lower()
+    if ev_user and active_user and ev_user != active_user:
+        return False
+    return True
+
+
 def _extract_clip_item(payload):
     if not isinstance(payload, dict):
         return None
@@ -555,6 +593,7 @@ def _poll_latest_loop(get_connection_fn):
             break
         try:
             conn = get_connection_fn() or {}
+            _ensure_session_scope(conn)
             if not conn.get("receive_text", True) and not conn.get("receive_image", True):
                 continue
             backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
@@ -567,6 +606,8 @@ def _poll_latest_loop(get_connection_fn):
             )
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read(262144).decode("utf-8", errors="replace"))
+            if not _should_accept_clip_payload(data, conn):
+                continue
             item = _extract_clip_item(data)
             if item:
                 _handle_clipboard_event(backend_url, token, item, conn)
@@ -579,12 +620,12 @@ def _sse_loop(get_connection_fn):
     while not _STOP_EVENT.is_set():
         try:
             conn = get_connection_fn() or {}
+            scope = _ensure_session_scope(conn)
             if not conn.get("receive_text", True) and not conn.get("receive_image", True):
                 _SSE_CONNECTED.clear()
                 _STOP_EVENT.wait(8.0)
                 continue
-            backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
-            token = str(conn.get("token") or "").strip()
+            backend_url, token, active_user = scope
             if not backend_url or not token:
                 _SSE_CONNECTED.clear()
                 _STOP_EVENT.wait(5.0)
@@ -604,6 +645,15 @@ def _sse_loop(get_connection_fn):
                 for raw_line in resp:
                     if _STOP_EVENT.is_set():
                         break
+                    cur_conn = get_connection_fn() or conn
+                    cur_scope = (
+                        str(cur_conn.get("backend_url") or "").strip().rstrip("/"),
+                        str(cur_conn.get("token") or "").strip(),
+                        str(cur_conn.get("username") or "").strip().lower(),
+                    )
+                    if cur_scope != scope:
+                        _ensure_session_scope(cur_conn)
+                        break
                     line = raw_line.decode("utf-8", errors="replace").strip()
                     if line.startswith("event:"):
                         event_type = line[6:].strip()
@@ -611,10 +661,10 @@ def _sse_loop(get_connection_fn):
                         payload_str = line[5:].strip()
                         try:
                             payload = json.loads(payload_str)
-                            item = _extract_clip_item(payload)
-                            if item:
-                                fresh_conn = get_connection_fn() or conn
-                                _handle_clipboard_event(backend_url, token, item, fresh_conn)
+                            if _should_accept_clip_payload(payload, cur_conn):
+                                item = _extract_clip_item(payload)
+                                if item:
+                                    _handle_clipboard_event(backend_url, token, item, cur_conn)
                         except Exception:
                             pass
                         event_type = ""

@@ -12,6 +12,14 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.18",
+        "channel": "Beta",
+        "date": "2026-12-11",
+        "highlights": [
+            "Perbaikan keamanan kritikal isolasi Clipboard Sync lintas akun: worker kini selalu memakai token akun aktif (bukan Admin fallback), memverifikasi identitas akun pada payload SSE, dan mereset cursor saat ganti akun."
+        ]
+    },
+    {
         "version": "4.11.17",
         "channel": "Beta",
         "date": "2026-12-10",

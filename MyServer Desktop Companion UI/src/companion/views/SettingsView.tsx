@@ -882,6 +882,57 @@ export default function SettingsView() {
                 settingKey="autostart"
               />
               <SettingToggleRow
+                icon={ShieldCheck}
+                label={t("always_admin_label", isId ? "Selalu jalankan sebagai Administrator" : "Always run as Administrator")}
+                caption={t(
+                  "always_admin_desc",
+                  isId
+                    ? "Diperlukan agar Mode PC Gaming dapat mengontrol game berhak Administrator (seperti Genshin Impact). Meminta izin UAC Windows saat dibuka."
+                    : "Required for PC Gaming Mode to control elevated games (such as Genshin Impact). Prompts Windows UAC on launch."
+                )}
+                settingKey="alwaysRunAsAdmin"
+              />
+              {(Boolean(settings.isRunningAsAdmin) || Boolean(settings.alwaysRunAsAdmin)) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-sunken px-3 py-2 text-micro">
+                  {Boolean(settings.isRunningAsAdmin) ? (
+                    <Chip tone="success" size="sm">
+                      <ShieldCheck className="size-3" />
+                      {isId ? "Berjalan sebagai Administrator" : "Running as Administrator"}
+                    </Chip>
+                  ) : (
+                    <>
+                      <span className="text-ink-subtle">
+                        {isId
+                          ? "Sesi saat ini berjalan normal. Mulai ulang agar hak Administrator langsung aktif."
+                          : "Current session is standard. Restart elevated to apply immediately."}
+                      </span>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={async () => {
+                          const res = await api.restartAsAdmin?.()
+                          if (res?.success) {
+                            notify(
+                              isId ? "Membuka ulang dengan hak Administrator..." : "Restarting as Administrator...",
+                              "success"
+                            )
+                            await api.quit_app?.()
+                          } else {
+                            notify(
+                              res?.error || (isId ? "Permintaan Administrator dibatalkan." : "Administrator prompt cancelled."),
+                              "danger"
+                            )
+                          }
+                        }}
+                      >
+                        <RefreshCw className="size-3" />
+                        {isId ? "Mulai Ulang sebagai Admin" : "Restart as Admin"}
+                      </Button>
+                    </>
+                  )}
+                </div>
+              )}
+              <SettingToggleRow
                 icon={AppWindow}
                 label={t("openDashboard_label")}
                 caption={t(settings.openDashboard ? "openDashboard_on" : "openDashboard_off")}
@@ -1023,57 +1074,6 @@ export default function SettingsView() {
                   ViGEmBus Driver
                   <ExternalLink className="size-3" />
                 </a>
-              </div>
-            )}
-            <SettingToggleRow
-              icon={ShieldCheck}
-              label={t("always_admin_label", isId ? "Selalu jalankan sebagai Administrator" : "Always run as Administrator")}
-              caption={t(
-                "always_admin_desc",
-                isId
-                  ? "Diperlukan agar Mode PC Gaming dapat mengontrol game berhak Administrator (seperti Genshin Impact). Meminta izin UAC Windows saat dibuka."
-                  : "Required for PC Gaming Mode to control elevated games (such as Genshin Impact). Prompts Windows UAC on launch."
-              )}
-              settingKey="alwaysRunAsAdmin"
-            />
-            {(Boolean(settings.isRunningAsAdmin) || Boolean(settings.alwaysRunAsAdmin)) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-sunken px-3 py-2 text-micro">
-                {Boolean(settings.isRunningAsAdmin) ? (
-                  <Chip tone="success" size="sm">
-                    <ShieldCheck className="size-3" />
-                    {isId ? "Berjalan sebagai Administrator" : "Running as Administrator"}
-                  </Chip>
-                ) : (
-                  <>
-                    <span className="text-ink-subtle">
-                      {isId
-                        ? "Sesi saat ini berjalan normal. Mulai ulang agar hak Administrator langsung aktif."
-                        : "Current session is standard. Restart elevated to apply immediately."}
-                    </span>
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={async () => {
-                        const res = await api.restartAsAdmin?.()
-                        if (res?.success) {
-                          notify(
-                            isId ? "Membuka ulang dengan hak Administrator..." : "Restarting as Administrator...",
-                            "success"
-                          )
-                          await api.quit_app?.()
-                        } else {
-                          notify(
-                            res?.error || (isId ? "Permintaan Administrator dibatalkan." : "Administrator prompt cancelled."),
-                            "danger"
-                          )
-                        }
-                      }}
-                    >
-                      <RefreshCw className="size-3" />
-                      {isId ? "Mulai Ulang sebagai Admin" : "Restart as Admin"}
-                    </Button>
-                  </>
-                )}
               </div>
             )}
             <SettingToggleRow

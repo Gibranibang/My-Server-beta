@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.28",
+        "channel": "Beta",
+        "date": "2026-12-13",
+        "highlights": [
+            "Memindahkan pengaturan 'Selalu jalankan sebagai Administrator' dan banner relaunch UAC ke sub-menu Sistem & Startup pada Pengaturan Desktop Companion UI agar terorganisir sesuai kategorinya.",
+            "Sinkronisasi versi otomatis ke 4.11.28-beta di seluruh komponen Desktop & Tauri."
+        ]
+    },
+    {
         "version": "4.11.27",
         "channel": "Beta",
         "date": "2026-12-13",

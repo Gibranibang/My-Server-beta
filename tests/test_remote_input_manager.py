@@ -275,6 +275,36 @@ class TestRemoteInputManager(unittest.TestCase):
         self.assertEqual(udp.decode_packet(pkt_zm), (rim._UDP_TYPE_ZOOM, 11, {"type": "zoom", "delta": 90}))
         pkt_sc = _sign(rim._UDP_TYPE_SCROLL, 12, struct.pack("<hh", -12, 48))
         self.assertEqual(udp.decode_packet(pkt_sc), (rim._UDP_TYPE_SCROLL, 12, {"type": "scroll", "dx": -12, "dy": 48}))
+        pkt_kd = _sign(rim._UDP_TYPE_KEY, 13, struct.pack("<HB", 0x57, 1))
+        self.assertEqual(udp.decode_packet(pkt_kd), (rim._UDP_TYPE_KEY, 13, {"type": "key_vk", "vk": 0x57, "action": "down"}))
+        pkt_ku = _sign(rim._UDP_TYPE_KEY, 14, struct.pack("<HB", 0x57, 0))
+        self.assertEqual(udp.decode_packet(pkt_ku), (rim._UDP_TYPE_KEY, 14, {"type": "key_vk", "vk": 0x57, "action": "up"}))
+        pkt_kra = _sign(rim._UDP_TYPE_KEY, 15, struct.pack("<HB", 0, 3))
+        self.assertEqual(udp.decode_packet(pkt_kra), (rim._UDP_TYPE_KEY, 15, {"type": "key_release_all"}))
+        pkt_kbad = _sign(rim._UDP_TYPE_KEY, 16, struct.pack("<HB", 0xFFFF, 1))
+        self.assertIsNone(udp.decode_packet(pkt_kbad))
+
+    def test_pc_gaming_key_hold_release_and_release_all(self):
+        drv = rim._Win32InputDriver()
+        with mock.patch.object(drv, "_emit_vk") as m_vk:
+            self.assertTrue(drv.dispatch({"type": "key", "name": "w", "action": "down"}))
+            self.assertTrue(drv.dispatch({"type": "key", "name": "shift", "action": "down"}))
+            self.assertIn(0x57, drv._held_keys)
+            self.assertIn(0xA0, drv._held_keys)
+            m_vk.assert_any_call(0x57, up=False)
+            m_vk.assert_any_call(0xA0, up=False)
+
+            self.assertTrue(drv.dispatch({"type": "key", "name": "w", "action": "up"}))
+            self.assertNotIn(0x57, drv._held_keys)
+            m_vk.assert_any_call(0x57, up=True)
+
+            self.assertTrue(drv.dispatch({"type": "key_vk", "vk": 0x44, "action": "down"}))
+            self.assertTrue(drv.dispatch({"type": "key_release_all"}))
+            self.assertEqual(len(drv._held_keys), 0)
+            m_vk.assert_any_call(0xA0, up=True)
+            m_vk.assert_any_call(0x44, up=True)
+
+            self.assertFalse(drv.dispatch({"type": "key_vk", "vk": 0xFFFF, "action": "down"}))
 
     def test_presentation_foreground_actions_and_laser_overlay(self):
         drv = rim._Win32InputDriver()

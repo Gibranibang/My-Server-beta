@@ -41,12 +41,14 @@ def notify_connection_changed() -> None:
     _WORKER_WAKE.set()
     disconnect_active_remote_session()
 
-_NAV_VK_MAP = {
+_PC_KEY_VK_MAP = {
     "enter": 0x0D,
     "backspace": 0x08,
     "escape": 0x1B,
+    "esc": 0x1B,
     "tab": 0x09,
     "space": 0x20,
+    "caps": 0x14,
     "up": 0x26,
     "down": 0x28,
     "left": 0x25,
@@ -55,9 +57,37 @@ _NAV_VK_MAP = {
     "end": 0x23,
     "pageup": 0x21,
     "pagedown": 0x22,
-    "f5": 0x74,
-    "f11": 0x7A,
+    "insert": 0x2D,
+    "delete": 0x2E,
+    "shift": 0xA0,
+    "lshift": 0xA0,
+    "rshift": 0xA1,
+    "ctrl": 0xA2,
+    "lctrl": 0xA2,
+    "rctrl": 0xA3,
+    "alt": 0xA4,
+    "lalt": 0xA4,
+    "ralt": 0xA5,
+    "minus": 0xBD,
+    "equal": 0xBB,
+    "lbracket": 0xDB,
+    "rbracket": 0xDD,
+    "semicolon": 0xBA,
+    "quote": 0xDE,
+    "comma": 0xBC,
+    "period": 0xBE,
+    "slash": 0xBF,
+    "backtick": 0xC0,
+    **{chr(c): (0x41 + (c - ord("a"))) for c in range(ord("a"), ord("z") + 1)},
+    **{str(d): (0x30 + d) for d in range(10)},
+    **{f"f{n}": (0x70 + n - 1) for n in range(1, 13)},
 }
+_NAV_VK_MAP = _PC_KEY_VK_MAP
+_ALLOWED_KEY_VKS = frozenset(_PC_KEY_VK_MAP.values())
+_EXTENDED_KEY_VKS = frozenset({
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5,
+})
 
 _MEDIA_VK_MAP = {
     "play_pause": 0xB3,
@@ -594,15 +624,18 @@ class _Win32InputDriver:
     MOUSEEVENTF_MIDDLEUP = 0x0040
     MOUSEEVENTF_WHEEL = 0x0800
     MOUSEEVENTF_HWHEEL = 0x01000
+    KEYEVENTF_EXTENDEDKEY = 0x0001
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_UNICODE = 0x0004
 
     def __init__(self):
         self._initialized = False
         self._send_input = None
+        self._map_vk = None
         self._INPUT = None
         self._MOUSEINPUT = None
         self._KEYBDINPUT = None
+        self._held_keys: set = set()
 
     def _ensure_init(self) -> bool:
         if self._initialized:
@@ -657,6 +690,7 @@ class _Win32InputDriver:
             self._MOUSEINPUT = MOUSEINPUT
             self._KEYBDINPUT = KEYBDINPUT
             self._send_input = ctypes.windll.user32.SendInput
+            self._map_vk = ctypes.windll.user32.MapVirtualKeyW
             return True
         except Exception:
             self._send_input = None
@@ -672,9 +706,24 @@ class _Win32InputDriver:
     def _emit_vk(self, vk: int, up: bool = False) -> None:
         if not self._ensure_init():
             return
+        scan = 0
+        if self._map_vk is not None:
+            try:
+                scan = int(self._map_vk(vk, 0)) & 0xFF
+            except Exception:
+                scan = 0
+        flags = self.KEYEVENTF_KEYUP if up else 0
+        if vk in _EXTENDED_KEY_VKS:
+            flags |= self.KEYEVENTF_EXTENDEDKEY
         inp = self._INPUT(type=self.INPUT_KEYBOARD)
-        inp.ki = self._KEYBDINPUT(wVk=vk, wScan=0, dwFlags=(self.KEYEVENTF_KEYUP if up else 0), time=0, dwExtraInfo=0)
+        inp.ki = self._KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
         self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))
+
+    def release_all_keys(self) -> None:
+        held = list(self._held_keys)
+        self._held_keys.clear()
+        for vk in held:
+            self._emit_vk(vk, up=True)
 
     def _emit_vk_combo(self, mods: List[int], vk: int) -> None:
         for mod in mods:
@@ -804,11 +853,40 @@ class _Win32InputDriver:
             self._emit_vk(vk, up=True)
             return True
         if ev_type == "key":
-            vk = _NAV_VK_MAP.get(str(ev.get("name") or "").lower())
+            vk = _PC_KEY_VK_MAP.get(str(ev.get("name") or "").lower())
             if not vk:
                 return False
-            self._emit_vk(vk, up=False)
-            self._emit_vk(vk, up=True)
+            act = str(ev.get("action") or "press").lower()
+            if act == "down":
+                self._emit_vk(vk, up=False)
+                self._held_keys.add(vk)
+            elif act == "up":
+                self._emit_vk(vk, up=True)
+                self._held_keys.discard(vk)
+            else:
+                self._emit_vk(vk, up=False)
+                self._emit_vk(vk, up=True)
+            return True
+        if ev_type == "key_vk":
+            act = str(ev.get("action") or "press").lower()
+            if act == "release_all":
+                self.release_all_keys()
+                return True
+            vk = int(ev.get("vk", 0))
+            if vk not in _ALLOWED_KEY_VKS:
+                return False
+            if act == "down":
+                self._emit_vk(vk, up=False)
+                self._held_keys.add(vk)
+            elif act == "up":
+                self._emit_vk(vk, up=True)
+                self._held_keys.discard(vk)
+            else:
+                self._emit_vk(vk, up=False)
+                self._emit_vk(vk, up=True)
+            return True
+        if ev_type == "key_release_all":
+            self.release_all_keys()
             return True
         if ev_type == "text":
             txt = str(ev.get("text") or "")[:120]
@@ -1641,8 +1719,10 @@ _UDP_TYPE_LASER = 5
 _UDP_TYPE_CLICK = 6
 _UDP_TYPE_ZOOM = 7
 _UDP_TYPE_SCROLL = 8
+_UDP_TYPE_KEY = 9
 _UDP_CLICK_BUTTONS = ("left", "right", "middle")
 _UDP_CLICK_ACTIONS = ("click", "down", "up", "dblclick")
+_UDP_KEY_ACTIONS = ("up", "down", "press", "release_all")
 
 
 class _DirectUdpServer:
@@ -1796,6 +1876,22 @@ class _DirectUdpServer:
                 "dx": max(-240, min(240, int(dx))),
                 "dy": max(-240, min(240, int(dy))),
             }
+        if pkt_type == _UDP_TYPE_KEY:
+            if len(payload) != 3:
+                return None
+            vk, act_idx = struct.unpack("<HB", payload)
+            if act_idx >= len(_UDP_KEY_ACTIONS):
+                return None
+            act_name = _UDP_KEY_ACTIONS[act_idx]
+            if act_name == "release_all":
+                return pkt_type, seq, {"type": "key_release_all"}
+            if vk not in _ALLOWED_KEY_VKS:
+                return None
+            return pkt_type, seq, {
+                "type": "key_vk",
+                "vk": int(vk),
+                "action": act_name,
+            }
         return None
 
     def _send_pong(self, addr: Tuple[str, int], seq: int) -> None:
@@ -1879,6 +1975,7 @@ def disconnect_active_remote_session() -> None:
     """Immediately drop any active controller/agent WebSocket (e.g. on toggle-off or revoke)."""
     _LASER.shutdown()
     _GAMEPAD.release()
+    _DRIVER.release_all_keys()
     with _ACTIVE_WS_LOCK:
         ws = _ACTIVE_WS
     if ws is not None:
@@ -1955,6 +2052,7 @@ def _worker_loop(
                     udp_srv = None
                 _LASER.stop()
                 _GAMEPAD.release()
+                _DRIVER.release_all_keys()
                 timer_scope.release()
 
             while not _WORKER_STOP.is_set():
@@ -2072,6 +2170,7 @@ def _worker_loop(
                 udp_srv = None
             _LASER.shutdown()
             _GAMEPAD.release()
+            _DRIVER.release_all_keys()
             timer_scope.release()
             with _ACTIVE_WS_LOCK:
                 if _ACTIVE_WS is ws:

@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.25",
+        "channel": "Beta",
+        "date": "2026-12-13",
+        "highlights": [
+            "Dukungan penuh PC Gaming Mode via Direct UDP (_UDP_TYPE_KEY = 9) dan WebSocket Relay dengan hardware scan codes (MapVirtualKeyW + KEYEVENTF_EXTENDEDKEY).",
+            "Key hold/release tracking (_held_keys & release_all_keys) yang aman untuk kombinasi tombol tahan (WASD, Shift, Ctrl, Alt, klik tahan) dan pelepasan otomatis saat sesi berakhir.",
+            "Sinkronisasi preset controller (Xbox & PC Gaming), kustomisasi bentuk/transparansi tombol, dan perbaikan orientasi gyro."
+        ]
+    },
+    {
         "version": "4.11.24",
         "channel": "Beta",
         "date": "2026-12-11",

@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.28"
+APP_VERSION_NUMBER = "4.11.29"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2592,14 +2592,7 @@ def clean_webview_cache(base_dir=None):
 
 
     if not base_dir:
-
-
-
-
-
-
-
-        base_dir = config_manager.get_base_dir()
+        base_dir = config_manager.get_data_dir() if hasattr(config_manager, "get_data_dir") else config_manager.get_base_dir()
 
 
 
@@ -3529,7 +3522,7 @@ def run_app_window(url, title=None, width=1150, height=750, target_server_id=Non
             creds = config_manager.get_server_credentials(srv, act_p)
             u_name = creds.get("username", "")
             p_pass = creds.get("password", "")
-            base_dir = config_manager.get_base_dir()
+            base_dir = config_manager.get_data_dir() if hasattr(config_manager, "get_data_dir") else config_manager.get_base_dir()
             profile_folder = (
                 f"_backend_{_sanitize_profile_folder_name(smb_cfg_w.get('username') or 'default')}"
                 if (is_backend_fm and smb_src_w == "backend")
@@ -9783,6 +9776,7 @@ def get_local_syncthing_api_key(cfg=None):
 
 
 
+        os.path.join(config_manager.get_data_dir() if hasattr(config_manager, "get_data_dir") else config_manager.get_base_dir(), "data", "syncthing", "config.xml"),
         os.path.join(config_manager.get_base_dir(), "data", "syncthing", "config.xml"),
 
 
@@ -13516,7 +13510,7 @@ def execute_backup_dialog(target_file=""):
     if not dest_zip.lower().endswith(".zip"):
         dest_zip = f"{dest_zip}.zip"
 
-    base_dir = config_manager.get_base_dir()
+    base_dir = config_manager.get_data_dir() if hasattr(config_manager, "get_data_dir") else config_manager.get_base_dir()
     cfg_file = os.path.join(base_dir, "config.json")
     data_dir = os.path.join(base_dir, "data")
     dest_abs = os.path.abspath(dest_zip)
@@ -13659,7 +13653,7 @@ def execute_restore_dialog(target_file="", skip_confirm=False):
         if not dialog_helper.prompt_confirm(confirm_title, confirm_msg):
             return {"cancelled": True}
 
-    app_dir = os.path.abspath(config_manager.get_base_dir())
+    app_dir = os.path.abspath(config_manager.get_data_dir() if hasattr(config_manager, "get_data_dir") else config_manager.get_base_dir())
     cfg_path = os.path.join(app_dir, "config.json")
     cfg_tmp_path = os.path.join(app_dir, "config.json.restore.tmp")
     bak_path = os.path.join(app_dir, "config.json.bak")
@@ -39254,29 +39248,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
         if path == "/api/debug_log":
-
-
-
-
-
-
-
-            with open(os.path.join(os.path.dirname(__file__), "dom_metrics.json"), "w") as f:
-
-
-
-
-
-
-
+            _dm_dir = config_manager.get_data_dir() if hasattr(config_manager, "get_data_dir") else os.path.dirname(__file__)
+            with open(os.path.join(_dm_dir, "dom_metrics.json"), "w") as f:
                 json.dump(body, f, indent=2)
-
-
-
-
-
-
-
             self._send_json({"success": True})
 
 
@@ -40335,15 +40309,9 @@ def start_server(port=DEFAULT_PORT, parent_pid=0):
 
 
 
-    # Tulis juga ke sandbox lokal untuk kemudahan debug
-
-
-
-
-
-
-
-    local_port_file = os.path.join(os.path.dirname(__file__), "core.port")
+    # Tulis juga ke folder data writable
+    _lp_dir = config_manager.get_data_dir() if hasattr(config_manager, "get_data_dir") else os.path.dirname(__file__)
+    local_port_file = os.path.join(_lp_dir, "core.port")
 
 
 

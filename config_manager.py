@@ -279,6 +279,63 @@ def get_base_dir():
     return d
 
 
+_MIGRATED_DATA_DIRS = set()
+
+
+def _migrate_legacy_install_config_once(install_dir, data_dir):
+    norm_data = os.path.abspath(data_dir)
+    norm_inst = os.path.abspath(install_dir)
+    if norm_data == norm_inst or norm_data in _MIGRATED_DATA_DIRS:
+        return
+    _MIGRATED_DATA_DIRS.add(norm_data)
+    dst_cfg = os.path.join(norm_data, "config.json")
+    dst_bak = os.path.join(norm_data, "config.json.bak")
+    src_cfg = os.path.join(norm_inst, "config.json")
+    src_bak = os.path.join(norm_inst, "config.json.bak")
+    if not os.path.exists(dst_cfg):
+        for candidate in (src_cfg, src_bak):
+            if os.path.exists(candidate) and os.path.getsize(candidate) > 0:
+                try:
+                    with open(candidate, "r", encoding="utf-8") as f:
+                        parsed = json.load(f)
+                    if isinstance(parsed, dict):
+                        tmp_dst = dst_cfg + ".mig.tmp"
+                        with open(tmp_dst, "w", encoding="utf-8") as out_f:
+                            json.dump(parsed, out_f, indent=4)
+                            out_f.flush()
+                            os.fsync(out_f.fileno())
+                        os.replace(tmp_dst, dst_cfg)
+                        shutil.copy2(dst_cfg, dst_bak)
+                        break
+                except Exception:
+                    pass
+    src_data = os.path.join(norm_inst, "data")
+    dst_data = os.path.join(norm_data, "data")
+    if os.path.isdir(src_data) and not os.path.exists(dst_data):
+        try:
+            shutil.copytree(src_data, dst_data, dirs_exist_ok=True)
+        except Exception:
+            pass
+
+
+def get_data_dir():
+    """Mengembalikan direktori data user yang aman ditulis (terpisah dari Program Files)."""
+    override = (os.environ.get("MYSERVER_DATA_DIR") or "").strip()
+    if override:
+        data_dir = os.path.abspath(override)
+    elif sys.platform == "win32" and getattr(sys, "frozen", False):
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip() or os.path.expanduser("~")
+        data_dir = os.path.abspath(os.path.join(local_app, "MyServer"))
+    else:
+        data_dir = os.path.abspath(get_base_dir())
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+    except Exception:
+        pass
+    _migrate_legacy_install_config_once(get_base_dir(), data_dir)
+    return data_dir
+
+
 def sanitize_name(name):
     return re.sub(r'[\\/*?:"<>|]', "", name).strip()
 
@@ -613,7 +670,7 @@ def migrate_config_schema(cfg):
         cfg["open_dashboard_on_launch"] = False
         modified = True
     servers = cfg.get("servers", [])
-    base_dir = get_base_dir()
+    base_dir = get_data_dir()
 
     needs_server_migration = any("connections" not in s for s in servers)
     if needs_server_migration:
@@ -788,7 +845,7 @@ def _is_native_config_io():
 def load_or_create_config():
     global _config_mem_cache
     with _config_lock:
-        base_dir = get_base_dir()
+        base_dir = get_data_dir()
         config_path = os.path.join(base_dir, "config.json")
         bak_path = os.path.join(base_dir, "config.json.bak")
         native_io = _is_native_config_io()
@@ -854,7 +911,7 @@ def save_config(config):
         _config_mem_cache = None
         with _dynamic_remote_info_lock:
             _dynamic_remote_info_cache.clear()
-        base_dir = get_base_dir()
+        base_dir = get_data_dir()
         config_path = os.path.join(base_dir, "config.json")
         bak_path = os.path.join(base_dir, "config.json.bak")
         tmp_path = os.path.join(base_dir, "config.json.tmp")
@@ -900,7 +957,12 @@ def save_config(config):
                         }
                 except OSError:
                     _config_mem_cache = None
-        except Exception:
+        except Exception as exc:
+            try:
+                import logger_manager
+                logger_manager.log_warning(f"[ConfigManager] Gagal menyimpan config ke {config_path}: {exc}", module="ConfigManager")
+            except Exception:
+                pass
             try:
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
@@ -914,7 +976,7 @@ def reset_config():
         _config_mem_cache = None
         with _dynamic_remote_info_lock:
             _dynamic_remote_info_cache.clear()
-        base_dir = get_base_dir()
+        base_dir = get_data_dir()
         for fname in ("config.json", "config.json.bak", "config.json.tmp"):
             p = os.path.join(base_dir, fname)
             try:

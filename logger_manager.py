@@ -29,24 +29,41 @@ def get_base_app_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def _get_writable_data_dir():
+    """Mengembalikan direktori data yang aman ditulis (terpisah dari Program Files)."""
+    try:
+        import config_manager
+        if hasattr(config_manager, "get_data_dir"):
+            return config_manager.get_data_dir()
+    except Exception:
+        pass
+    override = (os.environ.get("MYSERVER_DATA_DIR") or "").strip()
+    if override:
+        return os.path.abspath(override)
+    if sys.platform == "win32" and getattr(sys, "frozen", False):
+        local_app = (os.environ.get("LOCALAPPDATA") or "").strip() or os.path.expanduser("~")
+        return os.path.abspath(os.path.join(local_app, "MyServer"))
+    return get_base_app_dir()
+
+
 def get_default_log_dir():
-    """Mengembalikan direktori log default (<app_dir>/logs)."""
-    return os.path.join(get_base_app_dir(), "logs")
+    """Mengembalikan direktori log default (<data_dir>/logs)."""
+    return os.path.join(_get_writable_data_dir(), "logs")
 
 
 def get_configured_log_dir():
     """Membaca folder log yang dikonfigurasi pengguna dari config.json."""
-    base_dir = get_base_app_dir()
-    cfg_path = os.path.join(base_dir, "config.json")
-    if os.path.exists(cfg_path):
-        try:
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                custom_dir = data.get("log_directory", "").strip()
-                if custom_dir and os.path.exists(custom_dir):
-                    return custom_dir
-        except Exception:
-            pass
+    for d in (_get_writable_data_dir(), get_base_app_dir()):
+        cfg_path = os.path.join(d, "config.json")
+        if os.path.exists(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    custom_dir = data.get("log_directory", "").strip()
+                    if custom_dir and os.path.exists(custom_dir):
+                        return custom_dir
+            except Exception:
+                pass
     return get_default_log_dir()
 
 
@@ -62,10 +79,15 @@ def setup_application_logging(custom_dir=None, force_reconfigure=False):
         if _logger_instance is not None and not force_reconfigure and _log_dir_path == target_dir:
             return _logger_instance
 
+        fallback_dir = os.path.join(
+            (os.environ.get("LOCALAPPDATA") or "").strip() or _get_writable_data_dir(),
+            "MyServer",
+            "logs",
+        )
         try:
             os.makedirs(target_dir, exist_ok=True)
         except Exception:
-            target_dir = os.path.join(os.environ.get("LOCALAPPDATA", get_base_app_dir()), "MyServer", "logs")
+            target_dir = fallback_dir
             os.makedirs(target_dir, exist_ok=True)
 
         _log_dir_path = target_dir
@@ -85,6 +107,10 @@ def setup_application_logging(custom_dir=None, force_reconfigure=False):
                 logger.removeHandler(old_h)
 
         if not logger.handlers:
+            formatter = logging.Formatter(
+                fmt="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S"
+            )
             try:
                 handler = RotatingFileHandler(
                     _log_file_path,
@@ -93,15 +119,27 @@ def setup_application_logging(custom_dir=None, force_reconfigure=False):
                     encoding="utf-8",
                     delay=False
                 )
-                formatter = logging.Formatter(
-                    fmt="[%(asctime)s] [%(levelname)s] [%(name)s] %(message)s",
-                    datefmt="%Y-%m-%d %H:%M:%S"
-                )
                 handler.setFormatter(formatter)
                 handler.setLevel(logging.INFO)
                 logger.addHandler(handler)
             except Exception:
-                pass
+                try:
+                    if os.path.abspath(target_dir) != os.path.abspath(fallback_dir):
+                        os.makedirs(fallback_dir, exist_ok=True)
+                        _log_dir_path = fallback_dir
+                        _log_file_path = os.path.join(fallback_dir, "myserver.log")
+                        handler = RotatingFileHandler(
+                            _log_file_path,
+                            maxBytes=5 * 1024 * 1024,
+                            backupCount=3,
+                            encoding="utf-8",
+                            delay=False
+                        )
+                        handler.setFormatter(formatter)
+                        handler.setLevel(logging.INFO)
+                        logger.addHandler(handler)
+                except Exception:
+                    pass
 
         _logger_instance = logger
         return logger
@@ -118,16 +156,21 @@ def set_configured_log_dir(new_dir):
     if not clean_dir or not os.path.exists(clean_dir):
         return {"success": False, "error": f"Direktori '{clean_dir}' tidak ditemukan"}
 
-    base_dir = get_base_app_dir()
-    cfg_path = os.path.join(base_dir, "config.json")
+    data_dir = _get_writable_data_dir()
+    cfg_path = os.path.join(data_dir, "config.json")
     try:
+        os.makedirs(data_dir, exist_ok=True)
         cfg = {}
         if os.path.exists(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
         cfg["log_directory"] = clean_dir
-        with open(cfg_path, "w", encoding="utf-8") as f:
+        tmp_cfg = cfg_path + ".tmp"
+        with open(tmp_cfg, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_cfg, cfg_path)
     except Exception as e:
         return {"success": False, "error": f"Gagal menyimpan config: {e}"}
 
@@ -148,16 +191,20 @@ def set_configured_log_dir(new_dir):
 
 
 def reset_log_dir_to_default():
-    """Mengembalikan folder penyimpanan log ke bawaan (<app_dir>/logs)."""
-    base_dir = get_base_app_dir()
-    cfg_path = os.path.join(base_dir, "config.json")
+    """Mengembalikan folder penyimpanan log ke bawaan (<data_dir>/logs)."""
+    data_dir = _get_writable_data_dir()
+    cfg_path = os.path.join(data_dir, "config.json")
     try:
         if os.path.exists(cfg_path):
             with open(cfg_path, "r", encoding="utf-8") as f:
                 cfg = json.load(f)
             cfg.pop("log_directory", None)
-            with open(cfg_path, "w", encoding="utf-8") as f:
+            tmp_cfg = cfg_path + ".tmp"
+            with open(tmp_cfg, "w", encoding="utf-8") as f:
                 json.dump(cfg, f, indent=2, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_cfg, cfg_path)
     except Exception as e:
         return {"success": False, "error": f"Gagal menyimpan config: {e}"}
 

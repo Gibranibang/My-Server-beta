@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.29",
+        "channel": "Beta",
+        "date": "2026-12-13",
+        "highlights": [
+            "Memisahkan seluruh penyimpanan data runtime (config.json, log default, profil WebView2, backup/restore) ke direktori %LOCALAPPDATA%\\MyServer agar instalasi standar di Drive C (C:\\Program Files) berjalan penuh tanpa PermissionError.",
+            "Migrasi otomatis satu kali dari config.json lama di folder instalasi serta tetap memprioritaskan folder log kustom (log_directory) di partisi mana pun pilihan pengguna.",
+            "Menghilangkan penanganan error diam-diam saat penyimpanan config gagal dan menambahkan pencatatan peringatan yang jelas."
+        ]
+    },
+    {
         "version": "4.11.28",
         "channel": "Beta",
         "date": "2026-12-13",

@@ -188,6 +188,26 @@ fn non_empty_str(val: Option<&serde_json::Value>) -> bool {
 }
 
 fn resolve_config_path() -> Option<std::path::PathBuf> {
+    if let Ok(custom_dir) = std::env::var("MYSERVER_DATA_DIR") {
+        let trimmed = custom_dir.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed).join("config.json");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            let p = std::path::PathBuf::from(local_appdata)
+                .join("MyServer")
+                .join("config.json");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             let exe_cfg = exe_dir.join("config.json");

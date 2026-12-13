@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.26",
+        "channel": "Beta",
+        "date": "2026-12-13",
+        "highlights": [
+            "Sintesis keyboard Win32 berbasis hardware scan codes penuh (KEYEVENTF_SCANCODE dengan wVk=0 via MapVirtualKeyW MAPVK_VK_TO_VSC_EX + KEYEVENTF_EXTENDEDKEY) agar tombol PC Gaming terbaca di game DirectInput dan Raw Input.",
+            "Deteksi blokir Windows UIPI (_uipi_blocked & get_remote_input_status()) serta tipe argumen ctypes SendInput/MapVirtualKeyW yang eksplisit.",
+            "Perluasan batas delta pergerakan mouse MOUSEEVENTF_MOVE hingga [-300, 300] untuk responsivitas flick cepat di FPS/TPS."
+        ]
+    },
+    {
         "version": "4.11.25",
         "channel": "Beta",
         "date": "2026-12-13",

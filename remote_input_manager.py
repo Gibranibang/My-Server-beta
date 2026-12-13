@@ -627,6 +627,8 @@ class _Win32InputDriver:
     KEYEVENTF_EXTENDEDKEY = 0x0001
     KEYEVENTF_KEYUP = 0x0002
     KEYEVENTF_UNICODE = 0x0004
+    KEYEVENTF_SCANCODE = 0x0008
+    MAPVK_VK_TO_VSC_EX = 4
 
     def __init__(self):
         self._initialized = False
@@ -636,6 +638,7 @@ class _Win32InputDriver:
         self._MOUSEINPUT = None
         self._KEYBDINPUT = None
         self._held_keys: set = set()
+        self._uipi_blocked: bool = False
 
     def _ensure_init(self) -> bool:
         if self._initialized:
@@ -690,34 +693,57 @@ class _Win32InputDriver:
             self._MOUSEINPUT = MOUSEINPUT
             self._KEYBDINPUT = KEYBDINPUT
             self._send_input = ctypes.windll.user32.SendInput
+            self._send_input.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_int]
+            self._send_input.restype = ctypes.c_uint
             self._map_vk = ctypes.windll.user32.MapVirtualKeyW
+            self._map_vk.argtypes = [ctypes.c_uint, ctypes.c_uint]
+            self._map_vk.restype = ctypes.c_uint
             return True
         except Exception:
             self._send_input = None
             return False
+
+    def _send_one(self, inp) -> bool:
+        if not self._ensure_init():
+            return False
+        sent = int(self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp)))
+        if sent > 0:
+            self._uipi_blocked = False
+            return True
+        self._uipi_blocked = True
+        return False
 
     def _emit_mouse(self, dx: int = 0, dy: int = 0, data: int = 0, flags: int = 0) -> None:
         if not self._ensure_init():
             return
         inp = self._INPUT(type=self.INPUT_MOUSE)
         inp.mi = self._MOUSEINPUT(dx=dx, dy=dy, mouseData=ctypes.c_ulong(data & 0xFFFFFFFF), dwFlags=flags, time=0, dwExtraInfo=0)
-        self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))
+        self._send_one(inp)
 
     def _emit_vk(self, vk: int, up: bool = False) -> None:
         if not self._ensure_init():
             return
-        scan = 0
+        raw_scan = 0
         if self._map_vk is not None:
             try:
-                scan = int(self._map_vk(vk, 0)) & 0xFF
+                raw_scan = int(self._map_vk(vk, self.MAPVK_VK_TO_VSC_EX))
+                if raw_scan == 0:
+                    raw_scan = int(self._map_vk(vk, 0))
             except Exception:
-                scan = 0
-        flags = self.KEYEVENTF_KEYUP if up else 0
-        if vk in _EXTENDED_KEY_VKS:
-            flags |= self.KEYEVENTF_EXTENDEDKEY
+                raw_scan = 0
         inp = self._INPUT(type=self.INPUT_KEYBOARD)
-        inp.ki = self._KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
-        self._send_input(1, ctypes.byref(inp), ctypes.sizeof(inp))
+        if raw_scan != 0:
+            # Synthesize hardware scan codes (wVk=0) so DirectInput/RawInput games register keys.
+            scan = raw_scan & 0xFF
+            is_ext = ((raw_scan >> 8) in (0xE0, 0xE1)) or (vk in _EXTENDED_KEY_VKS)
+            flags = self.KEYEVENTF_SCANCODE | (self.KEYEVENTF_KEYUP if up else 0) | (self.KEYEVENTF_EXTENDEDKEY if is_ext else 0)
+            inp.ki = self._KEYBDINPUT(wVk=0, wScan=scan, dwFlags=flags, time=0, dwExtraInfo=0)
+        else:
+            flags = self.KEYEVENTF_KEYUP if up else 0
+            if vk in _EXTENDED_KEY_VKS:
+                flags |= self.KEYEVENTF_EXTENDEDKEY
+            inp.ki = self._KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=0)
+        self._send_one(inp)
 
     def release_all_keys(self) -> None:
         held = list(self._held_keys)
@@ -803,8 +829,8 @@ class _Win32InputDriver:
     def dispatch(self, ev: Dict[str, Any]) -> bool:
         ev_type = str(ev.get("type") or "").lower()
         if ev_type == "move":
-            dx = max(-200, min(200, int(ev.get("dx", 0))))
-            dy = max(-200, min(200, int(ev.get("dy", 0))))
+            dx = max(-300, min(300, int(ev.get("dx", 0))))
+            dy = max(-300, min(300, int(ev.get("dy", 0))))
             self._emit_mouse(dx=dx, dy=dy, flags=self.MOUSEEVENTF_MOVE)
             return True
         if ev_type == "click":
@@ -1674,8 +1700,8 @@ def coalesce_remote_events(events: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             prev = out[-1]
             out[-1] = {
                 "type": "move",
-                "dx": max(-200, min(200, int(prev.get("dx", 0)) + int(ev.get("dx", 0)))),
-                "dy": max(-200, min(200, int(prev.get("dy", 0)) + int(ev.get("dy", 0)))),
+                "dx": max(-300, min(300, int(prev.get("dx", 0)) + int(ev.get("dx", 0)))),
+                "dy": max(-300, min(300, int(prev.get("dy", 0)) + int(ev.get("dy", 0)))),
             }
         elif (
             et == "laser"
@@ -1827,8 +1853,8 @@ class _DirectUdpServer:
             dx, dy = struct.unpack("<hh", payload)
             return pkt_type, seq, {
                 "type": "move",
-                "dx": max(-200, min(200, int(dx))),
-                "dy": max(-200, min(200, int(dy))),
+                "dx": max(-300, min(300, int(dx))),
+                "dy": max(-300, min(300, int(dy))),
             }
         if pkt_type == _UDP_TYPE_RELEASE:
             return pkt_type, seq, {"type": "gamepad_release"}
@@ -1950,6 +1976,14 @@ class _DirectUdpServer:
                         self._status_notify_fn()
                     except Exception:
                         pass
+
+
+def get_remote_input_status() -> Dict[str, Any]:
+    """Return lightweight diagnostics for PC/gamepad input synthesis."""
+    return {
+        "uipi_blocked": bool(_DRIVER._uipi_blocked),
+        "held_keys": len(_DRIVER._held_keys),
+    }
 
 
 def dispatch_remote_input_event(ev: Dict[str, Any], log_fn: Optional[Callable[[str], None]] = None) -> bool:

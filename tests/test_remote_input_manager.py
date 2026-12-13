@@ -31,7 +31,7 @@ class TestRemoteInputManager(unittest.TestCase):
              mock.patch.object(drv, "_emit_vk") as m_vk, \
              mock.patch.object(drv, "_emit_unicode_char") as m_uni:
             self.assertTrue(drv.dispatch({"type": "move", "dx": 500, "dy": -500}))
-            m_mouse.assert_called_once_with(dx=200, dy=-200, flags=drv.MOUSEEVENTF_MOVE)
+            m_mouse.assert_called_once_with(dx=300, dy=-300, flags=drv.MOUSEEVENTF_MOVE)
 
             self.assertTrue(drv.dispatch({"type": "media", "action": "play_pause"}))
             self.assertEqual(m_vk.call_count, 2)
@@ -305,6 +305,60 @@ class TestRemoteInputManager(unittest.TestCase):
             m_vk.assert_any_call(0x44, up=True)
 
             self.assertFalse(drv.dispatch({"type": "key_vk", "vk": 0xFFFF, "action": "down"}))
+
+    def test_win32_scancode_emission_and_uipi_detection(self):
+        class _FakeKI:
+            def __init__(self, wVk=0, wScan=0, dwFlags=0, time=0, dwExtraInfo=0):
+                self.wVk = wVk
+                self.wScan = wScan
+                self.dwFlags = dwFlags
+                self.time = time
+                self.dwExtraInfo = dwExtraInfo
+
+        class _FakeInput:
+            def __init__(self, type=0):
+                self.type = type
+                self.ki = None
+
+        drv = rim._Win32InputDriver()
+        drv._initialized = True
+        drv._INPUT = _FakeInput
+        drv._KEYBDINPUT = _FakeKI
+        sent_calls = []
+
+        def fake_send(_n, ref, _sz):
+            sent_calls.append(ref._obj.ki)
+            return 1
+
+        def fake_map(vk, mode):
+            if mode == drv.MAPVK_VK_TO_VSC_EX:
+                return {0x57: 0x11, 0x26: 0xE048}.get(vk, 0)
+            return 0
+
+        drv._send_input = fake_send
+        drv._map_vk = fake_map
+        with mock.patch("remote_input_manager.ctypes.byref", side_effect=lambda obj: mock.Mock(_obj=obj)), \
+             mock.patch("remote_input_manager.ctypes.sizeof", return_value=40):
+            drv._emit_vk(0x57, up=False)
+            drv._emit_vk(0x57, up=True)
+            drv._emit_vk(0x26, up=False)
+            drv._emit_vk(0xB3, up=False)
+
+            self.assertEqual(sent_calls[0].wVk, 0)
+            self.assertEqual(sent_calls[0].wScan, 0x11)
+            self.assertEqual(sent_calls[0].dwFlags, drv.KEYEVENTF_SCANCODE)
+            self.assertEqual(sent_calls[1].dwFlags, drv.KEYEVENTF_SCANCODE | drv.KEYEVENTF_KEYUP)
+            self.assertEqual(sent_calls[2].wVk, 0)
+            self.assertEqual(sent_calls[2].wScan, 0x48)
+            self.assertEqual(sent_calls[2].dwFlags, drv.KEYEVENTF_SCANCODE | drv.KEYEVENTF_EXTENDEDKEY)
+            self.assertEqual(sent_calls[3].wVk, 0xB3)
+            self.assertEqual(sent_calls[3].wScan, 0)
+            self.assertEqual(sent_calls[3].dwFlags, 0)
+            self.assertFalse(drv._uipi_blocked)
+
+            drv._send_input = lambda _n, _r, _s: 0
+            drv._emit_vk(0x57, up=False)
+            self.assertTrue(drv._uipi_blocked)
 
     def test_presentation_foreground_actions_and_laser_overlay(self):
         drv = rim._Win32InputDriver()

@@ -201,6 +201,8 @@ export interface Settings {
   clipboardSendImage?: boolean
   clipboardReceiveImage?: boolean
   remoteInputEnabled?: boolean
+  alwaysRunAsAdmin?: boolean
+  isRunningAsAdmin?: boolean
   allowCrossAccountOpen?: boolean
   autoAcceptCrossAccount?: boolean
   shareReceiveDir?: string

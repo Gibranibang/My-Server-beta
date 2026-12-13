@@ -191,6 +191,19 @@ class TestAccountSwitchEcosystem(unittest.TestCase):
 
         self.assertNotIn(("srv-1", "backend", "bob"), reg_keys)
 
+    def test_always_run_as_admin_compat_tokens_and_settings_payload(self):
+        self.assertEqual(core._parse_compat_tokens("~ HIGHDPIAWARE RUNASADMIN "), ["HIGHDPIAWARE", "RUNASADMIN"])
+        self.assertEqual(core._parse_compat_tokens(""), [])
+        cfg = {"always_run_as_admin": True}
+        with mock.patch.object(core.config_manager, "load_or_create_config", return_value=cfg), \
+             mock.patch.object(core, "is_autorun_enabled", return_value=False), \
+             mock.patch.object(core, "is_explorer_context_menu_enabled", return_value=False), \
+             mock.patch.object(core, "is_running_as_admin", return_value=False), \
+             mock.patch.object(core, "_get_backend_health_info", return_value={"online": False}):
+            payload = core._build_load_settings_payload()
+        self.assertTrue(payload["alwaysRunAsAdmin"])
+        self.assertFalse(payload["isRunningAsAdmin"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.26"
+APP_VERSION_NUMBER = "4.11.27"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2295,6 +2295,103 @@ def set_autorun(enable=True):
         return False
 
 
+_APPCOMPAT_LAYERS_KEY = r"Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers"
+
+
+def is_running_as_admin() -> bool:
+    """Mengembalikan True bila proses saat ini berjalan dengan hak Administrator Windows."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _parse_compat_tokens(raw_val: str) -> list:
+    tokens = []
+    for tok in str(raw_val or "").split():
+        clean = tok.strip()
+        if clean and clean != "~":
+            tokens.append(clean)
+    return tokens
+
+
+def is_always_run_as_admin_enabled() -> bool:
+    """Mengecek apakah flag RUNASADMIN pada HKCU AppCompatFlags\\Layers aktif untuk biner GUI."""
+    cfg = config_manager.load_or_create_config()
+    if sys.platform != "win32":
+        return bool(cfg.get("always_run_as_admin", False))
+    wreg = _get_winreg_module()
+    gui = get_gui_executable_path()
+    if wreg is None or not gui:
+        return bool(cfg.get("always_run_as_admin", False))
+    try:
+        with wreg.OpenKey(wreg.HKEY_CURRENT_USER, _APPCOMPAT_LAYERS_KEY, 0, wreg.KEY_READ) as key:
+            val, _ = wreg.QueryValueEx(key, gui)
+            tokens = [t.upper() for t in _parse_compat_tokens(str(val or ""))]
+            return "RUNASADMIN" in tokens
+    except Exception:
+        return False
+
+
+def set_always_run_as_admin(enable: bool = True) -> bool:
+    """Mengatur atau menghapus flag RUNASADMIN pada HKCU AppCompatFlags\\Layers untuk biner GUI."""
+    if sys.platform != "win32":
+        return True
+    wreg = _get_winreg_module()
+    gui = get_gui_executable_path()
+    if wreg is None or not gui:
+        return False
+    try:
+        key = wreg.CreateKeyEx(wreg.HKEY_CURRENT_USER, _APPCOMPAT_LAYERS_KEY, 0, wreg.KEY_ALL_ACCESS)
+        try:
+            existing_val, _ = wreg.QueryValueEx(key, gui)
+        except FileNotFoundError:
+            existing_val = ""
+        tokens = [t for t in _parse_compat_tokens(str(existing_val or "")) if t.upper() != "RUNASADMIN"]
+        if enable:
+            tokens.append("RUNASADMIN")
+        if tokens:
+            wreg.SetValueEx(key, gui, 0, wreg.REG_SZ, "~ " + " ".join(tokens))
+        else:
+            try:
+                wreg.DeleteValue(key, gui)
+            except FileNotFoundError:
+                pass
+        wreg.CloseKey(key)
+        return True
+    except Exception:
+        return False
+
+
+def launch_elevated_gui_instance():
+    """Meluncurkan ulang aplikasi GUI dengan hak Administrator via UAC ShellExecuteW('runas')."""
+    if sys.platform != "win32":
+        return False, "Admin elevation is only supported on Windows."
+    gui = get_gui_executable_path()
+    if not gui or not os.path.exists(gui):
+        return False, "Desktop executable not found."
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        work_dir = os.path.dirname(gui) or None
+        rc = shell32.ShellExecuteW(None, "runas", gui, "--elevated-relaunch", work_dir, 1)
+        if int(rc or 0) > 32:
+            return True, ""
+        return False, "Permintaan Administrator (UAC) dibatalkan atau ditolak."
+    except Exception as exc:
+        return False, str(exc)
+
+
 _EXPLORER_CTX_SHELL_TARGETS = (
     (r"Software\Classes\*\shell\MyServerShare", "Share via MyServer", "--share", "%1"),
     (r"Software\Classes\*\shell\MyServerQuickShare", "Quick Share via MyServer", "--quick-share", "%1"),
@@ -2424,6 +2521,8 @@ def _build_load_settings_payload() -> dict:
     cfg = config_manager.load_or_create_config()
     return {
         "autostart": is_autorun_enabled(),
+        "alwaysRunAsAdmin": is_always_run_as_admin_enabled(),
+        "isRunningAsAdmin": is_running_as_admin(),
         "explorerContextMenuEnabled": is_explorer_context_menu_enabled(),
         "explorerHotkeyEnabled": bool(cfg.get("explorer_hotkey_enabled", True)),
         "openDashboard": bool(cfg.get("open_dashboard_on_launch", False)),
@@ -34950,6 +35049,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                             remote_input_manager.disconnect_active_remote_session()
                     except Exception:
                         pass
+                if "alwaysRunAsAdmin" in settings:
+                    want_admin = bool(settings["alwaysRunAsAdmin"])
+                    set_always_run_as_admin(want_admin)
+                    cfg["always_run_as_admin"] = want_admin
                 if "allowCrossAccountOpen" in settings:
                     cfg["allow_cross_account_open"] = bool(settings["allowCrossAccountOpen"])
                     _signal_sse_reconnect()
@@ -39072,6 +39175,11 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
+
+        if path == "/api/restart_as_admin":
+            ok, err = launch_elevated_gui_instance()
+            self._send_json({"success": bool(ok), "error": str(err or "")})
+            return
 
         if path == "/api/quit_app":
 

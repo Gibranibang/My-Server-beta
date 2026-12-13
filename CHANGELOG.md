@@ -1,5 +1,8 @@
 # Changelog MyServer Desktop
 
+## [v4.11.27 - Beta] - 2026-12-13
+
+
 ## [v4.11.26 - Beta] - 2026-12-13
 
 

@@ -1154,6 +1154,10 @@ pub fn run() {
             );
         }
     }
+    if std::env::args().any(|a| a == "--elevated-relaunch") {
+        // Wait for the non-elevated instance to release the single-instance lock after quit.
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+    }
     trace_log("app_lib::run entered");
     let app = tauri::Builder::default()
         .manage(wizard_state::WizardWindowState::default())

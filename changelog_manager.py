@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.27",
+        "channel": "Beta",
+        "date": "2026-12-13",
+        "highlights": [
+            "Menambahkan pengaturan 'Selalu jalankan sebagai Administrator' berbasis Windows AppCompatFlags (RUNASADMIN) serta tombol 'Mulai Ulang sebagai Admin' via UAC.",
+            "Penanganan '--elevated-relaunch' aman di Tauri single-instance lock agar relaunch Administrator berlangsung mulus tanpa bentrok proses.",
+            "Indikator status 'Berjalan sebagai Administrator' pada Pengaturan Companion UI untuk kompatibilitas game Elevated seperti Genshin Impact."
+        ]
+    },
+    {
         "version": "4.11.26",
         "channel": "Beta",
         "date": "2026-12-13",

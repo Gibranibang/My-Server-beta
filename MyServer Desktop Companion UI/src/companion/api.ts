@@ -142,6 +142,10 @@ export interface CompanionApi {
 
   saveSettings(settings: Settings): Promise<void>
 
+  restartAsAdmin?(): Promise<{ success: boolean; error?: string }>
+
+  quit_app?(): Promise<void>
+
 
 
   /** Zip the configuration; resolves with the saved file name. */
@@ -704,6 +708,10 @@ export const DEFAULT_SETTINGS: Settings = {
 
   remoteInputEnabled: false,
 
+  alwaysRunAsAdmin: false,
+
+  isRunningAsAdmin: false,
+
   allowCrossAccountOpen: false,
 
   autoAcceptCrossAccount: false,
@@ -1152,6 +1160,12 @@ export function createMockApi(): CompanionApi {
     async probeUrl(url: string) {
       return { reachable: true, latency_ms: 12, status: 200, url }
     },
+
+    async restartAsAdmin() {
+      return { success: true }
+    },
+
+    async quit_app() {},
 
     async hideFlyout() {},
 

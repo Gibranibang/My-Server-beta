@@ -722,6 +722,20 @@ export function createRealApi(): CompanionApi {
 
     },
 
+    async restartAsAdmin() {
+      try {
+        const api = await getPyApi()
+        if (api && api.restart_as_admin) {
+          const res = await api.restart_as_admin()
+          if (res && typeof res.success === "boolean") return res
+        }
+      } catch (err) {
+        console.error("[RealApi] Restart as admin error:", err)
+        return { success: false, error: extractErrorMessage(err, "Gagal membuka ulang sebagai Administrator.") }
+      }
+      return { success: false, error: "Layanan backend tidak tersedia." }
+    },
+
 
 
     async createBackup() {

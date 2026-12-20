@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v4.11.30 - Beta] - 2026-12-20
+- Perbaikan auto-run startup pada mode Administrator menggunakan Windows Task Scheduler (HighestAvailable) serta pembersihan entri HKCU Run yang diblokir UAC.
+- Perbaikan visibilitas drive SMB di File Explorer saat berjalan sebagai Administrator (EnableLinkedConnections=1 dan mirroring sesi non-elevated Explorer).
+- Perluasan fitur klik kanan Share to Mobile (MyServer) untuk seluruh file dan folder di semua partisi (lokal, USB, SMB) dengan streaming chunked dan notifikasi Windows Toast.
+- Stabilitas identitas Connected Devices dengan desktop_device_id persisten di config.json dan prioritas akun Backend.
+
 ## [v4.11.29 - Beta] - 2026-12-13
 
 

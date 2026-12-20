@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.29"
+APP_VERSION_NUMBER = "4.11.30"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -451,6 +451,7 @@ REG_RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
 AUTORUN_KEY_NAME = "MyServerCompanion"
+AUTORUN_TASK_NAME = "MyServerCompanionAutoStart"
 
 
 def _init_core_auth_token() -> str:
@@ -1788,79 +1789,272 @@ def _read_autorun_registry_value():
 
 
 
-def is_autorun_enabled():
+def _current_windows_user_id() -> str:
+    """Mengembalikan identitas akun Windows aktif (DOMAIN\\User atau User) untuk Task Scheduler."""
+    user = str(os.environ.get("USERNAME") or "").strip()
+    domain = str(os.environ.get("USERDOMAIN") or "").strip()
+    if user and domain:
+        return f"{domain}\\{user}"
+    return user
 
 
+def _build_autorun_task_xml(exe_path: str, user_id: str = "") -> str:
+    """Membangun definisi XML Task Scheduler v1.2 untuk auto-start mode Administrator (HighestAvailable)."""
+    import ntpath
+    from xml.sax.saxutils import escape as _xml_escape
+
+    clean_exe = str(exe_path or "").strip().strip('"')
+    work_dir = ntpath.dirname(clean_exe) if "\\" in clean_exe else os.path.dirname(clean_exe)
+    esc_exe = _xml_escape(clean_exe)
+    esc_dir = _xml_escape(work_dir)
+    esc_user = _xml_escape(str(user_id or "").strip())
+    trigger_user_xml = f"\n      <UserId>{esc_user}</UserId>" if esc_user else ""
+    principal_user_xml = f"\n      <UserId>{esc_user}</UserId>" if esc_user else ""
+    work_dir_xml = f"\n      <WorkingDirectory>{esc_dir}</WorkingDirectory>" if esc_dir else ""
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        '  <RegistrationInfo>\n'
+        '    <Description>MyServer Desktop Auto-Start (Administrator Mode)</Description>\n'
+        '  </RegistrationInfo>\n'
+        '  <Triggers>\n'
+        '    <LogonTrigger>\n'
+        '      <Enabled>true</Enabled>'
+        f'{trigger_user_xml}\n'
+        '    </LogonTrigger>\n'
+        '  </Triggers>\n'
+        '  <Principals>\n'
+        '    <Principal id="Author">'
+        f'{principal_user_xml}\n'
+        '      <LogonType>InteractiveToken</LogonType>\n'
+        '      <RunLevel>HighestAvailable</RunLevel>\n'
+        '    </Principal>\n'
+        '  </Principals>\n'
+        '  <Settings>\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
+        '    <AllowHardTerminate>false</AllowHardTerminate>\n'
+        '    <StartWhenAvailable>true</StartWhenAvailable>\n'
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n'
+        '    <IdleSettings>\n'
+        '      <StopOnIdleEnd>false</StopOnIdleEnd>\n'
+        '      <RestartOnIdle>false</RestartOnIdle>\n'
+        '    </IdleSettings>\n'
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>\n'
+        '    <Enabled>true</Enabled>\n'
+        '    <Hidden>false</Hidden>\n'
+        '    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n'
+        '    <WakeToRun>false</WakeToRun>\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n'
+        '    <Priority>7</Priority>\n'
+        '  </Settings>\n'
+        '  <Actions Context="Author">\n'
+        '    <Exec>\n'
+        f'      <Command>{esc_exe}</Command>'
+        f'{work_dir_xml}\n'
+        '    </Exec>\n'
+        '  </Actions>\n'
+        '</Task>\n'
+    )
 
 
+def _run_schtasks(args, elevate_if_needed: bool = False, timeout_sec: float = 10.0):
+    """Menjalankan schtasks.exe secara tersembunyi, dengan opsi elevasi UAC bila belum Admin."""
+    if sys.platform != "win32":
+        return False, "not windows"
+    arg_list = [str(a) for a in (args or [])]
+    if is_running_as_admin() or not elevate_if_needed:
+        try:
+            res = subprocess.run(
+                ["schtasks.exe"] + arg_list,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=0x08000000,
+                timeout=timeout_sec,
+            )
+            out = f"{res.stdout or ''} {res.stderr or ''}".strip()
+            return (res.returncode == 0), out
+        except Exception as exc:
+            return False, str(exc)
+
+    class _SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", ctypes.c_void_p),
+            ("lpVerb", ctypes.c_wchar_p),
+            ("lpFile", ctypes.c_wchar_p),
+            ("lpParameters", ctypes.c_wchar_p),
+            ("lpDirectory", ctypes.c_wchar_p),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", ctypes.c_void_p),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", ctypes.c_wchar_p),
+            ("hkeyClass", ctypes.c_void_p),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", ctypes.c_void_p),
+            ("hProcess", ctypes.c_void_p),
+        ]
+
+    try:
+        shell32 = ctypes.windll.shell32
+        kernel32 = ctypes.windll.kernel32
+        shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFOW)]
+        shell32.ShellExecuteExW.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        sei = _SHELLEXECUTEINFOW()
+        sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
+        sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+        sei.lpVerb = "runas"
+        sei.lpFile = "schtasks.exe"
+        sei.lpParameters = subprocess.list2cmdline(arg_list)
+        sei.nShow = 0  # SW_HIDE
+
+        if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+            return False, "UAC cancelled"
+        if not sei.hProcess:
+            return False, "no process handle"
+        try:
+            wait_ms = int(max(1.0, float(timeout_sec)) * 1000)
+            wait_res = kernel32.WaitForSingleObject(sei.hProcess, wait_ms)
+            if wait_res != 0:
+                return False, "timeout"
+            exit_code = wintypes.DWORD(1)
+            if not kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code)):
+                return False, "exit code unavailable"
+            return (int(exit_code.value) == 0), ""
+        finally:
+            kernel32.CloseHandle(sei.hProcess)
+    except Exception as exc:
+        return False, str(exc)
 
 
+def _read_autorun_task_command() -> str:
+    """Membaca path <Command> dari Scheduled Task auto-start jika terdaftar."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        res = subprocess.run(
+            ["schtasks.exe", "/Query", "/TN", AUTORUN_TASK_NAME, "/XML"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=0x08000000,
+            timeout=5.0,
+        )
+        if res.returncode != 0:
+            return ""
+        xml_text = res.stdout or ""
+        try:
+            import xml.etree.ElementTree as ET
+            root = ET.fromstring(xml_text)
+            for elem in root.iter():
+                tag = elem.tag.split("}", 1)[-1] if isinstance(elem.tag, str) else ""
+                if tag == "Command" and elem.text:
+                    return elem.text.strip().strip('"')
+        except Exception:
+            m = re.search(r"<Command>(.*?)</Command>", xml_text, flags=re.IGNORECASE | re.DOTALL)
+            if m:
+                from xml.sax.saxutils import unescape as _xml_unescape
+                return _xml_unescape(m.group(1)).strip().strip('"')
+        return ""
+    except Exception:
+        return ""
 
-    """Memeriksa apakah MyServer terdaftar di Registry autorun Windows dan mengarah ke biner GUI yang valid."""
 
-
-
-
-
-
-
-    val = _read_autorun_registry_value()
-
-
-
-
-
-
-
-    if not val:
-
-
-
-
-
-
-
+def _is_autorun_task_enabled() -> bool:
+    """Memeriksa apakah Scheduled Task auto-start aktif dan mengarah ke biner GUI yang valid."""
+    cmd = _read_autorun_task_command()
+    if not cmd or not os.path.isfile(cmd):
         return False
-
-
-
-
-
-
-
-    exe = _registry_exe_path(val)
-
-
-
-
-
-
-
-    if not exe or not os.path.isfile(exe):
-
-
-
-
-
-
-
-        return False
-
-
-
-
-
-
-
     own = _own_core_exe_name()
+    return not (own and os.path.basename(cmd).lower() == own)
 
 
+def _set_autorun_task(exe_path: str, elevate_if_needed: bool = False) -> bool:
+    """Mendaftarkan/memperbarui Scheduled Task auto-start mode Administrator."""
+    clean_exe = str(exe_path or "").strip().strip('"')
+    if not clean_exe:
+        return False
+    xml_content = _build_autorun_task_xml(clean_exe, _current_windows_user_id())
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-16", suffix=".xml", delete=False) as tf:
+            tf.write(xml_content)
+            tmp_path = tf.name
+        ok, err = _run_schtasks(
+            ["/Create", "/TN", AUTORUN_TASK_NAME, "/XML", tmp_path, "/F"],
+            elevate_if_needed=elevate_if_needed,
+            timeout_sec=10.0,
+        )
+        if not ok:
+            logger_manager.log_warning(f"[CoreService] Gagal mendaftarkan Scheduled Task autorun: {err}")
+        return ok
+    except Exception as exc:
+        logger_manager.log_error(f"[CoreService] Exception saat membuat Scheduled Task autorun: {exc}")
+        return False
+    finally:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
 
 
+def _delete_autorun_task(elevate_if_needed: bool = False) -> bool:
+    """Menghapus Scheduled Task auto-start bila terdaftar (tanpa UAC jika task tidak ada)."""
+    if not _read_autorun_task_command():
+        return True
+    ok, err = _run_schtasks(
+        ["/Delete", "/TN", AUTORUN_TASK_NAME, "/F"],
+        elevate_if_needed=elevate_if_needed,
+        timeout_sec=10.0,
+    )
+    if not ok:
+        logger_manager.log_warning(f"[CoreService] Gagal menghapus Scheduled Task autorun: {err}")
+    return ok
 
 
+def _delete_autorun_registry_value() -> bool:
+    """Menghapus entri HKCU Run MyServerCompanion bila ada."""
+    wreg = _get_winreg_module()
+    if wreg is None:
+        return False
+    try:
+        key = wreg.OpenKey(wreg.HKEY_CURRENT_USER, REG_RUN_KEY, 0, wreg.KEY_ALL_ACCESS)
+        try:
+            wreg.DeleteValue(key, AUTORUN_KEY_NAME)
+        except FileNotFoundError:
+            pass
+        finally:
+            wreg.CloseKey(key)
+        return True
+    except Exception:
+        return False
 
-    return not (own and os.path.basename(exe).lower() == own)
+
+def is_autorun_enabled():
+    """Memeriksa apakah MyServer terdaftar di Registry autorun atau Scheduled Task dan mengarah ke biner GUI yang valid."""
+    val = _read_autorun_registry_value()
+    if val:
+        exe = _registry_exe_path(val)
+        if exe and os.path.isfile(exe):
+            own = _own_core_exe_name()
+            if not (own and os.path.basename(exe).lower() == own):
+                return True
+    return _is_autorun_task_enabled()
 
 
 
@@ -1885,229 +2079,60 @@ def is_autorun_enabled():
 
 
 def ensure_autorun_registry_healthy(cfg=None):
-
-
-
-
-
-
-
     """
-
-
-
-
-
-
-
-    Self-healing Registry autorun saat startup: entri lama yang menunjuk ke backend headless
-
-
-
-
-
-
-
-    (atau path kadaluarsa) diperbaiki agar menunjuk ke biner GUI. Entri hanya dibuat/dipertahankan
-
-
-
-
-
-
-
-    bila pengguna memang mengaktifkan autostart (config 'autostart' atau entri Registry sudah ada).
-
-
-
-
-
-
-
+    Self-healing autorun saat startup:
+    - Mode standar: memastikan entri HKCU\\...\\Run menunjuk ke biner GUI.
+    - Mode Administrator (RUNASADMIN): menggunakan Windows Task Scheduler (HighestAvailable)
+      dan membersihkan entri HKCU\\...\\Run yang diblokir Windows (ERROR_ELEVATION_REQUIRED).
     """
-
-
-
-
-
-
-
     try:
-
-
-
-
-
-
-
         gui = get_gui_executable_path()
-
-
-
-
-
-
-
         if not gui:
-
-
-
-
-
-
-
             return False
-
-
-
-
-
-
-
         if cfg is None:
-
-
-
-
-
-
-
             cfg = config_manager.load_or_create_config()
-
-
-
-
-
-
-
         cur_val = _read_autorun_registry_value()
-
-
-
-
-
-
-
-        wanted = bool(cfg.get("autostart", False)) or bool(cur_val)
-
-
-
-
-
-
-
+        cur_task_cmd = _read_autorun_task_command()
+        wanted = bool(cfg.get("autostart", False)) or bool(cur_val) or bool(cur_task_cmd)
         if not wanted:
-
-
-
-
-
-
-
             return False
 
+        want_admin = is_always_run_as_admin_enabled()
+        norm_gui = os.path.normcase(os.path.abspath(gui))
 
-
-
-
-
-
-        cur_exe = _registry_exe_path(cur_val) if cur_val else ""
-
-
-
-
-
-
-
-        if cur_exe and os.path.normcase(os.path.abspath(cur_exe)) == os.path.normcase(os.path.abspath(gui)):
-
-
-
-
-
-
-
-            healthy = True
-
-
-
-
-
-
-
+        if want_admin:
+            norm_task = os.path.normcase(os.path.abspath(cur_task_cmd)) if cur_task_cmd else ""
+            if norm_task and norm_task == norm_gui:
+                healthy = True
+                if cur_val:
+                    _delete_autorun_registry_value()
+            else:
+                if is_running_as_admin():
+                    healthy = set_autorun(True, elevate_if_needed=False)
+                    if healthy:
+                        logger_manager.log_info(f"[CoreService] Scheduled Task autorun (Administrator) diperbaiki -> {gui}")
+                else:
+                    logger_manager.log_warning(
+                        "[CoreService] Mode Administrator aktif namun proses belum elevated; "
+                        "Scheduled Task autorun akan diperbarui saat dijalankan sebagai Administrator."
+                    )
+                    healthy = False
         else:
-
-
-
-
-
-
-
-            healthy = set_autorun(True)
-
-
-
-
-
-
-
-            logger_manager.log_info(f"[CoreService] Registry autorun diperbaiki -> {gui}")
-
-
-
-
-
-
+            cur_exe = _registry_exe_path(cur_val) if cur_val else ""
+            if cur_exe and os.path.normcase(os.path.abspath(cur_exe)) == norm_gui:
+                healthy = True
+            else:
+                healthy = set_autorun(True, elevate_if_needed=False)
+                logger_manager.log_info(f"[CoreService] Registry autorun diperbaiki -> {gui}")
+            if cur_task_cmd and is_running_as_admin():
+                _delete_autorun_task(elevate_if_needed=False)
 
         if healthy and not cfg.get("autostart", False):
-
-
-
-
-
-
-
             cfg["autostart"] = True
-
-
-
-
-
-
-
             config_manager.save_config(cfg)
-
-
-
-
-
-
-
         return healthy
-
-
-
-
-
-
-
     except Exception as e:
-
-
-
-
-
-
-
-        logger_manager.log_error(f"[CoreService] Gagal memeriksa Registry autorun: {e}")
-
-
-
-
-
-
-
+        logger_manager.log_error(f"[CoreService] Gagal memeriksa Registry/Task autorun: {e}")
         return False
 
 
@@ -2132,166 +2157,39 @@ def ensure_autorun_registry_healthy(cfg=None):
 
 
 
-def set_autorun(enable=True):
-
-
-
-
-
-
-
-    """Menambah atau menghapus entri autorun Windows."""
-
-
-
-
-
-
-
+def set_autorun(enable=True, elevate_if_needed=True):
+    """Menambah atau menghapus autorun Windows (HKCU Run untuk mode standar, Task Scheduler untuk mode Administrator)."""
     try:
-
-
-
-
-
-
-
-        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_RUN_KEY, 0, winreg.KEY_ALL_ACCESS)
-
-
-
-
-
-
-
         if enable:
-
-
-
-
-
-
-
             exe_path = get_gui_executable_path()
-
-
-
-
-
-
-
             if not exe_path:
-
-
-
-
-
-
-
-                winreg.CloseKey(key)
-
-
-
-
-
-
-
                 logger_manager.log_error("[CoreService] Biner GUI tidak ditemukan, autorun tidak diubah.")
-
-
-
-
-
-
-
                 return False
 
+            if is_always_run_as_admin_enabled():
+                ok = _set_autorun_task(exe_path, elevate_if_needed=elevate_if_needed)
+                if ok:
+                    _delete_autorun_registry_value()
+                    return True
+                logger_manager.log_warning("[CoreService] Pendaftaran Scheduled Task autorun dibatalkan/gagal.")
+                return False
 
-
-
-
-
-
-            cmd = f'"{exe_path}"'
-
-
-
-
-
-
-
-            winreg.SetValueEx(key, AUTORUN_KEY_NAME, 0, winreg.REG_SZ, cmd)
-
-
-
-
-
-
-
-        else:
-
-
-
-
-
-
-
+            wreg = _get_winreg_module()
+            if wreg is None:
+                return False
+            key = wreg.OpenKey(wreg.HKEY_CURRENT_USER, REG_RUN_KEY, 0, wreg.KEY_ALL_ACCESS)
             try:
+                cmd = f'"{exe_path}"'
+                wreg.SetValueEx(key, AUTORUN_KEY_NAME, 0, wreg.REG_SZ, cmd)
+            finally:
+                wreg.CloseKey(key)
+            _delete_autorun_task(elevate_if_needed=elevate_if_needed)
+            return True
 
-
-
-
-
-
-
-                winreg.DeleteValue(key, AUTORUN_KEY_NAME)
-
-
-
-
-
-
-
-            except FileNotFoundError:
-
-
-
-
-
-
-
-                pass
-
-
-
-
-
-
-
-        winreg.CloseKey(key)
-
-
-
-
-
-
-
+        _delete_autorun_registry_value()
+        _delete_autorun_task(elevate_if_needed=elevate_if_needed)
         return True
-
-
-
-
-
-
-
     except Exception:
-
-
-
-
-
-
-
         return False
 
 
@@ -2402,6 +2300,7 @@ _EXPLORER_CTX_SHELL_TARGETS = (
     (r"Software\Classes\Directory\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%1"),
     (r"Software\Classes\Directory\Background\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%V"),
     (r"Software\Classes\*\shell\MyServerSendMobile", "Share to Mobile (MyServer)", "--send-mobile", "%1"),
+    (r"Software\Classes\Directory\shell\MyServerSendMobile", "Share to Mobile (MyServer)", "--send-mobile", "%1"),
 )
 
 
@@ -17060,11 +16959,49 @@ def _get_desktop_device_identity():
     except Exception:
         pass
 
-    id_seed = f"{hostname}|{mac_str or node_int}|{sys.platform}"
-    dev_hash = _hashlib.sha256(id_seed.encode("utf-8", "ignore")).hexdigest()[:12]
+    persisted_id = ""
+    cfg_for_id = None
+    if config_manager:
+        try:
+            cfg_for_id = config_manager.load_or_create_config()
+            if isinstance(cfg_for_id, dict):
+                cand_id = str(cfg_for_id.get("desktop_device_id") or "").strip()
+                if cand_id.startswith("desktop-") and len(cand_id) >= 12:
+                    persisted_id = cand_id
+        except Exception:
+            cfg_for_id = None
+
+    if persisted_id:
+        final_device_id = persisted_id
+    else:
+        machine_guid = ""
+        if sys.platform == "win32":
+            wreg = _get_winreg_module()
+            if wreg is not None:
+                try:
+                    with wreg.OpenKey(
+                        wreg.HKEY_LOCAL_MACHINE,
+                        r"SOFTWARE\Microsoft\Cryptography",
+                        0,
+                        wreg.KEY_READ,
+                    ) as key:
+                        mg, _ = wreg.QueryValueEx(key, "MachineGuid")
+                        machine_guid = str(mg or "").strip()
+                except Exception:
+                    machine_guid = ""
+        id_seed = f"{hostname}|{machine_guid or mac_str or node_int}|{sys.platform}"
+        dev_hash = _hashlib.sha256(id_seed.encode("utf-8", "ignore")).hexdigest()[:12]
+        final_device_id = f"desktop-{dev_hash}"
+        if isinstance(cfg_for_id, dict) and config_manager:
+            try:
+                cfg_for_id["desktop_device_id"] = final_device_id
+                config_manager.save_config(cfg_for_id)
+            except Exception:
+                pass
+
     dev_type = "windows" if sys.platform == "win32" else ("macos" if sys.platform == "darwin" else "linux")
     return {
-        "device_id": f"desktop-{dev_hash}",
+        "device_id": final_device_id,
         "device_name": hostname,
         "device_type": dev_type,
         "app_version": APP_VERSION_NUMBER,
@@ -17102,9 +17039,13 @@ def _get_local_backend_auth_snapshot(cfg=None, srv=None, target_server_id=None):
             smb_source = "zimaos"
         tok = ""
         uname = ""
-        if smb_source == "backend":
-            uname = str((smb_cfg or {}).get("username") or "").strip().lower()
-            tok = str((smb_cfg or {}).get("access_token") or "").strip()
+        b_uname = str((smb_cfg or {}).get("username") or "").strip().lower()
+        b_tok = str((smb_cfg or {}).get("access_token") or "").strip()
+        b_has_cred = bool(b_tok or ((smb_cfg or {}).get("hasCredentials") and b_uname and (smb_cfg or {}).get("password")))
+        if b_has_cred or smb_source == "backend":
+            uname = b_uname
+            tok = b_tok
+            eff_source = "backend"
         else:
             creds = (
                 config_manager.get_server_credentials(s)
@@ -17112,6 +17053,7 @@ def _get_local_backend_auth_snapshot(cfg=None, srv=None, target_server_id=None):
                 else {}
             )
             uname = str((creds or {}).get("username") or "").strip().lower()
+            eff_source = smb_source
             if b_url and uname:
                 with _BACKEND_JWT_CACHE_LOCK:
                     c_ent = _BACKEND_JWT_CACHE.get((srv_id, b_url, "zimaos", uname))
@@ -17121,7 +17063,7 @@ def _get_local_backend_auth_snapshot(cfg=None, srv=None, target_server_id=None):
         return {
             "server_id": srv_id,
             "backend_url": b_url,
-            "smb_source": smb_source,
+            "smb_source": eff_source,
             "username": uname,
             "token": tok,
             "device_id": dev_id,
@@ -17257,13 +17199,23 @@ def _sync_desktop_device_presence_once(registered_keys):
             if smb_source not in ("zimaos", "backend"):
                 smb_source = "zimaos"
 
-            if smb_source == "backend":
-                eff_cfg = dict(smb_cfg or {})
-                uname = str(eff_cfg.get("username") or "").strip().lower()
-                has_auth = bool(
-                    eff_cfg.get("access_token")
-                    or (eff_cfg.get("hasCredentials") and uname and eff_cfg.get("password"))
-                )
+            b_cfg = dict(smb_cfg or {})
+            b_uname = str(b_cfg.get("username") or "").strip().lower()
+            has_backend_auth = bool(
+                b_cfg.get("access_token")
+                or (b_cfg.get("hasCredentials") and b_uname and b_cfg.get("password"))
+            )
+
+            if has_backend_auth:
+                eff_cfg = b_cfg
+                eff_source = "backend"
+                uname = b_uname
+                has_auth = True
+            elif smb_source == "backend":
+                eff_cfg = b_cfg
+                eff_source = "backend"
+                uname = b_uname
+                has_auth = False
             else:
                 creds = (
                     config_manager.get_server_credentials(srv)
@@ -17281,6 +17233,7 @@ def _sync_desktop_device_presence_once(registered_keys):
                     "access_token": "",
                     "hasCredentials": True,
                 }
+                eff_source = "zimaos"
                 has_auth = True
 
             if not has_auth:
@@ -17305,13 +17258,13 @@ def _sync_desktop_device_presence_once(registered_keys):
             elif b_low.startswith("https://"):
                 active_route = "Remote"
 
-            reg_key = (srv_id, smb_source, uname)
+            reg_key = (srv_id, eff_source, uname)
             if reg_key not in registered_keys:
                 reg_payload = dict(ident)
                 reg_payload["username"] = uname
                 reg_payload["smb_drive"] = smb_drive
                 reg_payload["route"] = active_route
-                if smb_source == "backend":
+                if eff_source == "backend":
                     code, _, _ = _backend_authenticated_request(
                         backend_url,
                         "/api/v1/devices/register",
@@ -17339,7 +17292,7 @@ def _sync_desktop_device_presence_once(registered_keys):
                     "smb_drive": smb_drive,
                     "route": active_route,
                 }
-                if smb_source == "backend":
+                if eff_source == "backend":
                     code, _, _ = _backend_authenticated_request(
                         backend_url,
                         "/api/v1/devices/heartbeat",
@@ -27616,6 +27569,7 @@ def apply_zip_update(zip_file_path=None):
 
 
     was_autorun = is_autorun_enabled()
+    was_admin_autorun = was_autorun and is_always_run_as_admin_enabled()
 
 
 
@@ -27643,23 +27597,12 @@ def apply_zip_update(zip_file_path=None):
 
 
 
-    autorun_cmd = (
-
-
-
-        f'reg add "HKCU\\{REG_RUN_KEY}" /v "{AUTORUN_KEY_NAME}" /t REG_SZ /d "\"%APP_DIR%\\{new_exe_name}\" --tray" /f >nul 2>&1'
-
-
-
-        if was_autorun
-
-
-
-        else ""
-
-
-
-    )
+    if was_admin_autorun:
+        autorun_cmd = f'reg delete "HKCU\\{REG_RUN_KEY}" /v "{AUTORUN_KEY_NAME}" /f >nul 2>&1'
+    elif was_autorun:
+        autorun_cmd = f'reg add "HKCU\\{REG_RUN_KEY}" /v "{AUTORUN_KEY_NAME}" /t REG_SZ /d "\"%APP_DIR%\\{new_exe_name}\" --tray" /f >nul 2>&1'
+    else:
+        autorun_cmd = ""
 
 
 
@@ -35047,6 +34990,8 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     want_admin = bool(settings["alwaysRunAsAdmin"])
                     set_always_run_as_admin(want_admin)
                     cfg["always_run_as_admin"] = want_admin
+                    if bool(cfg.get("autostart", False)) or is_autorun_enabled():
+                        set_autorun(True, elevate_if_needed=True)
                 if "allowCrossAccountOpen" in settings:
                     cfg["allow_cross_account_open"] = bool(settings["allowCrossAccountOpen"])
                     _signal_sse_reconnect()
@@ -35690,19 +35635,60 @@ class CoreApiHandler(BaseHTTPRequestHandler):
         if path == "/api/clipboard/send_file":
             try:
                 import clipboard_sync_manager
+                file_path = str((body or {}).get("path") or "").strip().strip('"')
+                if not file_path or not (os.path.isfile(file_path) or os.path.isdir(file_path)):
+                    self._send_json({"success": False, "error": "File atau folder tidak ditemukan."}, status=400)
+                    return
+
                 def _get_clip_conn_req():
                     cfg = config_manager.load_or_create_config()
-                    srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
+                    srv = _select_target_server(cfg) if cfg else None
                     urls = _get_backend_url_candidates(cfg, srv=srv) or []
                     url = str(urls[0]).strip().rstrip("/") if urls else ""
-                    tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/clipboard/push", force_refresh=False) if url else ""
-                    return {"backend_url": url, "token": tok or ""}
-                file_path = str((body or {}).get("path") or "").strip()
-                ok, msg = clipboard_sync_manager.push_image_file_to_backend(_get_clip_conn_req, file_path)
-                if ok:
-                    self._send_json({"success": True, "filename": msg}, status=200)
-                else:
-                    self._send_json({"success": False, "error": msg}, status=400)
+                    tok = ""
+                    if srv and hasattr(config_manager, "get_server_smb_source_config"):
+                        scfg = config_manager.get_server_smb_source_config(srv) or {}
+                        tok = str(scfg.get("access_token") or "").strip()
+                    if not tok and url:
+                        tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/clipboard/push", force_refresh=False) or ""
+                    ident = _get_desktop_device_identity()
+                    return {
+                        "backend_url": url,
+                        "token": tok,
+                        "device_name": ident.get("device_name") or "Desktop",
+                        "device_id": ident.get("device_id") or "",
+                    }
+
+                base_label = os.path.basename(file_path.rstrip("\\/")) or "item"
+                _show_transfer_toast(
+                    "Mengirim ke Mobile...",
+                    base_label,
+                    "Sending to Mobile...",
+                    base_label,
+                    level="info",
+                )
+
+                def _send_mobile_bg(tp=file_path, lbl=base_label):
+                    ok, msg = clipboard_sync_manager.push_file_or_folder_to_mobile(_get_clip_conn_req, tp)
+                    if ok:
+                        _show_transfer_toast(
+                            "Terkirim ke Mobile",
+                            f"{msg}",
+                            "Sent to Mobile",
+                            f"{msg}",
+                            level="info",
+                        )
+                    else:
+                        _show_transfer_toast(
+                            "Gagal mengirim ke Mobile",
+                            f"{lbl}: {msg}",
+                            "Failed to send to Mobile",
+                            f"{lbl}: {msg}",
+                            level="error",
+                        )
+
+                threading.Thread(target=_send_mobile_bg, daemon=True, name="send-to-mobile").start()
+                self._send_json({"success": True, "filename": base_label, "queued": True}, status=200)
             except Exception as exc:
                 self._send_json({"success": False, "error": str(exc)}, status=500)
             return
@@ -40448,6 +40434,8 @@ def start_server(port=DEFAULT_PORT, parent_pid=0):
 
 
     threading.Thread(target=ensure_autorun_registry_healthy, daemon=True).start()
+    if sys.platform == "win32" and is_running_as_admin():
+        threading.Thread(target=smb_mount_manager.ensure_smb_linked_connections_enabled, daemon=True).start()
     threading.Thread(target=cleanup_temp_update_artifacts, daemon=True).start()
     threading.Thread(target=_desktop_device_presence_loop, daemon=True).start()
     if sys.platform == "win32" and parent_pid and parent_pid > 0:

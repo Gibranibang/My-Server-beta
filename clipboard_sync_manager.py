@@ -491,6 +491,150 @@ def _push_image_to_backend(
         return False
 
 
+def push_file_or_folder_to_mobile(get_connection_fn, target_path: str, on_progress=None):
+    """Stream-uploads any local or network file or zipped folder ('Share to Mobile') to MyServer Backend."""
+    import http.client
+    import mimetypes
+    import ssl
+    import urllib.parse
+    import zipfile
+
+    max_bytes = 512 * 1024 * 1024
+    chunk_size = 256 * 1024
+    clean_path = str(target_path or "").strip().strip('"')
+    if not clean_path or not (os.path.isfile(clean_path) or os.path.isdir(clean_path)):
+        return False, "File or folder not found."
+
+    conn = get_connection_fn() or {}
+    backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
+    token = str(conn.get("token") or "").strip()
+    if not backend_url or not token:
+        return False, "MyServer Backend is not connected."
+
+    tmp_zip = ""
+    is_folder_archive = False
+    orig_name = os.path.basename(clean_path.rstrip("\\/")) or "shared_item"
+    upload_path = clean_path
+    upload_name = orig_name
+    mime = "application/octet-stream"
+
+    try:
+        if os.path.isdir(clean_path):
+            is_folder_archive = True
+            upload_name = f"{orig_name}.zip"
+            mime = "application/zip"
+            fd, tmp_zip = tempfile.mkstemp(prefix="myserver_mobshare_", suffix=".zip")
+            os.close(fd)
+            total_src = 0
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                for root, _dirs, files in os.walk(clean_path):
+                    for fn in files:
+                        fp = os.path.join(root, fn)
+                        if not os.path.isfile(fp):
+                            continue
+                        total_src += os.path.getsize(fp)
+                        if total_src > max_bytes * 2:
+                            return False, "Folder exceeds maximum Share to Mobile size."
+                        rel = os.path.relpath(fp, os.path.dirname(clean_path))
+                        zf.write(fp, arcname=rel)
+            upload_path = tmp_zip
+        else:
+            guessed, _ = mimetypes.guess_type(clean_path)
+            mime = guessed or _IMAGE_EXT_MIME.get(os.path.splitext(clean_path)[1].lower(), "application/octet-stream")
+
+        file_size = os.path.getsize(upload_path)
+        if file_size <= 0:
+            return False, "File or folder is empty."
+        if file_size > max_bytes:
+            return False, "File exceeds 512 MB limit."
+
+        parsed = urllib.parse.urlparse(backend_url)
+        host = parsed.hostname
+        if not host:
+            return False, "Invalid Backend URL."
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        base_path = (parsed.path or "").rstrip("/")
+        req_path = f"{base_path}/api/v1/clipboard/push"
+
+        boundary = f"----MyServerMobileShare{uuid.uuid4().hex}"
+        safe_upload_name = upload_name.replace('"', "").replace("\r", "").replace("\n", "")
+        safe_orig_name = orig_name.replace('"', "").replace("\r", "").replace("\n", "")
+        dev_name = str(conn.get("device_name") or socket.gethostname() or "Desktop")[:64]
+        dev_id = str(conn.get("device_id") or _get_device_id())[:64]
+
+        def _field_part(name: str, val: str) -> bytes:
+            return (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                f"{val}\r\n"
+            ).encode("utf-8")
+
+        head_bytes = b"".join([
+            _field_part("mode", "mobile_share"),
+            _field_part("device_name", dev_name),
+            _field_part("device_id", dev_id),
+            _field_part("original_name", safe_orig_name),
+            _field_part("is_folder_archive", "true" if is_folder_archive else "false"),
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="file"; filename="{safe_upload_name}"\r\n'
+                f"Content-Type: {mime}\r\n\r\n"
+            ).encode("utf-8"),
+        ])
+        tail_bytes = f"\r\n--{boundary}--\r\n".encode("utf-8")
+        content_length = len(head_bytes) + file_size + len(tail_bytes)
+
+        if parsed.scheme == "https":
+            ctx = ssl.create_default_context()
+            http_conn = http.client.HTTPSConnection(host, port, timeout=180, context=ctx)
+        else:
+            http_conn = http.client.HTTPConnection(host, port, timeout=180)
+
+        try:
+            http_conn.putrequest("POST", req_path)
+            http_conn.putheader("Authorization", f"Bearer {token}")
+            http_conn.putheader("Content-Type", f"multipart/form-data; boundary={boundary}")
+            http_conn.putheader("Content-Length", str(content_length))
+            if dev_id:
+                http_conn.putheader("X-MyServer-Device-Id", dev_id)
+            http_conn.endheaders()
+
+            http_conn.send(head_bytes)
+            sent = 0
+            with open(upload_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    http_conn.send(chunk)
+                    sent += len(chunk)
+                    if callable(on_progress):
+                        try:
+                            on_progress(sent, file_size)
+                        except Exception:
+                            pass
+            http_conn.send(tail_bytes)
+
+            resp = http_conn.getresponse()
+            body = resp.read().decode("utf-8", errors="replace")
+            if 200 <= resp.status < 300:
+                return True, upload_name
+            return False, f"Backend HTTP {resp.status}: {body[:160]}"
+        finally:
+            try:
+                http_conn.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if tmp_zip and os.path.isfile(tmp_zip):
+            try:
+                os.remove(tmp_zip)
+            except OSError:
+                pass
+
+
 def push_image_file_to_backend(get_connection_fn, file_path: str):
     """Uploads an image file selected from Windows Explorer ('Share to Mobile') to MyServer Backend."""
     clean_path = str(file_path or "").strip().strip('"')

@@ -37,6 +37,265 @@ _cached_resolved_smb_host = {"key": None, "target": "", "resolved": "", "ts": 0.
 _cached_smb_shares = {"key": "", "host": "", "shares": [], "ts": 0.0}
 _cached_1219_alias = {}
 
+_linked_connections_lock = threading.Lock()
+_linked_connections_ensured = False
+
+
+def _is_elevated_windows_process() -> bool:
+    """Mengembalikan True hanya bila berjalan di Windows dengan token Administrator (elevated)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _get_winreg_mod():
+    mod = sys.modules.get("winreg")
+    if mod is not None:
+        return mod
+    try:
+        import winreg as _wr
+        return _wr
+    except Exception:
+        return None
+
+
+def ensure_smb_linked_connections_enabled() -> bool:
+    """
+    Mengaktifkan policy HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System\\EnableLinkedConnections = 1
+    agar drive jaringan SMB yang dipasang saat mode Administrator juga terlihat di File Explorer setelah logon berikutnya.
+    """
+    global _linked_connections_ensured
+    if not _is_elevated_windows_process():
+        return False
+    wreg = _get_winreg_mod()
+    if wreg is None:
+        return False
+    policy_path = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System"
+    try:
+        with wreg.OpenKey(wreg.HKEY_LOCAL_MACHINE, policy_path, 0, wreg.KEY_READ | wreg.KEY_SET_VALUE) as key:
+            try:
+                cur_val, _ = wreg.QueryValueEx(key, "EnableLinkedConnections")
+                if int(cur_val) == 1:
+                    with _linked_connections_lock:
+                        _linked_connections_ensured = True
+                    return True
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+            wreg.SetValueEx(key, "EnableLinkedConnections", 0, wreg.REG_DWORD, 1)
+        with _linked_connections_lock:
+            _linked_connections_ensured = True
+        logger_manager.log_info(
+            "[SMB Admin] EnableLinkedConnections=1 diaktifkan (berlaku permanen setelah logout/restart Windows)."
+        )
+        return True
+    except Exception as exc:
+        logger_manager.log_warning(f"[SMB Admin] Gagal mengatur EnableLinkedConnections: {exc}")
+        return False
+
+
+def _run_cmd_in_explorer_session(run_cmd, timeout_sec: float = 15.0):
+    """
+    Menjalankan perintah (misal net.exe / cmdkey.exe) di dalam logon session non-elevated milik explorer.exe
+    menggunakan CreateProcessWithTokenW agar drive SMB & kredensial langsung terlihat di File Explorer
+    meskipun MyServer berjalan sebagai Administrator.
+    Mengembalikan tuple (ok: bool, exit_code: int, error: str).
+    """
+    if not _is_elevated_windows_process():
+        return False, -1, "not elevated"
+    if not run_cmd:
+        return False, -1, "empty command"
+
+    class _STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("lpReserved", ctypes.c_wchar_p),
+            ("lpDesktop", ctypes.c_wchar_p),
+            ("lpTitle", ctypes.c_wchar_p),
+            ("dwX", ctypes.c_ulong),
+            ("dwY", ctypes.c_ulong),
+            ("dwXSize", ctypes.c_ulong),
+            ("dwYSize", ctypes.c_ulong),
+            ("dwXCountChars", ctypes.c_ulong),
+            ("dwYCountChars", ctypes.c_ulong),
+            ("dwFillAttribute", ctypes.c_ulong),
+            ("dwFlags", ctypes.c_ulong),
+            ("wShowWindow", ctypes.c_ushort),
+            ("cbReserved2", ctypes.c_ushort),
+            ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", ctypes.c_void_p),
+            ("hStdOutput", ctypes.c_void_p),
+            ("hStdError", ctypes.c_void_p),
+        ]
+
+    class _PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", ctypes.c_void_p),
+            ("hThread", ctypes.c_void_p),
+            ("dwProcessId", ctypes.c_ulong),
+            ("dwThreadId", ctypes.c_ulong),
+        ]
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    advapi32 = ctypes.windll.advapi32
+
+    user32.GetShellWindow.argtypes = []
+    user32.GetShellWindow.restype = ctypes.c_void_p
+    user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    user32.GetWindowThreadProcessId.restype = ctypes.c_ulong
+
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+    kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateProcess.restype = ctypes.c_int
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+
+    advapi32.OpenProcessToken.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.OpenProcessToken.restype = ctypes.c_int
+    advapi32.DuplicateTokenEx.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.DuplicateTokenEx.restype = ctypes.c_int
+    advapi32.CreateProcessWithTokenW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.c_wchar_p,
+        ctypes.c_wchar_p,
+        ctypes.c_ulong,
+        ctypes.c_void_p,
+        ctypes.c_wchar_p,
+        ctypes.POINTER(_STARTUPINFOW),
+        ctypes.POINTER(_PROCESS_INFORMATION),
+    ]
+    advapi32.CreateProcessWithTokenW.restype = ctypes.c_int
+
+    h_proc = None
+    h_shell_token = ctypes.c_void_p(None)
+    h_primary_token = ctypes.c_void_p(None)
+    pi = _PROCESS_INFORMATION()
+
+    try:
+        hwnd = user32.GetShellWindow()
+        if not hwnd:
+            return False, -1, "no shell window"
+        shell_pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(shell_pid))
+        if not shell_pid.value:
+            return False, -1, "no shell pid"
+
+        h_proc = kernel32.OpenProcess(0x1000, False, shell_pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h_proc:
+            h_proc = kernel32.OpenProcess(0x0400, False, shell_pid.value)  # PROCESS_QUERY_INFORMATION
+        if not h_proc:
+            return False, -1, "OpenProcess failed"
+
+        if not advapi32.OpenProcessToken(h_proc, 0x0002 | 0x0008, ctypes.byref(h_shell_token)):
+            return False, -1, "OpenProcessToken failed"
+
+        # TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID
+        if not advapi32.DuplicateTokenEx(h_shell_token, 0x018B, None, 2, 1, ctypes.byref(h_primary_token)):
+            return False, -1, "DuplicateTokenEx failed"
+
+        cmdline = subprocess.list2cmdline([str(x) for x in run_cmd])
+        cmdline_buf = ctypes.create_unicode_buffer(cmdline)
+        si = _STARTUPINFOW()
+        si.cb = ctypes.sizeof(_STARTUPINFOW)
+        si.dwFlags = 0x00000001  # STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+
+        ok_create = advapi32.CreateProcessWithTokenW(
+            h_primary_token,
+            0,
+            None,
+            cmdline_buf,
+            0x08000000,  # CREATE_NO_WINDOW
+            None,
+            None,
+            ctypes.byref(si),
+            ctypes.byref(pi),
+        )
+        if not ok_create or not pi.hProcess:
+            return False, -1, "CreateProcessWithTokenW failed"
+
+        wait_ms = int(max(1.0, float(timeout_sec)) * 1000)
+        wait_res = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
+        if wait_res == 0x00000102:  # WAIT_TIMEOUT
+            kernel32.TerminateProcess(pi.hProcess, 1)
+            return False, -1, "timeout"
+
+        exit_code = ctypes.c_ulong(1)
+        if not kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code)):
+            return False, -1, "GetExitCodeProcess failed"
+        code_int = int(exit_code.value)
+        return (code_int == 0), code_int, ""
+    except Exception as exc:
+        return False, -1, str(exc)
+    finally:
+        if pi.hThread:
+            kernel32.CloseHandle(pi.hThread)
+        if pi.hProcess:
+            kernel32.CloseHandle(pi.hProcess)
+        if h_primary_token.value:
+            kernel32.CloseHandle(h_primary_token)
+        if h_shell_token.value:
+            kernel32.CloseHandle(h_shell_token)
+        if h_proc:
+            kernel32.CloseHandle(h_proc)
+
+
+def _mirror_mount_to_explorer_session(target_drive, unc_path, clean_host, clean_user="", clean_pass="") -> bool:
+    """
+    Menyalin pemetaan drive SMB dan kredensial ke logon session non-elevated milik explorer.exe
+    saat MyServer berjalan sebagai Administrator. Tidak pernah menghapus drive bila net use gagal
+    (misal Error 85 ketika EnableLinkedConnections=1 sudah menautkan drive tersebut).
+    """
+    if not _is_elevated_windows_process():
+        return False
+    with _linked_connections_lock:
+        already_ensured = _linked_connections_ensured
+    if not already_ensured:
+        ensure_smb_linked_connections_enabled()
+
+    if clean_user and clean_host:
+        _run_cmd_in_explorer_session(["cmdkey.exe", f"/delete:{clean_host}"], timeout_sec=4.0)
+        ck_cmd = ["cmdkey.exe", f"/add:{clean_host}", f"/user:{clean_user}"]
+        if clean_pass:
+            ck_cmd.append(f"/pass:{clean_pass}")
+        _run_cmd_in_explorer_session(ck_cmd, timeout_sec=4.0)
+
+    cmd_no_pw = ["net.exe", "use", target_drive, unc_path]
+    if clean_user:
+        cmd_no_pw.append(f"/USER:{clean_user}")
+    cmd_no_pw.append("/PERSISTENT:NO")
+
+    ok, rc, err = _run_cmd_in_explorer_session(cmd_no_pw, timeout_sec=12.0)
+    if not ok and clean_user and clean_pass:
+        cmd_with_pw = ["net.exe", "use", target_drive, unc_path, clean_pass, f"/USER:{clean_user}", "/PERSISTENT:NO"]
+        ok, rc, err = _run_cmd_in_explorer_session(cmd_with_pw, timeout_sec=12.0)
+
+    if ok:
+        logger_manager.log_info(f"[SMB Admin] Mirror mount {target_drive} -> {unc_path} ke sesi Explorer berhasil.")
+    else:
+        logger_manager.log_warning(
+            f"[SMB Admin] Mirror mount {target_drive} -> {unc_path} ke sesi Explorer selesai dengan kode={rc} ({err or 'non-zero'})."
+        )
+    return ok
+
 
 def _run_subprocess_bounded(run_cmd, timeout_sec=18.0, creationflags=0):
     """Menjalankan perintah secara sinkron berbatas waktu dengan membunuh proses anak jika timeout."""
@@ -600,6 +859,9 @@ def _register_windows_credential(host, username, password):
         if clean_p:
             cmd.append(f"/pass:{clean_p}")
         res = _run_subprocess_bounded(cmd, timeout_sec=3.0, creationflags=creationflags)
+        if _is_elevated_windows_process():
+            _run_cmd_in_explorer_session(["cmdkey.exe", f"/delete:{clean_h}"], timeout_sec=4.0)
+            _run_cmd_in_explorer_session(cmd, timeout_sec=4.0)
         return res.returncode == 0
     except Exception:
         return False
@@ -615,6 +877,8 @@ def _delete_windows_credential(host):
         return False
     try:
         _run_subprocess_bounded(["cmdkey.exe", f"/delete:{clean_h}"], timeout_sec=3.0, creationflags=creationflags)
+        if _is_elevated_windows_process():
+            _run_cmd_in_explorer_session(["cmdkey.exe", f"/delete:{clean_h}"], timeout_sec=3.0)
         return True
     except Exception:
         return False
@@ -1497,6 +1761,13 @@ def purge_smb_sessions(hosts=None, notify_explorer=True):
 
     _run_parallel_drive_actions(list(target_hosts), _purge_host_item)
 
+    if _is_elevated_windows_process():
+        for d_exp in sorted(handled_drives):
+            _run_cmd_in_explorer_session(["net.exe", "use", d_exp, "/DELETE", "/YES"], timeout_sec=3.0)
+        for h_exp in sorted(target_hosts):
+            _run_cmd_in_explorer_session(["net.exe", "use", f"{bs}{bs}{h_exp}{bs}IPC$", "/DELETE", "/YES"], timeout_sec=3.0)
+            _run_cmd_in_explorer_session(["net.exe", "use", f"{bs}{bs}{h_exp}", "/DELETE", "/YES"], timeout_sec=3.0)
+
     if notify_explorer and handled_drives:
         _notify_windows_explorer_refresh(removed_drives=sorted(handled_drives))
 
@@ -1621,6 +1892,7 @@ def mount_smb_share(
 
         if res.returncode == 0:
             _record_out_drive(target_drive)
+            _mirror_mount_to_explorer_session(target_drive, unc_path, clean_host, clean_user, clean_pass)
             if notify_explorer:
                 _notify_windows_explorer_refresh(added_drives=[target_drive])
             return True, f"Berhasil memasang {unc_path} ke {target_drive}"
@@ -1636,6 +1908,7 @@ def mount_smb_share(
             logger_manager.log_info(f"[SMB Mount] Fallback kode {alt_res.returncode}: {alt_combined}")
             if alt_res.returncode == 0:
                 _record_out_drive(target_drive)
+                _mirror_mount_to_explorer_session(target_drive, unc_path, clean_host, clean_user, clean_pass)
                 if notify_explorer:
                     _notify_windows_explorer_refresh(added_drives=[target_drive])
                 return True, f"Berhasil memasang {unc_path} ke {target_drive}"
@@ -1684,6 +1957,7 @@ def mount_smb_share(
             if retry_res.returncode == 0:
                 logger_manager.log_info(f"[SMB Mount] Pemasangan berhasil setelah auto-recovery konflik sesi untuk {target_drive}")
                 _record_out_drive(target_drive)
+                _mirror_mount_to_explorer_session(target_drive, unc_path, clean_host, clean_user, clean_pass)
                 if notify_explorer:
                     _notify_windows_explorer_refresh(added_drives=[target_drive])
                 return True, f"Berhasil memasang {unc_path} ke {target_drive}"
@@ -1726,6 +2000,7 @@ def mount_smb_share(
                             f"[SMB Mount] Pemasangan {target_drive} berhasil via alias dinamis {alias_unc} (mitigasi Error 1219 lintas-sesi)"
                         )
                         _record_out_drive(target_drive)
+                        _mirror_mount_to_explorer_session(target_drive, alias_unc, alias_h, clean_user, clean_pass)
                         if notify_explorer:
                             _notify_windows_explorer_refresh(added_drives=[target_drive])
                         return True, f"Berhasil memasang {alias_unc} ke {target_drive}"
@@ -2176,6 +2451,9 @@ def unmount_smb_share(drive_letter="Z:", notify_explorer=True):
                 allow_dos_cleanup = True
         if allow_dos_cleanup and _remove_dos_lanman_device(clean_drive):
             unmounted_ok = True
+
+    if _is_elevated_windows_process():
+        _run_cmd_in_explorer_session(["net.exe", "use", clean_drive, "/DELETE", "/YES"], timeout_sec=3.0)
 
     if notify_explorer and unmounted_ok:
         _notify_windows_explorer_refresh(removed_drives=[clean_drive])

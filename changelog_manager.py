@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.30",
+        "channel": "Beta",
+        "date": "2026-12-20",
+        "highlights": [
+            "Memperbaiki auto-run saat startup pada mode 'Selalu jalankan sebagai Administrator' dengan menggunakan Windows Task Scheduler (HighestAvailable) serta membersihkan entri HKCU Run yang diblokir UAC (ERROR_ELEVATION_REQUIRED).",
+            "Memperbaiki visibilitas drive SMB di File Explorer saat aplikasi berjalan sebagai Administrator melalui aktivasi kebijakan EnableLinkedConnections=1 dan mirroring mapping/kredensial ke logon session non-elevated explorer.exe.",
+            "Memperluas fitur klik kanan 'Share to Mobile (MyServer)' untuk mendukung seluruh file dan folder di berbagai partisi (lokal, USB, maupun SMB) dengan streaming multipart chunked serta notifikasi status Windows Toast.",
+            "Menyimpan identitas desktop_device_id secara persisten di config.json dan memprioritaskan akun Backend pada registrasi/heartbeat Connected Devices agar tidak duplikat lintas IP atau terbaca sebagai akun ZimaOS."
+        ]
+    },
+    {
         "version": "4.11.29",
         "channel": "Beta",
         "date": "2026-12-13",

@@ -1,4 +1,13 @@
 ===================================================
+[v4.11.30 - Beta] - 2026-12-20
+Catatan:
+- Perbaikan auto-run startup pada mode Administrator via Task Scheduler (HighestAvailable).
+- Perbaikan visibilitas drive SMB di File Explorer saat mode Administrator (EnableLinkedConnections=1 & mirroring sesi Explorer).
+- Perluasan Share to Mobile (MyServer) untuk semua file & folder di berbagai partisi dengan streaming & Windows Toast.
+- Identitas desktop_device_id persisten & prioritas akun Backend pada Connected Devices.
+===================================================
+
+===================================================
 [v4.11.29 - Beta] - 2026-12-13
 Catatan:
 ===================================================

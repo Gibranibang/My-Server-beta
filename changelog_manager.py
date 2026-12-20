@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.31",
+        "channel": "Beta",
+        "date": "2026-12-20",
+        "highlights": [
+            "Memisahkan fitur Share to Mobile dari Clipboard Sync ke modul transfer independen (/api/v1/mobile-share) dengan streaming chunked 4 MB tanpa batas 512 MB, dukungan arsip folder ZIP64, serta kontrol progres/pause/cancel di jendela Transfer.",
+            "Mengembalikan Clipboard Sync ke pengaturan default (teks dan tangkapan layar/gambar dengan batas 25 MB)."
+        ]
+    },
+    {
         "version": "4.11.30",
         "channel": "Beta",
         "date": "2026-12-20",

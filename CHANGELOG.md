@@ -1,5 +1,9 @@
 # Changelog MyServer Desktop
 
+## [v4.11.31 - Beta] - 2026-12-20
+- Pemisahan penuh Share to Mobile dari Clipboard Sync (endpoint /api/v1/mobile-share, streaming chunked 4 MB multi-GB, dukungan folder ZIP64, kontrol progres/pause/cancel di jendela Transfer).
+- Mengembalikan default Clipboard Sync (teks & gambar, batas 25 MB).
+
 ## [v4.11.30 - Beta] - 2026-12-20
 - Perbaikan auto-run startup pada mode Administrator menggunakan Windows Task Scheduler (HighestAvailable) serta pembersihan entri HKCU Run yang diblokir UAC.
 - Perbaikan visibilitas drive SMB di File Explorer saat berjalan sebagai Administrator (EnableLinkedConnections=1 dan mirroring sesi non-elevated Explorer).

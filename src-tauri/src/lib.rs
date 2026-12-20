@@ -1050,7 +1050,7 @@ async fn handle_explorer_transfer_cli_action(
             serde_json::json!({ "source": "context_menu", "dest_path": path }),
         ),
         ExplorerTransferCliAction::SendMobile(path) => (
-            "clipboard/send_file".to_string(),
+            "mobile_share/send".to_string(),
             serde_json::json!({ "path": path }),
         ),
     };

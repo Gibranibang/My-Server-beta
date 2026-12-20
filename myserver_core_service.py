@@ -35632,63 +35632,21 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             self._send_json(res, status=status_code)
             return
 
-        if path == "/api/clipboard/send_file":
+        if path in ("/api/mobile_share/send", "/api/clipboard/send_file"):
             try:
-                import clipboard_sync_manager
                 file_path = str((body or {}).get("path") or "").strip().strip('"')
                 if not file_path or not (os.path.isfile(file_path) or os.path.isdir(file_path)):
                     self._send_json({"success": False, "error": "File atau folder tidak ditemukan."}, status=400)
                     return
 
-                def _get_clip_conn_req():
-                    cfg = config_manager.load_or_create_config()
-                    srv = _select_target_server(cfg) if cfg else None
-                    urls = _get_backend_url_candidates(cfg, srv=srv) or []
-                    url = str(urls[0]).strip().rstrip("/") if urls else ""
-                    tok = ""
-                    if srv and hasattr(config_manager, "get_server_smb_source_config"):
-                        scfg = config_manager.get_server_smb_source_config(srv) or {}
-                        tok = str(scfg.get("access_token") or "").strip()
-                    if not tok and url:
-                        tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/clipboard/push", force_refresh=False) or ""
-                    ident = _get_desktop_device_identity()
-                    return {
-                        "backend_url": url,
-                        "token": tok,
-                        "device_name": ident.get("device_name") or "Desktop",
-                        "device_id": ident.get("device_id") or "",
-                    }
-
-                base_label = os.path.basename(file_path.rstrip("\\/")) or "item"
-                _show_transfer_toast(
-                    "Mengirim ke Mobile...",
-                    base_label,
-                    "Sending to Mobile...",
-                    base_label,
-                    level="info",
+                ident = _get_desktop_device_identity()
+                res = _transfer_manager.dispatch_mobile_share(
+                    target_path=file_path,
+                    device_name=ident.get("device_name") or "Desktop",
+                    device_id=ident.get("device_id") or "",
                 )
-
-                def _send_mobile_bg(tp=file_path, lbl=base_label):
-                    ok, msg = clipboard_sync_manager.push_file_or_folder_to_mobile(_get_clip_conn_req, tp)
-                    if ok:
-                        _show_transfer_toast(
-                            "Terkirim ke Mobile",
-                            f"{msg}",
-                            "Sent to Mobile",
-                            f"{msg}",
-                            level="info",
-                        )
-                    else:
-                        _show_transfer_toast(
-                            "Gagal mengirim ke Mobile",
-                            f"{lbl}: {msg}",
-                            "Failed to send to Mobile",
-                            f"{lbl}: {msg}",
-                            level="error",
-                        )
-
-                threading.Thread(target=_send_mobile_bg, daemon=True, name="send-to-mobile").start()
-                self._send_json({"success": True, "filename": base_label, "queued": True}, status=200)
+                status_code = 200 if res.get("success") else 400
+                self._send_json({**res, "max_workers": _transfer_manager.max_workers}, status=status_code)
             except Exception as exc:
                 self._send_json({"success": False, "error": str(exc)}, status=500)
             return

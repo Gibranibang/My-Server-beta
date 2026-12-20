@@ -1,4 +1,11 @@
 ===================================================
+[v4.11.31 - Beta] - 2026-12-20
+Catatan:
+- Pemisahan penuh Share to Mobile dari Clipboard Sync (streaming chunked 4 MB multi-GB, dukungan folder ZIP64, integrasi jendela Transfer).
+- Mengembalikan default Clipboard Sync (teks & gambar, batas 25 MB).
+===================================================
+
+===================================================
 [v4.11.30 - Beta] - 2026-12-20
 Catatan:
 - Perbaikan auto-run startup pada mode Administrator via Task Scheduler (HighestAvailable).

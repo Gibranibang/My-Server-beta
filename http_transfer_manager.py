@@ -1426,3 +1426,274 @@ class HttpTransferManager:
             }
 
         return {"success": False, "code": "UNSUPPORTED_CLIPBOARD_MODE"}
+
+    # ------------------------------------------------------------------
+    # Independent Share to Mobile (multi-GB chunked upload via Transfer Window)
+    # ------------------------------------------------------------------
+    def _upload_mobile_share_chunk(
+        self,
+        base_url: str,
+        token: str,
+        transfer_id: str,
+        chunk_index: int,
+        chunk_bytes: bytes,
+        filename: str,
+        device_id: str = "",
+        timeout: float = 120.0,
+    ) -> None:
+        multipart_body, content_type = _build_multipart_payload(
+            fields={"chunk_index": str(chunk_index)},
+            file_field=("file", filename, chunk_bytes),
+        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": content_type,
+        }
+        if device_id:
+            headers["X-MyServer-Device-Id"] = device_id
+        url = f"{base_url.rstrip('/')}/api/v1/mobile-share/chunk/{urllib.parse.quote(transfer_id, safe='')}"
+        last_err = ""
+        for attempt in range(self.max_chunk_retries):
+            try:
+                status, raw = self._http_request(
+                    "POST",
+                    url,
+                    headers=headers,
+                    body_bytes=multipart_body,
+                    timeout=timeout,
+                )
+                if 200 <= status < 300:
+                    return
+                last_err = f"HTTP {status}: {raw[:160] if isinstance(raw, (str, bytes)) else raw}"
+            except Exception as exc:
+                last_err = str(exc)
+            if attempt + 1 < self.max_chunk_retries:
+                time.sleep(min(4.0, 0.8 * (attempt + 1)))
+        raise RuntimeError(f"Chunk {chunk_index} upload failed: {last_err}")
+
+    def _run_mobile_share_job(
+        self,
+        job: TransferJobState,
+        target_path: str,
+        device_name: str = "Desktop",
+        device_id: str = "",
+    ) -> None:
+        import mimetypes
+        import tempfile
+        import zipfile
+
+        tmp_zip = ""
+        clean_path = str(target_path or "").strip().strip('"')
+        orig_name = os.path.basename(clean_path.rstrip("\\/")) or "shared_item"
+        is_folder_archive = False
+        upload_path = clean_path
+        upload_name = orig_name
+        mime = "application/octet-stream"
+        item_entry: Dict[str, Any] = {
+            "name": orig_name,
+            "size": 0,
+            "bytes_done": 0,
+            "status": "running",
+            "error": "",
+        }
+
+        try:
+            if not clean_path or not (os.path.isfile(clean_path) or os.path.isdir(clean_path)):
+                raise RuntimeError("File or folder not found.")
+
+            with self._jobs_lock:
+                job.items = [item_entry]
+                job.total_files = 1
+                job.active_item = orig_name
+                job.active_workers = 1
+
+            base_url, token, _sid, _sname = self._resolve_session(job.server_id)
+            if not base_url or not token:
+                raise RuntimeError("My-Server Backend is not connected.")
+
+            if os.path.isdir(clean_path):
+                is_folder_archive = True
+                upload_name = f"{orig_name}.zip"
+                mime = "application/zip"
+                with self._jobs_lock:
+                    job.active_item = f"Compressing {orig_name}..."
+                fd, tmp_zip = tempfile.mkstemp(prefix="myserver_mobshare_", suffix=".zip")
+                os.close(fd)
+                parent_dir = os.path.dirname(clean_path.rstrip("\\/"))
+                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                    for root, _dirs, files in os.walk(clean_path):
+                        for fn in files:
+                            if job.cancel_event.is_set():
+                                raise InterruptedError("cancelled")
+                            job.pause_gate.wait()
+                            if job.cancel_event.is_set():
+                                raise InterruptedError("cancelled")
+                            fp = os.path.join(root, fn)
+                            if not os.path.isfile(fp):
+                                continue
+                            rel = os.path.relpath(fp, parent_dir)
+                            zf.write(fp, arcname=rel)
+                upload_path = tmp_zip
+            else:
+                guessed, _ = mimetypes.guess_type(clean_path)
+                mime = guessed or "application/octet-stream"
+
+            file_size = os.path.getsize(upload_path)
+            if file_size <= 0:
+                raise RuntimeError("File or folder is empty.")
+
+            chunk_size = 4 * 1024 * 1024  # 4 MB chunks (no 512 MB cap)
+            total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
+
+            with self._jobs_lock:
+                job.bytes_total = file_size
+                item_entry["size"] = file_size
+                job.active_item = upload_name
+
+            init_payload = {
+                "filename": upload_name,
+                "original_name": orig_name,
+                "size_bytes": file_size,
+                "is_folder_archive": is_folder_archive,
+                "mime_type": mime,
+                "device_name": str(device_name or "Desktop")[:64],
+                "device_id": str(device_id or "")[:64],
+                "chunk_size": chunk_size,
+            }
+            st_init, init_data = self._api_json(
+                base_url.rstrip("/"),
+                token,
+                "POST",
+                "/api/v1/mobile-share/init",
+                init_payload,
+                timeout=30.0,
+            )
+            if not (200 <= st_init < 300) or not isinstance(init_data, dict):
+                raise RuntimeError(f"Failed to initialize mobile share (HTTP {st_init}).")
+            transfer_id = str(init_data.get("transfer_id") or "").strip()
+            if not transfer_id:
+                raise RuntimeError("Backend did not return transfer_id.")
+            server_chunk = int(init_data.get("chunk_size") or chunk_size)
+            if server_chunk >= 256 * 1024:
+                chunk_size = server_chunk
+                total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
+
+            sent = 0
+            t0 = time.monotonic()
+            with open(upload_path, "rb") as fh:
+                for idx in range(total_chunks):
+                    if job.cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    job.pause_gate.wait()
+                    if job.cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    data = fh.read(chunk_size)
+                    if not data:
+                        break
+                    self._upload_mobile_share_chunk(
+                        base_url=base_url,
+                        token=token,
+                        transfer_id=transfer_id,
+                        chunk_index=idx,
+                        chunk_bytes=data,
+                        filename=upload_name,
+                        device_id=device_id,
+                    )
+                    sent += len(data)
+                    elapsed = max(0.05, time.monotonic() - t0)
+                    speed = sent / elapsed
+                    remaining = max(0, file_size - sent)
+                    with self._jobs_lock:
+                        job.bytes_done = sent
+                        item_entry["bytes_done"] = sent
+                        job.speed_bps = speed
+                        job.eta_seconds = (remaining / speed) if speed > 1 else None
+
+            st_comp, comp_data = self._api_json(
+                base_url.rstrip("/"),
+                token,
+                "POST",
+                f"/api/v1/mobile-share/complete/{urllib.parse.quote(transfer_id, safe='')}",
+                {"total_chunks": total_chunks},
+                timeout=120.0,
+            )
+            if not (200 <= st_comp < 300):
+                detail = comp_data.get("detail") if isinstance(comp_data, dict) else comp_data
+                raise RuntimeError(f"Failed to finalize mobile share (HTTP {st_comp}): {detail}")
+
+            with self._jobs_lock:
+                job.completed_files = 1
+                job.bytes_done = file_size
+                item_entry["bytes_done"] = file_size
+                item_entry["status"] = "completed"
+                job.status = "completed"
+                job.eta_seconds = 0.0
+                job.active_workers = 0
+                job.finished_monotonic = time.monotonic()
+
+            if callable(self.on_toast_fn):
+                try:
+                    self.on_toast_fn("Sent to Mobile", upload_name, "info")
+                except Exception:
+                    pass
+        except InterruptedError:
+            with self._jobs_lock:
+                item_entry["status"] = "cancelled"
+                job.status = "cancelled"
+                job.active_workers = 0
+                job.finished_monotonic = time.monotonic()
+        except Exception as exc:
+            msg = str(exc)
+            with self._jobs_lock:
+                job.failed_files = 1
+                item_entry["status"] = "failed"
+                item_entry["error"] = msg
+                job.error = msg
+                job.status = "failed"
+                job.active_workers = 0
+                job.finished_monotonic = time.monotonic()
+            if callable(self.on_toast_fn):
+                try:
+                    self.on_toast_fn("Failed to send to Mobile", f"{orig_name}: {msg}", "error")
+                except Exception:
+                    pass
+        finally:
+            if tmp_zip and os.path.isfile(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
+
+    def dispatch_mobile_share(
+        self,
+        target_path: str,
+        device_name: str = "Desktop",
+        device_id: str = "",
+        server_id: str = "",
+    ) -> Dict[str, Any]:
+        """Dispatch an independent multi-GB Share to Mobile transfer job in the Transfer Window."""
+        clean_path = str(target_path or "").strip().strip('"')
+        if not clean_path or not (os.path.isfile(clean_path) or os.path.isdir(clean_path)):
+            return {"success": False, "error": "File or folder not found."}
+        orig_name = os.path.basename(clean_path.rstrip("\\/")) or "shared_item"
+        job = TransferJobState(
+            job_id=f"mob_{uuid.uuid4().hex[:10]}",
+            direction="upload",
+            server_id=str(server_id or ""),
+            server_name="Share to Mobile",
+            dest_display="Share to Mobile",
+            total_files=1,
+            active_item=orig_name,
+        )
+        self._spawn_job(job, self._run_mobile_share_job, clean_path, device_name, device_id)
+        st = self.get_status(job_id=job.job_id)
+        return {
+            **st,
+            "success": True,
+            "ui_action": "open_transfer_window",
+            "mode": "progress",
+            "direction": "upload",
+            "job_id": job.job_id,
+            "filename": orig_name,
+            "queued": True,
+        }

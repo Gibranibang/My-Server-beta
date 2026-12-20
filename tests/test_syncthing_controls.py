@@ -125,6 +125,20 @@ class TestSyncthingControlsV4101(unittest.TestCase):
         self.assertEqual(put_payloads[0]["maxSendKbps"], 500)
         self.assertFalse(put_payloads[0]["relaysEnabled"])
 
+    def test_local_daemon_manual_stop_flag_and_restart_reset(self):
+        daemon = syncthing_manager.LocalSyncthingDaemon(exe_path="syncthing.exe")
+        self.assertFalse(daemon.manual_stopped)
+        with mock.patch.object(syncthing_manager.SyncthingClient, "is_online", return_value=False):
+            daemon.stop(custom_port="8384", api_key="k", manual=True)
+        self.assertTrue(daemon.manual_stopped)
+        with mock.patch.object(daemon, "is_running", return_value=True):
+            daemon.start(custom_port="8384")
+        self.assertFalse(daemon.manual_stopped)
+        daemon.mark_manual_stop(True)
+        self.assertTrue(daemon.manual_stopped)
+        daemon.mark_manual_stop(False)
+        self.assertFalse(daemon.manual_stopped)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -42,7 +42,7 @@ class TestMobileShareTransferAndClipboardRestore(unittest.TestCase):
             return 404, {}
 
         self.mgr = HttpTransferManager(
-            get_backend_session_fn=lambda sid="": ("http://127.0.0.1:8080", "tok", "srv1", "TestSrv"),
+            get_backend_session_fn=lambda sid="": ("srv1", "TestSrv", "http://127.0.0.1:8080", "tok"),
             on_toast_fn=lambda title, body, lvl="info": self.toasts.append((title, body, lvl)),
         )
         self.mgr._http_request = fake_http
@@ -73,6 +73,7 @@ class TestMobileShareTransferAndClipboardRestore(unittest.TestCase):
         self.assertFalse(self.init_payload["is_folder_archive"])
         self.assertEqual(self.init_payload["original_name"], "report.pdf")
         self.assertEqual(self.complete_payload["total_chunks"], 3)  # 600 KB / 256 KB
+        self.assertTrue(all(u.startswith("http://127.0.0.1:8080/api/v1/mobile-share/") for _, u in self.calls))
         self.assertTrue(any(t[0] == "Sent to Mobile" for t in self.toasts))
 
     def test_dispatch_mobile_share_folder_zips_and_cleans_up(self):

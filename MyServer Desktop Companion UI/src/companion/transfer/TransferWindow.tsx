@@ -757,6 +757,17 @@ export function TransferWindow({ initialMode }: TransferWindowProps = {}) {
                   label={statusText}
                 />
 
+                {(transferStatus.status === "failed" || (transferStatus.status as string) === "error") &&
+                (transferStatus.error || statusItems.find((it) => it.error)?.error) ? (
+                  <div
+                    role="alert"
+                    data-testid="transfer-error-banner"
+                    className="rounded-control bg-[var(--danger-soft)] border border-[var(--danger-border)] text-[var(--danger-ink)] px-3 py-2 text-micro break-words"
+                  >
+                    {transferStatus.error || statusItems.find((it) => it.error)?.error}
+                  </div>
+                ) : null}
+
                 <div className="grid grid-cols-3 gap-2 text-center">
                   <div className="rounded-control border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5">
                     <div className="text-micro text-[var(--ink-subtle)]">

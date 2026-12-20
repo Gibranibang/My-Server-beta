@@ -1507,7 +1507,7 @@ class HttpTransferManager:
                 job.active_item = orig_name
                 job.active_workers = 1
 
-            base_url, token, _sid, _sname = self._resolve_session(job.server_id)
+            _sid, _sname, base_url, token = self._resolve_session(job.server_id)
             if not base_url or not token:
                 raise RuntimeError("My-Server Backend is not connected.")
 

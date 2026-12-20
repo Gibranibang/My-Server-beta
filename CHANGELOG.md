@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v4.11.32 - Beta] - 2026-12-20
+- Perbaikan Share to Mobile yang gagal di 0% akibat urutan tuple sesi terbalik serta tampilan alasan error pada jendela Transfer.
+- Penambahan watchdog auto-respawn pada daemon lokal Syncthing agar otomatis aktif kembali bila berhenti tak terduga (tetap menghormati stop manual).
+- Dukungan Open on Desktop untuk file relay dari Phone serta ekstraksi arsip folder Share to Desktop secara aman.
+
 ## [v4.11.31 - Beta] - 2026-12-20
 - Pemisahan penuh Share to Mobile dari Clipboard Sync (endpoint /api/v1/mobile-share, streaming chunked 4 MB multi-GB, dukungan folder ZIP64, kontrol progres/pause/cancel di jendela Transfer).
 - Mengembalikan default Clipboard Sync (teks & gambar, batas 25 MB).

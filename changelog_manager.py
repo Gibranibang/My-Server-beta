@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.32",
+        "channel": "Beta",
+        "date": "2026-12-20",
+        "highlights": [
+            "Memperbaiki Share to Mobile yang gagal di 0% akibat urutan tuple sesi Backend terbalik serta menampilkan pesan alasan error pada jendela Transfer.",
+            "Menambahkan supervisor watchdog auto-respawn untuk daemon lokal Syncthing agar otomatis pulih saat berhenti tak terduga tanpa mengganggu stop manual.",
+            "Menambahkan dukungan Open on Desktop untuk file relay dari tab Phone dan ekstraksi arsip folder Share to Desktop yang aman (zip-slip protected)."
+        ]
+    },
+    {
         "version": "4.11.31",
         "channel": "Beta",
         "date": "2026-12-20",

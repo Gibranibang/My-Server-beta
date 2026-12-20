@@ -2557,6 +2557,10 @@ class LocalSyncthingDaemon:
         self.base_dir = base_dir or os.getcwd()
         self.exe_path = exe_path or self._detect_syncthing_exe()
         self.process = None
+        self.manual_stopped = False
+
+    def mark_manual_stop(self, stopped: bool):
+        self.manual_stopped = bool(stopped)
 
     def _detect_syncthing_exe(self):
         app_bases = []
@@ -2598,6 +2602,7 @@ class LocalSyncthingDaemon:
         return client.is_online()
 
     def start(self, custom_port="8384"):
+        self.manual_stopped = False
         self.port = str(custom_port)
         if self.is_running(custom_port):
             return True
@@ -2662,7 +2667,9 @@ class LocalSyncthingDaemon:
                 logger_manager.log_error(f"[LocalSyncthingDaemon] Gagal meluncurkan syncthing.exe: {e}")
             return False
 
-    def stop(self, custom_port="8384", api_key=None):
+    def stop(self, custom_port="8384", api_key=None, manual=False):
+        if manual:
+            self.manual_stopped = True
         target_port = str(custom_port or getattr(self, "port", "8384"))
         if not api_key:
             try:

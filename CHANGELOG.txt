@@ -1,4 +1,12 @@
 ===================================================
+[v4.11.32 - Beta] - 2026-12-20
+Catatan:
+- Perbaikan Share to Mobile yang gagal di 0% (urutan tuple sesi & banner alasan error di jendela Transfer).
+- Watchdog auto-respawn daemon lokal Syncthing saat berhenti tak terduga (menghormati stop manual).
+- Dukungan Open on Desktop untuk file relay dari Phone & ekstraksi aman folder Share to Desktop.
+===================================================
+
+===================================================
 [v4.11.31 - Beta] - 2026-12-20
 Catatan:
 - Pemisahan penuh Share to Mobile dari Clipboard Sync (streaming chunked 4 MB multi-GB, dukungan folder ZIP64, integrasi jendela Transfer).

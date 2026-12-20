@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "4.11.30"
+APP_VERSION_NUMBER = "4.11.32"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -10128,29 +10128,40 @@ def syncthing_status_worker_loop():
 
 
 
-            # Auto-start daemon on startup if configured (default True)
+            # Watchdog supervisor: auto-start on boot AND auto-respawn after unexpected exits/sleep
+            # unless the user explicitly stopped Syncthing manually.
+            global _st_last_respawn_ts, _st_respawn_fail_count, _st_healthy_since_ts
+            if '_st_last_respawn_ts' not in globals():
+                _st_last_respawn_ts = 0.0
+            if '_st_respawn_fail_count' not in globals():
+                _st_respawn_fail_count = 0
+            if '_st_healthy_since_ts' not in globals():
+                _st_healthy_since_ts = 0.0
 
-            global _first_st_auto_start_done
-
-            if '_first_st_auto_start_done' not in globals():
-
-                _first_st_auto_start_done = False
-
-
-
-            if not _first_st_auto_start_done:
-
-                _first_st_auto_start_done = True
-
-                if has_binary and not daemon_running and loc_cfg.get("auto_start", True):
-
-                    if logger_manager and hasattr(logger_manager, "log_info"):
-
-                        logger_manager.log_info(f"[CoreService] Memulai daemon Syncthing lokal secara otomatis (auto_start: True, port: {loc_port})...")
-
-                    _local_st_daemon.start(custom_port=loc_port)
-
-                    daemon_running = _local_st_daemon.is_running(port=loc_port)
+            now_st = time.time()
+            if daemon_running:
+                if _st_healthy_since_ts <= 0.0:
+                    _st_healthy_since_ts = now_st
+                elif now_st - _st_healthy_since_ts >= 30.0:
+                    _st_respawn_fail_count = 0
+            else:
+                _st_healthy_since_ts = 0.0
+                manual_stopped = bool(getattr(_local_st_daemon, "manual_stopped", False))
+                if has_binary and loc_cfg.get("auto_start", True) and not manual_stopped:
+                    cooldown = 60.0 if _st_respawn_fail_count >= 3 else 15.0
+                    if _st_last_respawn_ts == 0.0 or (now_st - _st_last_respawn_ts) >= cooldown:
+                        _st_last_respawn_ts = now_st
+                        is_initial = _st_respawn_fail_count == 0 and _st_healthy_since_ts == 0.0
+                        if logger_manager and hasattr(logger_manager, "log_info"):
+                            label = "Memulai daemon Syncthing lokal secara otomatis" if is_initial else "Watchdog me-restart daemon Syncthing lokal"
+                            logger_manager.log_info(f"[CoreService] {label} (auto_start: True, port: {loc_port})...")
+                        started_ok = bool(_local_st_daemon.start(custom_port=loc_port))
+                        daemon_running = _local_st_daemon.is_running(port=loc_port) or started_ok
+                        if daemon_running:
+                            _st_respawn_fail_count = 0
+                            _st_healthy_since_ts = now_st
+                        else:
+                            _st_respawn_fail_count += 1
 
 
 
@@ -20102,6 +20113,82 @@ def _save_incoming_file_to_share_dir(
         return False
 
 
+def _extract_zip_safely_to_share_dir(zip_path: str, dest_dir: str) -> int:
+    """Extract a zipped folder safely into dest_dir with strict zip-slip protection."""
+    import zipfile
+    os.makedirs(dest_dir, exist_ok=True)
+    root_real = os.path.realpath(dest_dir)
+    extracted = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            norm_name = str(info.filename or "").replace("\\", "/").lstrip("/")
+            if not norm_name or "\x00" in norm_name:
+                continue
+            parts = [p for p in norm_name.split("/") if p and p != "."]
+            if not parts or any(p == ".." for p in parts):
+                continue
+            target_path = os.path.join(dest_dir, *parts)
+            target_real = os.path.realpath(target_path)
+            if not (target_real == root_real or target_real.startswith(root_real + os.sep)):
+                continue
+            if info.is_dir():
+                os.makedirs(target_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                with zf.open(info, "r") as src, open(target_path, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=262144)
+                extracted += 1
+    return extracted
+
+
+def _open_relay_file_on_desktop(
+    backend_url: str,
+    auth_token: str,
+    download_token: str,
+    file_name: str,
+    device_id: str = "",
+) -> bool:
+    """Download a temporary relay file from Phone and launch it via OS default handler."""
+    if not backend_url or not download_token:
+        return False
+    safe_name = _sanitize_win_basename(file_name or "shared_file")
+    cache_dir = os.path.join(
+        config_manager.get_data_dir() if (config_manager and hasattr(config_manager, "get_data_dir")) else os.path.expanduser("~"),
+        "open_cache",
+    )
+    os.makedirs(cache_dir, exist_ok=True)
+    dest_path = _resolve_non_colliding_share_dest(cache_dir, safe_name)
+    tmp_path = f"{dest_path}.part"
+    dl_url = f"{backend_url.rstrip('/')}/api/v1/storage/share-relay/download/{urllib.parse.quote(download_token)}"
+    try:
+        headers = {}
+        if auth_token:
+            headers["Authorization"] = f"Bearer {auth_token}"
+        if device_id:
+            headers["X-MyServer-Device-Id"] = device_id
+        req = urllib.request.Request(dl_url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_path, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f, length=262144)
+        os.replace(tmp_path, dest_path)
+        _open_local_path_safely(dest_path, is_dir=False)
+        _show_transfer_toast(
+            "Membuka dari HP",
+            f"Membuka {os.path.basename(dest_path)}",
+            "Opened from Phone",
+            f"Opening {os.path.basename(dest_path)}",
+            level="info",
+        )
+        return True
+    except Exception as exc:
+        logger_manager.log_warning(f"[OpenRelay] Gagal mengunduh/membuka {safe_name}: {exc}")
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        return False
+
+
 def _save_own_account_share_item(
     backend_url: str,
     auth_token: str,
@@ -20111,6 +20198,7 @@ def _save_own_account_share_item(
     file_name: str,
     is_relay: bool,
     device_id: str = "",
+    is_folder_archive: bool = False,
 ) -> bool:
     """Save an incoming own-account share to local MyServer Share folder via SMB LAN or HTTP."""
     if not is_relay and rel_path:
@@ -20152,6 +20240,39 @@ def _save_own_account_share_item(
         dl_url = f"{b_clean}/api/v1/storage/download?path={urllib.parse.quote(rel_path)}{q_tok}"
     else:
         return False
+    if is_relay and is_folder_archive and str(file_name or "").lower().endswith(".zip"):
+        dest_dir = _get_effective_share_receive_dir()
+        os.makedirs(dest_dir, exist_ok=True)
+        tmp_zip = ""
+        try:
+            fd, tmp_zip = tempfile.mkstemp(prefix=".share_dir_", suffix=".zip", dir=dest_dir)
+            headers = {}
+            if auth_token:
+                headers["Authorization"] = f"Bearer {auth_token}"
+            if device_id:
+                headers["X-MyServer-Device-Id"] = device_id
+            req = urllib.request.Request(dl_url, headers=headers, method="GET")
+            with os.fdopen(fd, "wb") as out_f, urllib.request.urlopen(req, timeout=300) as resp:
+                shutil.copyfileobj(resp, out_f, length=262144)
+            extracted = _extract_zip_safely_to_share_dir(tmp_zip, dest_dir)
+            if extracted > 0:
+                folder_lbl = os.path.basename(dest_dir) or dest_dir
+                _show_transfer_toast(
+                    "Folder Diterima",
+                    f"{os.path.splitext(file_name)[0]} diekstrak ke {folder_lbl}.",
+                    "Folder Received",
+                    f"{os.path.splitext(file_name)[0]} extracted to {folder_lbl}.",
+                    level="info",
+                )
+                return True
+        except Exception as exc:
+            logger_manager.log_warning(f"[QuickShare] Gagal ekstrak folder zip {file_name}: {exc}")
+        finally:
+            if tmp_zip and os.path.exists(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except Exception:
+                    pass
     return _save_incoming_file_to_share_dir(
         dl_url=dl_url,
         auth_token=auth_token,
@@ -20928,6 +21049,7 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
             return False
         fname = _sanitize_win_basename(str(inner.get("file_name") or (os.path.basename(rel_path) if rel_path else "shared_file")))
         is_relay = bool(inner.get("is_relay", False))
+        is_folder_archive = bool(inner.get("is_folder_archive", False))
         stream_token = str(inner.get("stream_token") or "").strip()
         download_token = str(inner.get("download_token") or "").strip()
         b_url = ""
@@ -20941,10 +21063,10 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         auth_token = str((smb_cfg or {}).get("access_token") or "").strip()
         threading.Thread(
             target=_save_own_account_share_item,
-            args=(b_url, auth_token, rel_path, stream_token, download_token, fname, is_relay, local_dev_id),
+            args=(b_url, auth_token, rel_path, stream_token, download_token, fname, is_relay, local_dev_id, is_folder_archive),
             daemon=True,
         ).start()
-        logger_manager.log_info(f"[QuickShare] Memulai penyimpanan ke folder MyServer Share: {fname}")
+        logger_manager.log_info(f"[QuickShare] Memulai penyimpanan ke folder My-Server Share: {fname}")
         return True
 
     if ev_name == "desktop_open_explorer":
@@ -20953,6 +21075,28 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         ev_dev_id = str(inner.get("device_id") or "").strip()
         if ev_dev_id and local_dev_id and ev_dev_id != local_dev_id:
             return False
+        is_relay_open = bool(inner.get("is_relay", False))
+        if is_relay_open:
+            dl_tok = str(inner.get("download_token") or "").strip()
+            r_fname = _sanitize_win_basename(str(inner.get("file_name") or "shared_file"))
+            if not dl_tok:
+                return False
+            b_url_r = ""
+            try:
+                b_url_r = _get_active_server_backend_url(
+                    cfg_s or config_manager.load_or_create_config(),
+                    target_server_id=srv_s.get("id"),
+                ) or ""
+            except Exception:
+                b_url_r = ""
+            auth_tok_r = str((smb_cfg or {}).get("access_token") or "").strip()
+            threading.Thread(
+                target=_open_relay_file_on_desktop,
+                args=(b_url_r, auth_tok_r, dl_tok, r_fname, local_dev_id),
+                daemon=True,
+            ).start()
+            logger_manager.log_info(f"[OpenRelay] Memulai unduh+buka berkas dari HP: {r_fname}")
+            return True
         rel_path = str(inner.get("relative_path") or "").strip().replace("\\", "/").lstrip("/")
         if not rel_path or ".." in rel_path.split("/") or "\x00" in rel_path:
             return False
@@ -34407,6 +34551,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
+                _local_st_daemon.mark_manual_stop(False)
                 _local_st_daemon.start(custom_port=loc_port)
 
 
@@ -34423,7 +34568,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                _local_st_daemon.stop(custom_port=loc_port, api_key=loc_key)
+                _local_st_daemon.stop(custom_port=loc_port, api_key=loc_key, manual=True)
 
 
 
@@ -34447,7 +34592,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                    _local_st_daemon.stop(custom_port=loc_port, api_key=loc_key)
+                    _local_st_daemon.stop(custom_port=loc_port, api_key=loc_key, manual=True)
 
 
 

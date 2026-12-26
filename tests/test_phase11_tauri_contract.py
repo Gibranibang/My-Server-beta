@@ -491,6 +491,33 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertIn("srv.active_route === 'remote'", synced_html)
         self.assertIn("cachedPublicBaseUrl || window.__MYSERVER_ACTIVE_SERVER_URL__", synced_html)
 
+        # Anti-refresh-loop regressions: ignore same-user JWT rotation, preserve live route snapshot,
+        # avoid skeleton flash, gate 35s poll to multi-route servers, cooldown visibilitychange,
+        # and let 2-strike probe confirm failover instead of rewriting route_cache on one GET error.
+        self.assertIn("parseJwtSubject", modules_js)
+        self.assertIn("LAST_SYNCED_FM_USER_PREFIX", modules_js)
+        self.assertIn("AUTO_RECHECK_COOLDOWN_MS", modules_js)
+        self.assertIn("hasAlternateRoute(active)", modules_js)
+        self.assertIn("fetchDashboardSummary(false)", modules_js)
+        self.assertNotIn("fetchDashboardSummary(true)", modules_js)
+        self.assertNotIn("lan_fail_streak: if alt_name == \"primary\" { 0 } else { 2 }", proxy_src)
+        self.assertIn("next_auth.map(|a| a.username.to_ascii_lowercase())", proxy_src)
+        self.assertIn("next_auth.map(|a| !a.access_token.trim().is_empty())", proxy_src)
+
+        # LAN default :8080 normalization & route editor UX regressions.
+        self.assertIn("fn has_explicit_port_in_candidate(", routes_src)
+        self.assertIn("!has_explicit_port_in_candidate(&candidate)", routes_src)
+        self.assertIn("function previewBackendUrl(", modules_js)
+        self.assertIn("updateModalUrlHints", modules_js)
+        server_view_path = os.path.join(
+            REPO_ROOT, "MyServer Desktop Companion UI", "src", "companion", "views", "ServerView.tsx"
+        )
+        with open(server_view_path, "r", encoding="utf-8") as fh:
+            server_view_src = fh.read()
+        self.assertIn("function previewBackendUrl(", server_view_src)
+        self.assertIn("backendRouteEditorOpenRef", server_view_src)
+        self.assertIn("syncBackendProfile(backendProfile.id, false)", server_view_src)
+
 
 if __name__ == "__main__":
     unittest.main()

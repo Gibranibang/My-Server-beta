@@ -231,9 +231,27 @@ fn is_ip_or_local_host(host: &str) -> bool {
     h == "localhost" || h.ends_with(".local") || h.ends_with(".lan") || h.parse::<IpAddr>().is_ok()
 }
 
+fn has_explicit_port_in_candidate(candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &candidate[8..]
+    } else if lower.starts_with("http://") {
+        &candidate[7..]
+    } else {
+        candidate
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.starts_with('[') {
+        authority.contains("]:")
+    } else {
+        authority.contains(':')
+    }
+}
+
 /// Strictly validates and normalizes a Backend URL.
 /// - Empty input returns `Ok("")`.
-/// - Explicit `http://` or `https://` preserves scheme and custom port (omits default 80/443).
+/// - Explicit `http://` or `https://` preserves scheme and explicit port (omits default 80/443);
+///   omitted port on `http://` IP/local hosts still defaults to `default_port` when provided.
 /// - Bare IPv4 / IPv6 / `localhost` / `*.local` / `*.lan` defaults to `http://` (+ `default_port`).
 /// - Bare domain defaults to `https://` (without `:8080`) unless `prefer_https == Some(false)`.
 pub fn normalize_backend_url(
@@ -307,7 +325,11 @@ pub fn normalize_backend_url(
         return Err("Host URL Backend tidak valid.".to_string());
     }
 
-    if !has_scheme && parsed.port().is_none() && parsed.scheme() == "http" && is_ip_or_local_host(&host) {
+    if !has_explicit_port_in_candidate(&candidate)
+        && parsed.port().is_none()
+        && parsed.scheme() == "http"
+        && is_ip_or_local_host(&host)
+    {
         if let Some(dp) = default_port {
             let _ = parsed.set_port(Some(dp));
         }
@@ -673,6 +695,18 @@ mod tests {
         assert_eq!(
             normalize_backend_url("192.0.2.40", Some(8080), Some(false)).unwrap(),
             "http://192.0.2.40:8080"
+        );
+        assert_eq!(
+            normalize_backend_url("http://192.0.2.40", Some(8080), Some(false)).unwrap(),
+            "http://192.0.2.40:8080"
+        );
+        assert_eq!(
+            normalize_backend_url("http://192.0.2.40:80", Some(8080), Some(false)).unwrap(),
+            "http://192.0.2.40"
+        );
+        assert_eq!(
+            normalize_backend_url("https://192.0.2.40", Some(8080), Some(false)).unwrap(),
+            "https://192.0.2.40"
         );
         assert_eq!(
             normalize_backend_url("nas.example.com", None, Some(true)).unwrap(),

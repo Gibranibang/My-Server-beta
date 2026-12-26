@@ -45,6 +45,98 @@ function compareSemver(a: string, b: string): number {
   return 0
 }
 
+function isIpOrLocalBackendHost(host: string): boolean {
+  const h = host.trim().replace(/^\[|\]$/g, "").toLowerCase()
+  if (!h) return false
+  if (h === "localhost" || h.endsWith(".local") || h.endsWith(".lan")) return true
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
+    return h.split(".").every((part) => {
+      const n = Number(part)
+      return n >= 0 && n <= 255
+    })
+  }
+  return h.includes(":")
+}
+
+function hasExplicitPortInCandidate(candidate: string): boolean {
+  const rest = candidate.replace(/^https?:\/\//i, "")
+  const authority = rest.split(/[/?#]/, 1)[0] || ""
+  if (authority.startsWith("[")) return authority.includes("]:")
+  return authority.includes(":")
+}
+
+function previewBackendUrl(rawInput: string, mode: "lan" | "wan"): { normalized: string; error: string } {
+  const trimmed = rawInput.trim()
+  if (!trimmed) return { normalized: "", error: "" }
+  if (/[\u0000-\u001f\u007f\s"'`<>\\]/.test(trimmed)) {
+    return { normalized: "", error: "URL mengandung spasi atau karakter tidak diizinkan." }
+  }
+  const lower = trimmed.toLowerCase()
+  const hasScheme = trimmed.includes("://")
+  let candidate = ""
+  if (hasScheme) {
+    if (!lower.startsWith("http://") && !lower.startsWith("https://")) {
+      return { normalized: "", error: "Hanya skema http:// atau https:// yang diizinkan." }
+    }
+    candidate = trimmed
+  } else {
+    const hostPart = trimmed.split(/[/?#]/, 1)[0] || trimmed
+    let hostOnly = hostPart
+    let formatted = trimmed
+    if (hostPart.startsWith("[")) {
+      hostOnly = (hostPart.split("]", 1)[0] || "").replace(/^\[/, "")
+    } else if ((hostPart.match(/:/g) || []).length > 1) {
+      hostOnly = hostPart
+      formatted = `[${trimmed}]`
+    } else {
+      hostOnly = hostPart.split(":", 1)[0] || hostPart
+    }
+    const isLocal = isIpOrLocalBackendHost(hostOnly)
+    const useHttps = mode === "lan" ? false : !isLocal
+    candidate = `${useHttps ? "https" : "http"}://${formatted}`
+  }
+
+  let parsed: URL
+  try {
+    parsed = new URL(candidate)
+  } catch {
+    return { normalized: "", error: "Format URL atau port tidak valid." }
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return { normalized: "", error: "Hanya skema http:// atau https:// yang diizinkan." }
+  }
+  if (parsed.username || parsed.password || parsed.href.includes("@")) {
+    const authority = candidate.replace(/^https?:\/\//i, "").split(/[/?#]/, 1)[0] || ""
+    if (authority.includes("@")) {
+      return { normalized: "", error: "URL tidak boleh memuat kredensial user@host." }
+    }
+  }
+  const host = parsed.hostname || ""
+  const hostUnbracketed = host.replace(/^\[|\]$/g, "")
+  if (!hostUnbracketed || hostUnbracketed.startsWith(".") || hostUnbracketed.endsWith(".") || hostUnbracketed.includes("..")) {
+    return { normalized: "", error: "Host atau IP tidak valid." }
+  }
+  if (parsed.port) {
+    const portNum = Number(parsed.port)
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { normalized: "", error: "Port harus di antara 1 sampai 65535." }
+    }
+  }
+  const scheme = parsed.protocol === "https:" ? "https" : "http"
+  const explicitPort = hasExplicitPortInCandidate(candidate)
+  let port = parsed.port || ""
+  if (!explicitPort && !port && scheme === "http" && mode === "lan" && isIpOrLocalBackendHost(host)) {
+    port = "8080"
+  }
+  if ((scheme === "http" && port === "80") || (scheme === "https" && port === "443")) {
+    port = ""
+  }
+  return {
+    normalized: `${scheme}://${host}${port ? `:${port}` : ""}`,
+    error: "",
+  }
+}
+
 export default function ServerView({ go }: ViewProps) {
   const api = getCompanionApi()
   const { isOnline, settings, startTransition, endTransition, runWithTransition } = useCompanion()
@@ -62,10 +154,26 @@ export default function ServerView({ go }: ViewProps) {
   const [bePrefInput, setBePrefInput] = useState<"auto" | "primary" | "secondary" | "remote">("auto")
   const [beSaving, setBeSaving] = useState(false)
   const [beChecking, setBeChecking] = useState(false)
+  const [beStatus, setBeStatus] = useState<{ tone: "info" | "ok" | "err"; text: string } | null>(null)
   const [routeMenuOpenId, setRouteMenuOpenId] = useState<string | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const backendRouteEditorOpenRef = useRef(false)
 
-  const syncBackendProfile = (targetServerId?: string) => {
+  useEffect(() => {
+    backendRouteEditorOpenRef.current = backendRouteEditorOpen
+  }, [backendRouteEditorOpen])
+
+  const hydrateBackendInputs = (found: BackendRouteProfile | null) => {
+    if (!found) return
+    setBeLanInput(found.backend_lan_url || "")
+    setBeWanInput(found.backend_wan_url || "")
+    const pref = String(found.route_preference || "auto").toLowerCase()
+    setBePrefInput(
+      pref === "primary" || pref === "secondary" || pref === "remote" ? pref : "auto",
+    )
+  }
+
+  const syncBackendProfile = (targetServerId?: string, hydrateInputs = false) => {
     if (!api.getBackendProfiles) return
     api
       .getBackendProfiles()
@@ -78,13 +186,8 @@ export default function ServerView({ go }: ViewProps) {
           snap.servers[0] ||
           null
         setBackendProfile(found)
-        if (found) {
-          setBeLanInput(found.backend_lan_url || "")
-          setBeWanInput(found.backend_wan_url || "")
-          const pref = String(found.route_preference || "auto").toLowerCase()
-          setBePrefInput(
-            pref === "primary" || pref === "secondary" || pref === "remote" ? pref : "auto",
-          )
+        if (found && (hydrateInputs || !backendRouteEditorOpenRef.current)) {
+          hydrateBackendInputs(found)
         }
       })
       .catch(() => {})
@@ -823,6 +926,13 @@ export default function ServerView({ go }: ViewProps) {
                 backendProfile.remote_base_url ||
                 ""
               const bLat = backendProfile.last_latency_ms
+              const lanCheck = previewBackendUrl(beLanInput, "lan")
+              const wanCheck = previewBackendUrl(beWanInput, "wan")
+              const hasValidationError = Boolean(lanCheck.error || wanCheck.error)
+              const isDirty =
+                beLanInput.trim() !== (backendProfile.backend_lan_url || "") ||
+                beWanInput.trim() !== (backendProfile.backend_wan_url || "") ||
+                bePrefInput !== (backendProfile.route_preference || "auto")
               return (
                 <div className="w-full pt-1.5 mt-0.5 border-t border-line/40 flex flex-col gap-1.5">
                   <div className="flex items-center justify-between gap-2 px-0.5">
@@ -848,8 +958,17 @@ export default function ServerView({ go }: ViewProps) {
                     <button
                       type="button"
                       data-testid="backend-route-toggle"
-                      onClick={() => setBackendRouteEditorOpen((v) => !v)}
-                      className="shrink-0 text-[10px] font-semibold text-brand hover:underline cursor-pointer"
+                      onClick={() => {
+                        setBackendRouteEditorOpen((v) => {
+                          const next = !v
+                          if (next) {
+                            hydrateBackendInputs(backendProfile)
+                            setBeStatus(null)
+                          }
+                          return next
+                        })
+                      }}
+                      className="shrink-0 text-[10px] font-semibold text-brand hover:underline cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-brand/40 rounded px-1"
                     >
                       {backendRouteEditorOpen
                         ? t("close_btn", "Tutup")
@@ -858,18 +977,49 @@ export default function ServerView({ go }: ViewProps) {
                   </div>
 
                   {backendRouteEditorOpen && (
-                    <div className="flex flex-col gap-1.5 rounded-tile border border-line bg-surface p-2">
+                    <div className="flex flex-col gap-2 rounded-tile border border-line bg-surface p-2">
                       <label className="flex flex-col gap-0.5">
-                        <span className="text-[10px] font-semibold text-ink-subtle">
-                          {t("backend_lan_url_label", "Backend LAN URL (opsional)")}
+                        <span className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-semibold text-ink-subtle">
+                            {t("backend_lan_url_label", "Backend LAN URL (opsional)")}
+                          </span>
+                          {beLanInput.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setBeLanInput("")
+                                setBeStatus(null)
+                              }}
+                              className="text-[10px] font-medium text-brand hover:underline cursor-pointer"
+                            >
+                              {t("reset_btn", "Reset")}
+                            </button>
+                          )}
                         </span>
                         <input
                           type="text"
                           value={beLanInput}
-                          onChange={(e) => setBeLanInput(e.target.value)}
-                          placeholder={backendProfile.derived_lan_url || "http://192.168.x.x:8080"}
-                          className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-nano text-ink"
+                          onChange={(e) => {
+                            setBeLanInput(e.target.value)
+                            if (beStatus) setBeStatus(null)
+                          }}
+                          placeholder={backendProfile.derived_lan_url || "192.168.x.x:8080"}
+                          className={cx(
+                            "w-full rounded-control border bg-surface-sunken px-2 py-1 text-nano text-ink",
+                            lanCheck.error ? "border-rose-500/70" : "border-line",
+                          )}
                         />
+                        {lanCheck.error ? (
+                          <span className="text-[10px] text-rose-500 leading-snug">{lanCheck.error}</span>
+                        ) : lanCheck.normalized ? (
+                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400 leading-snug">
+                            → {lanCheck.normalized}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-ink-subtle leading-snug">
+                            Kosongkan untuk otomatis ({backendProfile.derived_lan_url || "port 8080"}). Boleh isi IP saja tanpa http://.
+                          </span>
+                        )}
                       </label>
                       <label className="flex flex-col gap-0.5">
                         <span className="text-[10px] font-semibold text-ink-subtle">
@@ -878,10 +1028,27 @@ export default function ServerView({ go }: ViewProps) {
                         <input
                           type="text"
                           value={beWanInput}
-                          onChange={(e) => setBeWanInput(e.target.value)}
-                          placeholder="https://nas.example.com"
-                          className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-nano text-ink"
+                          onChange={(e) => {
+                            setBeWanInput(e.target.value)
+                            if (beStatus) setBeStatus(null)
+                          }}
+                          placeholder="files.example.com"
+                          className={cx(
+                            "w-full rounded-control border bg-surface-sunken px-2 py-1 text-nano text-ink",
+                            wanCheck.error ? "border-rose-500/70" : "border-line",
+                          )}
                         />
+                        {wanCheck.error ? (
+                          <span className="text-[10px] text-rose-500 leading-snug">{wanCheck.error}</span>
+                        ) : wanCheck.normalized ? (
+                          <span className="text-[10px] text-emerald-600 dark:text-emerald-400 leading-snug">
+                            → {wanCheck.normalized}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] text-ink-subtle leading-snug">
+                            Opsional (luar rumah). Boleh isi domain saja — https:// otomatis.
+                          </span>
+                        )}
                       </label>
                       <label className="flex flex-col gap-0.5">
                         <span className="text-[10px] font-semibold text-ink-subtle">
@@ -889,9 +1056,10 @@ export default function ServerView({ go }: ViewProps) {
                         </span>
                         <select
                           value={bePrefInput}
-                          onChange={(e) =>
+                          onChange={(e) => {
                             setBePrefInput(e.target.value as "auto" | "primary" | "secondary" | "remote")
-                          }
+                            if (beStatus) setBeStatus(null)
+                          }}
                           className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-nano text-ink"
                         >
                           <option value="auto">{t("backend_route_auto", "Auto (LAN → WAN → P2P)")}</option>
@@ -900,14 +1068,43 @@ export default function ServerView({ go }: ViewProps) {
                           <option value="remote">{t("backend_route_p2p", "P2P (EasyTier / ZeroTier)")}</option>
                         </select>
                       </label>
+                      {beStatus && (
+                        <div
+                          role="status"
+                          className={cx(
+                            "rounded-control border px-2 py-1 text-[10px] leading-snug",
+                            beStatus.tone === "err"
+                              ? "border-rose-500/40 bg-rose-500/10 text-rose-600 dark:text-rose-400"
+                              : beStatus.tone === "ok"
+                                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                : "border-line bg-surface-sunken text-ink-subtle",
+                          )}
+                        >
+                          {beStatus.text}
+                        </div>
+                      )}
                       <div className="flex items-center justify-end gap-1.5 pt-0.5">
                         <button
                           type="button"
-                          disabled={beChecking}
+                          disabled={beChecking || beSaving}
                           onClick={async () => {
                             if (!api.resolveActiveBackendRoute) return
+                            if (hasValidationError) {
+                              setBeStatus({ tone: "err", text: lanCheck.error || wanCheck.error })
+                              return
+                            }
                             setBeChecking(true)
+                            setBeStatus({ tone: "info", text: isDirty ? "Menyimpan & mengecek rute..." : "Mengecek rute..." })
                             try {
+                              if (isDirty && api.updateBackendRouteConfig) {
+                                await api.updateBackendRouteConfig({
+                                  server_id: backendProfile.id,
+                                  backend_lan_url: beLanInput.trim(),
+                                  backend_wan_url: beWanInput.trim(),
+                                  backend_route_preference: bePrefInput,
+                                  backend_auto_failover: bePrefInput === "auto",
+                                })
+                              }
                               const res = await api.resolveActiveBackendRoute(false)
                               if (res && res.active_base_url) {
                                 const lbl =
@@ -916,11 +1113,49 @@ export default function ServerView({ go }: ViewProps) {
                                     : res.active_route === "remote"
                                       ? "P2P"
                                       : "LAN"
-                                notify(`${lbl}: ${res.active_base_url}`, "info")
-                                syncBackendProfile(backendProfile.id)
+                                const activeLat =
+                                  res.active_route === "secondary"
+                                    ? res.secondary_latency_ms
+                                    : res.active_route === "remote"
+                                      ? res.remote_latency_ms
+                                      : res.primary_latency_ms
+                                const parts: string[] = [
+                                  `Aktif: ${lbl}${activeLat != null ? ` (${activeLat}ms)` : ""}`,
+                                ]
+                                if (backendProfile.primary_base_url || lanCheck.normalized) {
+                                  parts.push(
+                                    res.primary_ok
+                                      ? `LAN ✓${res.primary_latency_ms != null ? ` ${res.primary_latency_ms}ms` : ""}`
+                                      : "LAN ✗",
+                                  )
+                                }
+                                if (backendProfile.secondary_base_url || wanCheck.normalized) {
+                                  parts.push(
+                                    res.secondary_ok
+                                      ? `WAN ✓${res.secondary_latency_ms != null ? ` ${res.secondary_latency_ms}ms` : ""}`
+                                      : "WAN ✗",
+                                  )
+                                }
+                                if (backendProfile.remote_base_url) {
+                                  parts.push(
+                                    res.remote_ok
+                                      ? `P2P ✓${res.remote_latency_ms != null ? ` ${res.remote_latency_ms}ms` : ""}`
+                                      : "P2P ✗",
+                                  )
+                                }
+                                const okAny = Boolean(res.primary_ok || res.secondary_ok || res.remote_ok)
+                                setBeStatus({ tone: okAny ? "ok" : "err", text: parts.join(" · ") })
+                                notify(`${lbl}: ${res.active_base_url}`, okAny ? "info" : "danger")
+                                syncBackendProfile(backendProfile.id, false)
                               } else {
-                                notify(t("backend_route_unreachable", "Rute Backend tidak terjangkau."), "danger")
+                                const msg = t("backend_route_unreachable", "Rute Backend tidak terjangkau.")
+                                setBeStatus({ tone: "err", text: msg })
+                                notify(msg, "danger")
                               }
+                            } catch (err) {
+                              const msg = errorText(err)
+                              setBeStatus({ tone: "err", text: msg })
+                              notify(msg, "danger")
                             } finally {
                               setBeChecking(false)
                             }
@@ -931,10 +1166,15 @@ export default function ServerView({ go }: ViewProps) {
                         </button>
                         <button
                           type="button"
-                          disabled={beSaving}
+                          disabled={beSaving || hasValidationError}
                           onClick={async () => {
                             if (!api.updateBackendRouteConfig) return
+                            if (hasValidationError) {
+                              setBeStatus({ tone: "err", text: lanCheck.error || wanCheck.error })
+                              return
+                            }
                             setBeSaving(true)
+                            setBeStatus(null)
                             try {
                               await api.updateBackendRouteConfig({
                                 server_id: backendProfile.id,
@@ -943,11 +1183,14 @@ export default function ServerView({ go }: ViewProps) {
                                 backend_route_preference: bePrefInput,
                                 backend_auto_failover: bePrefInput === "auto",
                               })
-                              syncBackendProfile(backendProfile.id)
+                              syncBackendProfile(backendProfile.id, true)
+                              setBeStatus(null)
                               setBackendRouteEditorOpen(false)
                               notify(t("backend_route_saved", "Rute Backend disimpan."), "success")
                             } catch (err) {
-                              notify(errorText(err), "danger")
+                              const msg = errorText(err)
+                              setBeStatus({ tone: "err", text: msg })
+                              notify(msg, "danger")
                             } finally {
                               setBeSaving(false)
                             }

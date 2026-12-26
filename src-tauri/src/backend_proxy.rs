@@ -69,28 +69,31 @@ impl BackendProxyState {
         let parsed: BackendProfilesSnapshot = serde_json::from_value(raw)
             .map_err(|e| format!("Gagal mem-parsing profil Backend dari Core: {}", e))?;
         let valid_ids: HashSet<String> = parsed.servers.iter().map(|s| s.id.clone()).collect();
+        let next_auth = parsed
+            .servers
+            .iter()
+            .find(|s| s.id == parsed.active_server_id)
+            .and_then(|s| s.auth.as_ref());
         let next_sig = (
             parsed.active_server_id.clone(),
             parsed.login_mode.clone(),
-            parsed
-                .servers
-                .iter()
-                .find(|s| s.id == parsed.active_server_id)
-                .and_then(|s| s.auth.as_ref())
-                .map(|a| a.access_token.clone())
-                .unwrap_or_default(),
+            next_auth.map(|a| a.source.clone()).unwrap_or_default(),
+            next_auth.map(|a| a.username.to_ascii_lowercase()).unwrap_or_default(),
+            next_auth.map(|a| !a.access_token.trim().is_empty()).unwrap_or(false),
         );
         let should_emit_profiles = {
             let mut snap = self.snapshot.write().await;
+            let prev_auth = snap
+                .servers
+                .iter()
+                .find(|s| s.id == snap.active_server_id)
+                .and_then(|s| s.auth.as_ref());
             let prev_sig = (
                 snap.active_server_id.clone(),
                 snap.login_mode.clone(),
-                snap.servers
-                    .iter()
-                    .find(|s| s.id == snap.active_server_id)
-                    .and_then(|s| s.auth.as_ref())
-                    .map(|a| a.access_token.clone())
-                    .unwrap_or_default(),
+                prev_auth.map(|a| a.source.clone()).unwrap_or_default(),
+                prev_auth.map(|a| a.username.to_ascii_lowercase()).unwrap_or_default(),
+                prev_auth.map(|a| !a.access_token.trim().is_empty()).unwrap_or(false),
             );
             let changed = !prev_sig.0.is_empty() && prev_sig != next_sig;
             *snap = parsed.clone();
@@ -489,20 +492,8 @@ async fn forward_to_active_server(
                     match retry_req.send().await {
                         Ok(r) => {
                             effective_route = alt_name.to_string();
-                            let resolution = BackendRouteResolution {
-                                server_id: active_profile.id.clone(),
-                                active_route: alt_name.to_string(),
-                                active_base_url: alt_base,
-                                primary_ok: alt_name == "primary",
-                                primary_latency_ms: None,
-                                secondary_ok: alt_name == "secondary",
-                                secondary_latency_ms: None,
-                                remote_ok: alt_name == "remote",
-                                remote_latency_ms: None,
-                                lan_fail_streak: if alt_name == "primary" { 0 } else { 2 },
-                                anti_flap_held: false,
-                            };
-                            state.apply_and_broadcast_route(&resolution).await;
+                            // Let the 2-strike anti-flap probe confirm before switching route_cache & reconnecting WS.
+                            spawn_route_refresh(&state, &active_profile);
                             found_resp = Some(r);
                             break;
                         }

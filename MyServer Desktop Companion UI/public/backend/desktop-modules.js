@@ -15,6 +15,8 @@
 
   var SERVER_TOKEN_PREFIX = 'myserver_desktop_server_token_v1::';
   var LAST_SYNCED_FM_TOKEN_PREFIX = 'myserver_desktop_last_fm_tok_v1::';
+  var LAST_SYNCED_FM_USER_PREFIX = 'myserver_desktop_last_fm_user_v1::';
+  var AUTO_RECHECK_COOLDOWN_MS = 15000;
 
   var desktopState = {
     bootstrapped: false,
@@ -27,8 +29,31 @@
     deviceName: 'MyServer Desktop',
     resolveInFlight: null,
     netTimer: null,
+    lastAutoCheckAt: 0,
     lastFocused: null
   };
+
+  function parseJwtSubject(tok) {
+    if (typeof tok !== 'string') return '';
+    var parts = tok.trim().split('.');
+    if (parts.length !== 3) return '';
+    try {
+      var b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4) b64 += '=';
+      var payload = JSON.parse(atob(b64));
+      return (payload && typeof payload.sub === 'string') ? payload.sub.trim().toLowerCase() : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function hasAlternateRoute(srv) {
+    if (!srv) return false;
+    var p = String(srv.primary_base_url || '').replace(/\/+$/, '');
+    var s = String(srv.secondary_base_url || '').replace(/\/+$/, '');
+    var r = String(srv.remote_base_url || '').replace(/\/+$/, '');
+    return Boolean((s && s !== p) || (r && r !== p));
+  }
 
   function isIdLang() {
     try {
@@ -90,7 +115,30 @@
         }
       } catch (_) {}
     }
-    if (Array.isArray(snap.servers)) desktopState.servers = snap.servers;
+    if (Array.isArray(snap.servers)) {
+      var prevById = {};
+      for (var pi = 0; pi < desktopState.servers.length; pi++) {
+        var ps = desktopState.servers[pi];
+        if (ps && ps.id) prevById[ps.id] = ps;
+      }
+      desktopState.servers = snap.servers.map(function (ns) {
+        var prev = ns && ns.id ? prevById[ns.id] : null;
+        if (!prev) return ns;
+        var prevUrl = String(prev.active_base_url || '').replace(/\/+$/, '');
+        var pUrl = String(ns.primary_base_url || '').replace(/\/+$/, '');
+        var sUrl = String(ns.secondary_base_url || '').replace(/\/+$/, '');
+        var rUrl = String(ns.remote_base_url || '').replace(/\/+$/, '');
+        // Preserve already-resolved live route so a profile snapshot never clobbers it with a stale URL.
+        if (prevUrl && (prevUrl === pUrl || prevUrl === sUrl || prevUrl === rUrl)) {
+          return Object.assign({}, ns, {
+            active_route: prev.active_route || ns.active_route,
+            active_base_url: prevUrl,
+            last_latency_ms: prev.last_latency_ms != null ? prev.last_latency_ms : ns.last_latency_ms
+          });
+        }
+        return ns;
+      });
+    }
     if (typeof snap.active_server_id === 'string') desktopState.activeServerId = snap.active_server_id;
     if (snap.login_mode === 'follow_file_manager' || snap.login_mode === 'independent') {
       desktopState.loginMode = snap.login_mode;
@@ -189,11 +237,17 @@
       var incomingTok = (nextActive && nextActive.auth && nextActive.auth.access_token)
         ? String(nextActive.auth.access_token).trim()
         : '';
+      var incomingUser = (nextActive && nextActive.auth && nextActive.auth.username)
+        ? String(nextActive.auth.username).trim().toLowerCase()
+        : '';
       var key = nextId ? (LAST_SYNCED_FM_TOKEN_PREFIX + nextId) : '';
+      var userKey = nextId ? (LAST_SYNCED_FM_USER_PREFIX + nextId) : '';
       var lastSynced = '';
+      var lastSyncedUser = '';
       var curTok = '';
       try {
         lastSynced = key ? (localStorage.getItem(key) || '') : '';
+        lastSyncedUser = userKey ? (localStorage.getItem(userKey) || '') : '';
         curTok = localStorage.getItem('myserver_auth_token') || '';
       } catch (_) {}
 
@@ -202,6 +256,7 @@
           try {
             localStorage.setItem('myserver_auth_token', incomingTok);
             if (key) localStorage.setItem(key, incomingTok);
+            if (userKey && incomingUser) localStorage.setItem(userKey, incomingUser);
           } catch (_) {}
           try { if (typeof authToken !== 'undefined') authToken = incomingTok; } catch (_) {}
         } else {
@@ -219,20 +274,49 @@
           try {
             localStorage.setItem('myserver_auth_token', incomingTok);
             if (key) localStorage.setItem(key, incomingTok);
+            if (userKey && incomingUser) localStorage.setItem(userKey, incomingUser);
           } catch (_) {}
           try { if (typeof authToken !== 'undefined') authToken = incomingTok; } catch (_) {}
         } else {
           try {
             localStorage.removeItem('myserver_auth_token');
             if (key) localStorage.removeItem(key);
+            if (userKey) localStorage.removeItem(userKey);
           } catch (_) {}
           try { if (typeof authToken !== 'undefined') authToken = ''; } catch (_) {}
         }
         return true;
       }
 
-      // Same server & mode: skip if user signed out manually (incomingTok === lastSynced).
+      // Same server & mode: skip if user signed out manually (same token or same user rotated by Core).
       if (!incomingTok || incomingTok === lastSynced || curTok === incomingTok) {
+        return false;
+      }
+      var curSub = parseJwtSubject(curTok);
+      var incSub = parseJwtSubject(incomingTok);
+      var curUser = '';
+      try {
+        curUser = (typeof currentUser === 'string') ? currentUser.trim().toLowerCase() : '';
+      } catch (_) {}
+      var sameActiveUser = Boolean(
+        curTok && (
+          (curSub && incSub && curSub === incSub) ||
+          (curUser && incomingUser && curUser === incomingUser)
+        )
+      );
+      if (sameActiveUser) {
+        // Token rotated silently for the same signed-in user: update in place without resetting UI.
+        try {
+          localStorage.setItem('myserver_auth_token', incomingTok);
+          if (key) localStorage.setItem(key, incomingTok);
+          if (userKey && incomingUser) localStorage.setItem(userKey, incomingUser);
+        } catch (_) {}
+        try { if (typeof authToken !== 'undefined') authToken = incomingTok; } catch (_) {}
+        return false;
+      }
+      if (!curTok && lastSyncedUser && incomingUser && lastSyncedUser === incomingUser) {
+        // User signed out manually and Core merely rotated the same user's JWT: stay signed out.
+        try { if (key) localStorage.setItem(key, incomingTok); } catch (_) {}
         return false;
       }
       if (typeof resetWorkspaceStateForSwitch === 'function') {
@@ -241,6 +325,7 @@
       try {
         localStorage.setItem('myserver_auth_token', incomingTok);
         if (key) localStorage.setItem(key, incomingTok);
+        if (userKey && incomingUser) localStorage.setItem(userKey, incomingUser);
       } catch (_) {}
       try { if (typeof authToken !== 'undefined') authToken = incomingTok; } catch (_) {}
       return true;
@@ -266,16 +351,17 @@
       }
     }
     if (!target) return;
-    var prevUrl = String(target.active_base_url || '');
+    var prevUrl = String(target.active_base_url || '').replace(/\/+$/, '');
     if (detail.active_route) target.active_route = String(detail.active_route);
-    if (detail.active_base_url) target.active_base_url = String(detail.active_base_url);
+    if (detail.active_base_url) target.active_base_url = String(detail.active_base_url).replace(/\/+$/, '');
     if (detail.latency_ms !== undefined && detail.latency_ms !== null) {
       target.last_latency_ms = detail.latency_ms;
     }
+    var nextUrl = String(target.active_base_url || '').replace(/\/+$/, '');
     updateIndicators();
-    if (target.id === desktopState.activeServerId && prevUrl && prevUrl !== String(target.active_base_url || '')) {
+    if (target.id === desktopState.activeServerId && prevUrl && nextUrl && prevUrl !== nextUrl) {
       if (typeof fetchDashboardSummary === 'function' && typeof authToken !== 'undefined' && authToken) {
-        try { fetchDashboardSummary(true); } catch (_) {}
+        try { fetchDashboardSummary(false); } catch (_) {}
       }
       if (window.MusicPlayerUI && typeof window.MusicPlayerUI.reconnectSyncWs === 'function') {
         try { window.MusicPlayerUI.reconnectSyncWs(); } catch (_) {}
@@ -318,6 +404,7 @@
 
     var prevActiveId = desktopState.activeServerId;
     var prevLoginMode = desktopState.loginMode;
+    desktopState.lastAutoCheckAt = Date.now();
     var p = window.MyServerDesktopBridge.syncProfiles()
       .then(function (snap) {
         applySnapshot(snap);
@@ -396,6 +483,139 @@
     updateIndicators();
   }
 
+  function isIpOrLocalBackendHost(host) {
+    var h = String(host || '').trim().replace(/^\[|\]$/g, '').toLowerCase();
+    if (!h) return false;
+    if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.lan')) return true;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
+      return h.split('.').every(function (part) {
+        var n = Number(part);
+        return n >= 0 && n <= 255;
+      });
+    }
+    return h.indexOf(':') !== -1;
+  }
+
+  function hasExplicitPortInCandidate(candidate) {
+    var rest = String(candidate || '').replace(/^https?:\/\//i, '');
+    var authority = rest.split(/[/?#]/, 1)[0] || '';
+    if (authority.charAt(0) === '[') return authority.indexOf(']:') !== -1;
+    return authority.indexOf(':') !== -1;
+  }
+
+  function previewBackendUrl(rawInput, mode) {
+    var trimmed = String(rawInput || '').trim();
+    if (!trimmed) return { normalized: '', error: '' };
+    if (/[\u0000-\u001f\u007f\s"'`<>\\]/.test(trimmed)) {
+      return { normalized: '', error: dt('URL contains spaces or disallowed characters.', 'URL mengandung spasi atau karakter tidak diizinkan.') };
+    }
+    var lower = trimmed.toLowerCase();
+    var hasScheme = trimmed.indexOf('://') !== -1;
+    var candidate = '';
+    if (hasScheme) {
+      if (lower.indexOf('http://') !== 0 && lower.indexOf('https://') !== 0) {
+        return { normalized: '', error: dt('Only http:// or https:// schemes are allowed.', 'Hanya skema http:// atau https:// yang diizinkan.') };
+      }
+      candidate = trimmed;
+    } else {
+      var hostPart = trimmed.split(/[/?#]/, 1)[0] || trimmed;
+      var hostOnly = hostPart;
+      var formatted = trimmed;
+      if (hostPart.charAt(0) === '[') {
+        hostOnly = (hostPart.split(']', 1)[0] || '').replace(/^\[/, '');
+      } else if ((hostPart.match(/:/g) || []).length > 1) {
+        hostOnly = hostPart;
+        formatted = '[' + trimmed + ']';
+      } else {
+        hostOnly = hostPart.split(':', 1)[0] || hostPart;
+      }
+      var isLocal = isIpOrLocalBackendHost(hostOnly);
+      var useHttps = mode === 'lan' ? false : !isLocal;
+      candidate = (useHttps ? 'https' : 'http') + '://' + formatted;
+    }
+    var parsed;
+    try {
+      parsed = new URL(candidate);
+    } catch (_) {
+      return { normalized: '', error: dt('Invalid URL or port format.', 'Format URL atau port tidak valid.') };
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { normalized: '', error: dt('Only http:// or https:// schemes are allowed.', 'Hanya skema http:// atau https:// yang diizinkan.') };
+    }
+    var authPart = candidate.replace(/^https?:\/\//i, '').split(/[/?#]/, 1)[0] || '';
+    if (parsed.username || parsed.password || authPart.indexOf('@') !== -1) {
+      return { normalized: '', error: dt('URL must not include credentials.', 'URL tidak boleh memuat kredensial user@host.') };
+    }
+    var host = parsed.hostname || '';
+    var hostUnbracketed = host.replace(/^\[|\]$/g, '');
+    if (!hostUnbracketed || hostUnbracketed.charAt(0) === '.' || hostUnbracketed.charAt(hostUnbracketed.length - 1) === '.' || hostUnbracketed.indexOf('..') !== -1) {
+      return { normalized: '', error: dt('Invalid host or IP address.', 'Host atau IP tidak valid.') };
+    }
+    if (parsed.port) {
+      var portNum = Number(parsed.port);
+      if (!isFinite(portNum) || portNum < 1 || portNum > 65535) {
+        return { normalized: '', error: dt('Port must be between 1 and 65535.', 'Port harus di antara 1 sampai 65535.') };
+      }
+    }
+    var scheme = parsed.protocol === 'https:' ? 'https' : 'http';
+    var explicitPort = hasExplicitPortInCandidate(candidate);
+    var port = parsed.port || '';
+    if (!explicitPort && !port && scheme === 'http' && mode === 'lan' && isIpOrLocalBackendHost(host)) {
+      port = '8080';
+    }
+    if ((scheme === 'http' && port === '80') || (scheme === 'https' && port === '443')) {
+      port = '';
+    }
+    return {
+      normalized: scheme + '://' + host + (port ? ':' + port : ''),
+      error: ''
+    };
+  }
+
+  function updateModalUrlHints() {
+    var active = getActiveServer();
+    var lanIn = document.getElementById('msdLanUrl');
+    var lanHint = document.getElementById('msdLanHint');
+    var wanIn = document.getElementById('msdWanUrl');
+    var wanHint = document.getElementById('msdWanHint');
+    var saveBtn = document.getElementById('msdSaveBtn');
+    var lanCheck = previewBackendUrl(lanIn ? lanIn.value : '', 'lan');
+    var wanCheck = previewBackendUrl(wanIn ? wanIn.value : '', 'wan');
+
+    if (lanIn) lanIn.classList.toggle('is-invalid', Boolean(lanCheck.error));
+    if (lanHint) {
+      if (lanCheck.error) {
+        lanHint.className = 'msd-hint is-err';
+        lanHint.textContent = lanCheck.error;
+      } else if (lanCheck.normalized) {
+        lanHint.className = 'msd-hint is-preview';
+        lanHint.textContent = '→ ' + lanCheck.normalized;
+      } else {
+        lanHint.className = 'msd-hint';
+        lanHint.textContent = active && active.derived_lan_url
+          ? dt('Leave blank for auto: ', 'Kosongkan untuk otomatis: ') + active.derived_lan_url + dt(' (IP without http:// is OK)', ' (boleh isi IP tanpa http://)')
+          : dt('Leave blank to auto-derive port 8080. IP without http:// is OK.', 'Kosongkan agar otomatis memakai port 8080. Boleh isi IP saja tanpa http://.');
+      }
+    }
+
+    if (wanIn) wanIn.classList.toggle('is-invalid', Boolean(wanCheck.error));
+    if (wanHint) {
+      if (wanCheck.error) {
+        wanHint.className = 'msd-hint is-err';
+        wanHint.textContent = wanCheck.error;
+      } else if (wanCheck.normalized) {
+        wanHint.className = 'msd-hint is-preview';
+        wanHint.textContent = '→ ' + wanCheck.normalized;
+      } else {
+        wanHint.className = 'msd-hint';
+        wanHint.textContent = dt('Optional (outside home). Domain only is OK — https:// is added automatically.', 'Opsional (luar rumah). Boleh isi domain saja — https:// otomatis.');
+      }
+    }
+
+    if (saveBtn) saveBtn.disabled = Boolean(lanCheck.error || wanCheck.error);
+    return { lanCheck: lanCheck, wanCheck: wanCheck };
+  }
+
   function ensureSettingsModal() {
     var existing = document.getElementById('msdSettingsModal');
     if (existing) return existing;
@@ -416,12 +636,13 @@
       '  </div>' +
       '  <div class="msd-field">' +
       '    <label class="msd-label" for="msdLanUrl">' + escapeHtml(dt('Backend LAN URL (optional)', 'URL Backend LAN (opsional)')) + '</label>' +
-      '    <input id="msdLanUrl" class="msd-input" type="text" placeholder="http://192.168.x.x:8080">' +
+      '    <input id="msdLanUrl" class="msd-input" type="text" placeholder="192.168.x.x:8080">' +
       '    <span id="msdLanHint" class="msd-hint"></span>' +
       '  </div>' +
       '  <div class="msd-field">' +
       '    <label class="msd-label" for="msdWanUrl">' + escapeHtml(dt('Backend WAN URL (HTTPS / custom port)', 'URL Backend WAN (HTTPS / port kustom)')) + '</label>' +
-      '    <input id="msdWanUrl" class="msd-input" type="text" placeholder="https://nas.example.com">' +
+      '    <input id="msdWanUrl" class="msd-input" type="text" placeholder="files.example.com">' +
+      '    <span id="msdWanHint" class="msd-hint"></span>' +
       '  </div>' +
       '  <div class="msd-field">' +
       '    <label class="msd-label" for="msdRoutePref">' + escapeHtml(dt('Route Preference', 'Preferensi Rute')) + '</label>' +
@@ -460,23 +681,88 @@
     });
     document.getElementById('msdModalCloseBtn').addEventListener('click', closeSettingsModal);
     document.getElementById('msdCancelBtn').addEventListener('click', closeSettingsModal);
+    document.getElementById('msdLanUrl').addEventListener('input', updateModalUrlHints);
+    document.getElementById('msdWanUrl').addEventListener('input', updateModalUrlHints);
     document.getElementById('msdCheckRouteBtn').addEventListener('click', function () {
       var stEl = document.getElementById('msdModalStatus');
+      var checkBtn = document.getElementById('msdCheckRouteBtn');
+      var checks = updateModalUrlHints();
+      if (checks.lanCheck.error || checks.wanCheck.error) {
+        if (stEl) {
+          stEl.className = 'msd-modal-status is-visible is-err';
+          stEl.textContent = checks.lanCheck.error || checks.wanCheck.error;
+        }
+        return;
+      }
+      var active = getActiveServer();
+      var lanVal = String((document.getElementById('msdLanUrl') || {}).value || '').trim();
+      var wanVal = String((document.getElementById('msdWanUrl') || {}).value || '').trim();
+      var prefVal = String((document.getElementById('msdRoutePref') || {}).value || 'auto');
+      var isDirty = Boolean(
+        active && (
+          lanVal !== String(active.backend_lan_url || '') ||
+          wanVal !== String(active.backend_wan_url || '') ||
+          prefVal !== String(active.route_preference || 'auto')
+        )
+      );
       if (stEl) {
         stEl.className = 'msd-modal-status is-visible';
-        stEl.textContent = dt('Checking LAN / WAN / P2P routes...', 'Memeriksa rute LAN / WAN / P2P...');
+        stEl.textContent = isDirty
+          ? dt('Saving & checking LAN / WAN / P2P routes...', 'Menyimpan & memeriksa rute LAN / WAN / P2P...')
+          : dt('Checking LAN / WAN / P2P routes...', 'Memeriksa rute LAN / WAN / P2P...');
       }
-      resolveActiveRouteAndSync(false, false).then(function (res) {
-        if (!stEl) return;
-        if (res && res.active_base_url) {
-          var okAny = Boolean(res.primary_ok || res.secondary_ok || res.remote_ok);
-          stEl.className = 'msd-modal-status is-visible ' + (okAny ? 'is-ok' : 'is-err');
-          stEl.textContent = routeLabel(res.active_route) + ': ' + res.active_base_url + (okAny ? '' : ' (' + dt('Offline', 'Offline') + ')');
-        } else {
-          stEl.className = 'msd-modal-status is-visible is-err';
-          stEl.textContent = dt('No reachable route found.', 'Tidak ada rute yang dapat dijangkau.');
-        }
-      });
+      if (checkBtn) checkBtn.disabled = true;
+      var saveFirst = (isDirty && window.MyServerDesktopBridge && typeof window.MyServerDesktopBridge.updateRouteConfig === 'function')
+        ? window.MyServerDesktopBridge.updateRouteConfig({
+            server_id: active ? active.id : '',
+            backend_lan_url: lanVal,
+            backend_wan_url: wanVal,
+            backend_route_preference: prefVal,
+            backend_auto_failover: prefVal === 'auto'
+          }).then(function (snap) {
+            applySnapshot(snap);
+            return snap;
+          })
+        : Promise.resolve(null);
+
+      saveFirst
+        .then(function () {
+          return resolveActiveRouteAndSync(true, false);
+        })
+        .then(function (res) {
+          if (!stEl) return;
+          if (res && res.active_base_url) {
+            var okAny = Boolean(res.primary_ok || res.secondary_ok || res.remote_ok);
+            var activeLat = res.active_route === 'secondary'
+              ? res.secondary_latency_ms
+              : (res.active_route === 'remote' ? res.remote_latency_ms : res.primary_latency_ms);
+            var parts = [dt('Active: ', 'Aktif: ') + routeLabel(res.active_route) + (activeLat != null ? ' (' + activeLat + 'ms)' : '')];
+            var cur = getActiveServer();
+            if ((cur && cur.primary_base_url) || checks.lanCheck.normalized) {
+              parts.push(res.primary_ok ? ('LAN ✓' + (res.primary_latency_ms != null ? ' ' + res.primary_latency_ms + 'ms' : '')) : 'LAN ✗');
+            }
+            if ((cur && cur.secondary_base_url) || checks.wanCheck.normalized) {
+              parts.push(res.secondary_ok ? ('WAN ✓' + (res.secondary_latency_ms != null ? ' ' + res.secondary_latency_ms + 'ms' : '')) : 'WAN ✗');
+            }
+            if (cur && cur.remote_base_url) {
+              parts.push(res.remote_ok ? ('P2P ✓' + (res.remote_latency_ms != null ? ' ' + res.remote_latency_ms + 'ms' : '')) : 'P2P ✗');
+            }
+            stEl.className = 'msd-modal-status is-visible ' + (okAny ? 'is-ok' : 'is-err');
+            stEl.textContent = parts.join(' · ');
+          } else {
+            stEl.className = 'msd-modal-status is-visible is-err';
+            stEl.textContent = dt('No reachable route found.', 'Tidak ada rute yang dapat dijangkau.');
+          }
+        })
+        .catch(function (err) {
+          if (stEl) {
+            stEl.className = 'msd-modal-status is-visible is-err';
+            stEl.textContent = (err && err.message) ? err.message : String(err || dt('Failed to check route.', 'Gagal memeriksa rute.'));
+          }
+        })
+        .then(function () {
+          if (checkBtn) checkBtn.disabled = false;
+        });
     });
     document.getElementById('msdSaveBtn').addEventListener('click', saveSettingsFromModal);
     return el;
@@ -495,11 +781,6 @@
     var stEl = document.getElementById('msdModalStatus');
 
     if (lanIn) lanIn.value = active ? (active.backend_lan_url || '') : '';
-    if (lanHint) {
-      lanHint.textContent = active && active.derived_lan_url
-        ? dt('Auto-derived LAN: ', 'LAN otomatis: ') + active.derived_lan_url
-        : dt('Leave blank to auto-derive port 8080 from server LAN route.', 'Kosongkan agar otomatis memakai port 8080 dari rute LAN server.');
-    }
     if (wanIn) wanIn.value = active ? (active.backend_wan_url || '') : '';
     if (prefSel) prefSel.value = active ? (active.route_preference || 'auto') : 'auto';
     if (lmSel) lmSel.value = desktopState.loginMode || 'follow_file_manager';
@@ -508,6 +789,7 @@
       stEl.className = 'msd-modal-status';
       stEl.textContent = '';
     }
+    updateModalUrlHints();
     modal.classList.add('is-open');
     if (wanIn) setTimeout(function () { wanIn.focus(); }, 30);
   }
@@ -617,7 +899,9 @@
   window.addEventListener('online', onNetworkChanged);
   window.addEventListener('offline', onNetworkChanged);
   document.addEventListener('visibilitychange', function () {
-    if (!document.hidden) onNetworkChanged();
+    if (!document.hidden && (Date.now() - desktopState.lastAutoCheckAt) >= AUTO_RECHECK_COOLDOWN_MS) {
+      onNetworkChanged();
+    }
   });
   document.addEventListener('keydown', function (ev) {
     if (ev.key === 'Escape') {
@@ -626,7 +910,9 @@
     }
   });
   setInterval(function () {
-    if (!document.hidden && desktopState.activeServerId) {
+    if (document.hidden || !desktopState.activeServerId) return;
+    var active = getActiveServer();
+    if (active && active.auto_failover !== false && hasAlternateRoute(active)) {
       resolveActiveRouteAndSync(true, false);
     }
   }, 35000);
@@ -636,6 +922,7 @@
     closeSettingsModal: closeSettingsModal,
     syncRouteFromHeader: syncRouteFromHeader,
     resolveActiveRouteAndSync: resolveActiveRouteAndSync,
+    previewBackendUrl: previewBackendUrl,
     getActiveServer: getActiveServer,
     getActiveServerId: function () { return desktopState.activeServerId || ''; }
   };

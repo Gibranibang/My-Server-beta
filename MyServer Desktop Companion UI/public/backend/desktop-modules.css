@@ -197,6 +197,18 @@
   color: var(--ink-subtle);
 }
 
+.msd-hint.is-err {
+  color: var(--danger-ink, #f87171);
+}
+
+.msd-hint.is-preview {
+  color: var(--accent-ink-text, #65a30d);
+}
+
+.msd-input.is-invalid {
+  border-color: var(--danger-border, var(--danger, #ef4444));
+}
+
 .msd-input,
 .msd-select {
   width: 100%;

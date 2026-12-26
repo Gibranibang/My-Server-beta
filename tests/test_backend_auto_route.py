@@ -51,6 +51,18 @@ class TestBackendAutoRouteSchema(unittest.TestCase):
             "http://192.0.2.20:8080",
         )
         self.assertEqual(
+            config_manager.normalize_backend_url("http://192.0.2.20", default_port=8080),
+            "http://192.0.2.20:8080",
+        )
+        self.assertEqual(
+            config_manager.normalize_backend_url("http://192.0.2.20:80", default_port=8080),
+            "http://192.0.2.20",
+        )
+        self.assertEqual(
+            config_manager.normalize_backend_url("https://192.0.2.20", default_port=8080),
+            "https://192.0.2.20",
+        )
+        self.assertEqual(
             config_manager.normalize_backend_url("::1", default_port=8080),
             "http://[::1]:8080",
         )

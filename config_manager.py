@@ -2067,7 +2067,7 @@ def normalize_backend_url(raw_input, default_port=None, prefer_https=None):
     """
     Normalizes and strictly validates a Backend base URL (IP, domain, or full URL).
     - Returns "" for empty input.
-    - Explicit http:// or https:// preserves exact scheme and custom port (omits default 80/443).
+    - Explicit http:// or https:// preserves exact scheme and custom port (omits default 80/443); omitted port on http:// IP/local hosts still defaults to default_port when provided.
     - Bare IPv4 / IPv6 / localhost / *.local / *.lan defaults to http:// (+ default_port if given).
     - Bare public domain defaults to https:// (no :8080 appended) unless prefer_https=False.
     - Raises ValueError for dangerous schemes, whitespace, control chars, userinfo, or malformed hosts.
@@ -2122,7 +2122,7 @@ def normalize_backend_url(raw_input, default_port=None, prefer_https=None):
     if not host or host.startswith(".") or host.endswith(".") or ".." in host:
         raise ValueError("Host URL Backend tidak valid.")
 
-    if not has_explicit_scheme and port is None and scheme == "http" and _is_ip_or_local_host(host) and default_port is not None:
+    if port is None and scheme == "http" and _is_ip_or_local_host(host) and default_port is not None:
         port = int(default_port)
 
     return _format_host_with_port(host, port=port, scheme=scheme)

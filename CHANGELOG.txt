@@ -1,4 +1,14 @@
 ===================================================
+[v5.0.2 - Beta] - 2026-12-26
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.2.2 & Android v1.2.2.
+- Music Player: ganti nama opsi seekbar menjadi Material Pill & Material Round.
+- Music Player: Tint Color & Active Tint Color tersedia di tema Default, mode Clear diubah menjadi Frosted Glass.
+- Transisi Music Player <-> My-Server: stagger + morph tombol topbar di kedua sisi; floating dock statis, hanya ikon yang bermorfing.
+- Perbaikan shadow card Quick Mixes terpotong, tuning swipe-down pill Now Playing (30px / flick), dan tombol hapus lagu dari playlist.
+===================================================
+
+===================================================
 [v5.0.1 - Beta] - 2026-12-26
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.2.1 & Android v1.2.1.

@@ -1,5 +1,12 @@
 # Changelog MyServer Desktop
 
+## [v5.0.2 - Beta] - 2026-12-26
+- Sinkronisasi rilis dengan My-Server Backend `v3.2.2` dan Android `v1.2.2`.
+- Music Player: mengganti nama opsi seekbar menjadi **Material Pill** dan **Material Round**.
+- Music Player: menghadirkan pengaturan **Tint Color** dan **Active Tint Color** pada tema **Default** serta mengubah mode `Clear` menjadi **Frosted Glass** (menyerupai frosted glass tombol Back Music Player).
+- Transisi Music Player <-> My-Server: menambah animasi stagger saat kembali ke My-Server dan morph tombol topbar di kedua sisi; floating dock kini diam statis dan hanya ikon di dalamnya yang bermorfing.
+- Memperbaiki shadow card **Quick Mixes** yang terpotong batas horizontal rail, menyesuaikan jarak/kecepatan swipe-down pill Now Playing (`30px` / flick), serta menambahkan tombol hapus lagu dari playlist (di baris lagu playlist & menu track).
+
 ## [v5.0.1 - Beta] - 2026-12-26
 - Sinkronisasi rilis dengan My-Server Backend `v3.2.1` dan Android `v1.2.1`.
 - Music Player: menyelaraskan animasi My-Server (text reveal, morphing, stagger 60ms, sweeping skeleton shimmer), animasi keluar overlay, perbaikan tombol matahari/bulan saat ganti Light/Dark di Settings, ikon panah Back Home + animasi, dan swipe-down pill Now Playing untuk menghentikan sesi musik.

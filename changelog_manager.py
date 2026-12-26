@@ -12,6 +12,18 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.0.2",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.2.2 dan Android v1.2.2.",
+            "Music Player: mengganti nama opsi seekbar menjadi Material Pill dan Material Round.",
+            "Music Player: membuka fitur Tint Color dan Active Tint Color di tema Default serta mengubah Clear menjadi Frosted Glass layaknya tombol Back Music Player.",
+            "Transisi Music Player <-> My-Server: menambahkan stagger saat kembali ke My-Server dan morph tombol topbar di kedua sisi; floating dock diam tanpa animasi geser/fade dan hanya ikon dalamnya yang bermorfing.",
+            "Memperbaiki shadow card Quick Mixes yang terpotong rail scroll, men-tuning swipe-down pill Now Playing (30px / flick), dan menambahkan tombol hapus lagu dari playlist."
+        ]
+    },
+    {
         "version": "5.0.1",
         "channel": "Beta",
         "date": "2026-12-26",

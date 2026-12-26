@@ -277,6 +277,21 @@
       if (typeof fetchDashboardSummary === 'function' && typeof authToken !== 'undefined' && authToken) {
         try { fetchDashboardSummary(true); } catch (_) {}
       }
+      if (window.MusicPlayerUI && typeof window.MusicPlayerUI.reconnectSyncWs === 'function') {
+        try { window.MusicPlayerUI.reconnectSyncWs(); } catch (_) {}
+      }
+      try {
+        if (
+          typeof remoteCtrlWs !== 'undefined' &&
+          remoteCtrlWs &&
+          remoteCtrlWs.readyState <= WebSocket.OPEN &&
+          typeof disconnectRemoteControlSession === 'function' &&
+          typeof toggleRemoteControlSession === 'function'
+        ) {
+          disconnectRemoteControlSession();
+          toggleRemoteControlSession();
+        }
+      } catch (_) {}
     }
   }
 
@@ -596,6 +611,9 @@
   window.addEventListener('myserver:backend-route-changed', function (ev) {
     applyRouteUpdateEvent(ev && ev.detail ? ev.detail : null);
   });
+  window.addEventListener('myserver:backend-profiles-updated', function () {
+    resolveActiveRouteAndSync(true, false);
+  });
   window.addEventListener('online', onNetworkChanged);
   window.addEventListener('offline', onNetworkChanged);
   document.addEventListener('visibilitychange', function () {
@@ -618,7 +636,8 @@
     closeSettingsModal: closeSettingsModal,
     syncRouteFromHeader: syncRouteFromHeader,
     resolveActiveRouteAndSync: resolveActiveRouteAndSync,
-    getActiveServer: getActiveServer
+    getActiveServer: getActiveServer,
+    getActiveServerId: function () { return desktopState.activeServerId || ''; }
   };
 
   if (document.readyState === 'loading') {

@@ -77,6 +77,27 @@
     }
   });
 
+  // Route window.open() http(s) URLs (e.g. PDF preview "Open in New Tab") via OS default browser.
+  if (typeof window.open === 'function' && !window.__myserverDesktopWindowOpenWrapped) {
+    window.__myserverDesktopWindowOpenWrapped = true;
+    var origWindowOpen = window.open.bind(window);
+    window.open = function (url, target, features) {
+      var raw = String(url || '').trim();
+      if (raw && hasTauriInvoke()) {
+        var rewritten = raw;
+        var activeSrvUrl = String(window.__MYSERVER_ACTIVE_SERVER_URL__ || '').replace(/\/+$/, '');
+        if (activeSrvUrl && /^https?:\/\/127\.0\.0\.1:\d+(?:\/|$)/i.test(raw)) {
+          rewritten = raw.replace(/^https?:\/\/127\.0\.0\.1:\d+/i, activeSrvUrl);
+        }
+        if (/^https?:\/\//i.test(rewritten)) {
+          invokeCmd('open_in_browser', { url: rewritten }).catch(function () {});
+          return null;
+        }
+      }
+      return origWindowOpen(url, target, features);
+    };
+  }
+
   window.MyServerDesktopBridge = {
     isNativeTauri: hasTauriInvoke,
 

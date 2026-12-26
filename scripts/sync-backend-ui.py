@@ -95,6 +95,78 @@ def transform_explorer_html(html: str) -> str:
         insert_at = marker.start()
         out = out[:insert_at] + '  <script src="./desktop-modules.js"></script>\n' + out[insert_at:]
 
+    # 8. M5: Include window.MyServerDesktopUI alongside MyServerAndroidUI for scope key, route badge, and server name.
+    scope_old = (
+        "      const aid = window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServerId === 'function'\n"
+        "        ? window.MyServerAndroidUI.getActiveServerId()\n"
+        "        : '';"
+    )
+    scope_new = (
+        "      const aid = (window.MyServerDesktopUI && typeof window.MyServerDesktopUI.getActiveServerId === 'function'\n"
+        "        ? window.MyServerDesktopUI.getActiveServerId()\n"
+        "        : '')\n"
+        "        || (window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServerId === 'function'\n"
+        "          ? window.MyServerAndroidUI.getActiveServerId()\n"
+        "          : '');"
+    )
+    if scope_old in out:
+        out = out.replace(scope_old, scope_new, 1)
+    elif "window.MyServerDesktopUI.getActiveServerId" not in out:
+        raise RuntimeError("Could not find getActiveServerScopeKey hook in explorer.html")
+
+    route_old = (
+        "      const srv = (window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')\n"
+        "        ? window.MyServerAndroidUI.getActiveServer()\n"
+        "        : null;\n"
+        "      if (srv && srv.secondary_base_url) {\n"
+        "        return srv.active_route === 'secondary' ? 'WAN' : 'LAN';\n"
+        "      }"
+    )
+    route_new = (
+        "      const srv = (window.MyServerDesktopUI && typeof window.MyServerDesktopUI.getActiveServer === 'function'\n"
+        "        ? window.MyServerDesktopUI.getActiveServer()\n"
+        "        : null)\n"
+        "        || ((window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')\n"
+        "          ? window.MyServerAndroidUI.getActiveServer()\n"
+        "          : null);\n"
+        "      if (srv && srv.active_route === 'remote') return 'P2P';\n"
+        "      if (srv && srv.secondary_base_url) {\n"
+        "        return srv.active_route === 'secondary' ? 'WAN' : 'LAN';\n"
+        "      }"
+    )
+    if route_old in out:
+        out = out.replace(route_old, route_new, 1)
+    elif "srv.active_route === 'remote'" not in out:
+        raise RuntimeError("Could not find v3DetectConnectionRouteTag hook in explorer.html")
+
+    name_old = (
+        "    function v3GetConnectedServerName() {\n"
+        "      const srv = (window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')\n"
+        "        ? window.MyServerAndroidUI.getActiveServer()\n"
+        "        : null;"
+    )
+    name_new = (
+        "    function v3GetConnectedServerName() {\n"
+        "      const srv = (window.MyServerDesktopUI && typeof window.MyServerDesktopUI.getActiveServer === 'function'\n"
+        "        ? window.MyServerDesktopUI.getActiveServer()\n"
+        "        : null)\n"
+        "        || ((window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')\n"
+        "          ? window.MyServerAndroidUI.getActiveServer()\n"
+        "          : null);"
+    )
+    if name_old in out:
+        out = out.replace(name_old, name_new, 1)
+    elif "window.MyServerDesktopUI.getActiveServer" not in out:
+        raise RuntimeError("Could not find v3GetConnectedServerName hook in explorer.html")
+
+    # 9. M8: Avoid emitting tauri.localhost in public share URLs; fall back to active server URL.
+    share_old = "const base = (shareObj.public_base_url || cachedPublicBaseUrl || window.location.origin).replace(/\\/+$/, '');"
+    share_new = "const base = (shareObj.public_base_url || cachedPublicBaseUrl || window.__MYSERVER_ACTIVE_SERVER_URL__ || '').replace(/\\/+$/, '');"
+    if share_old in out:
+        out = out.replace(share_old, share_new, 1)
+    elif "cachedPublicBaseUrl || window.__MYSERVER_ACTIVE_SERVER_URL__" not in out:
+        raise RuntimeError("Could not find buildFullPublicShareUrl hook in explorer.html")
+
     return out
 
 

@@ -390,6 +390,94 @@ class TestBackendAutoRouteResolver(unittest.TestCase):
         self.assertEqual(payload["backendLoginMode"], "follow_file_manager")
         self.assertFalse(payload["backendPreloadOnStartup"])
 
+    def test_is_jwt_expiring_soon_handles_valid_expiring_and_opaque_tokens(self):
+        import base64
+        import json
+        import time
+
+        def _make_jwt(exp_val):
+            hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+            body = base64.urlsafe_b64encode(json.dumps({"sub": "u", "exp": exp_val}).encode("utf-8")).rstrip(b"=").decode("ascii")
+            return f"{hdr}.{body}.sig"
+
+        self.assertFalse(core._is_jwt_expiring_soon(""))
+        self.assertFalse(core._is_jwt_expiring_soon("opaque-non-jwt-token"))
+        self.assertTrue(core._is_jwt_expiring_soon(_make_jwt(time.time() + 30)))
+        self.assertFalse(core._is_jwt_expiring_soon(_make_jwt(time.time() + 3600)))
+
+    def test_resolve_bearer_matches_explicit_backend_wan_url_host(self):
+        cfg = self._sample_cfg()
+        cfg["active_server_id"] = "srv_other"
+        cfg["servers"].append({
+            "id": "srv_other",
+            "name": "Other NAS",
+            "connections": [{"id": "c2", "name": "LAN", "url": "http://192.168.66.10"}],
+            "credentials": {},
+        })
+        cfg["servers"][0]["backend_wan_url"] = "https://wan-match.example.com:8443"
+
+        def _fake_smb(srv):
+            if srv["id"] == "srv_home":
+                return {
+                    "source": "backend",
+                    "username": "homeuser",
+                    "role": "user",
+                    "access_token": "home-opaque-tok",
+                    "hasCredentials": True,
+                }
+            return {
+                "source": "backend",
+                "username": "otheruser",
+                "role": "user",
+                "access_token": "other-opaque-tok",
+                "hasCredentials": True,
+            }
+
+        with (
+            mock.patch.object(core.config_manager, "load_or_create_config", return_value=cfg),
+            mock.patch.object(core.config_manager, "get_server_smb_source_config", side_effect=_fake_smb),
+        ):
+            tok = core._resolve_backend_bearer_token_for_url("https://wan-match.example.com:8443/api/v1/storage/disks")
+        self.assertEqual(tok, "home-opaque-tok")
+
+    def test_profiles_snapshot_refreshes_expiring_jwt_for_active_server_only(self):
+        import base64
+        import json
+        import time
+
+        hdr = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+        body = base64.urlsafe_b64encode(json.dumps({"sub": "u", "exp": time.time() - 10}).encode("utf-8")).rstrip(b"=").decode("ascii")
+        expired_jwt = f"{hdr}.{body}.sig"
+
+        cfg = self._sample_cfg()
+        cfg["servers"].append({
+            "id": "srv_inactive",
+            "name": "Inactive NAS",
+            "connections": [{"id": "c2", "name": "LAN", "url": "http://192.168.77.20"}],
+            "credentials": {},
+        })
+
+        def _fake_smb(_srv):
+            return {
+                "source": "backend",
+                "username": "alice",
+                "role": "user",
+                "access_token": expired_jwt,
+                "hasCredentials": True,
+            }
+
+        with (
+            mock.patch.object(core.config_manager, "get_server_smb_source_config", side_effect=_fake_smb),
+            mock.patch.object(core, "_get_desktop_device_identity", return_value={"device_id": "d1", "device_name": "PC"}),
+            mock.patch.object(core, "_resolve_backend_bearer_token_for_url", return_value="fresh-jwt") as m_refresh,
+        ):
+            snap = core._build_backend_profiles_snapshot(cfg)
+
+        self.assertEqual(m_refresh.call_count, 1)
+        by_id = {s["id"]: s for s in snap["servers"]}
+        self.assertEqual(by_id["srv_home"]["auth"]["access_token"], "fresh-jwt")
+        self.assertEqual(by_id["srv_inactive"]["auth"]["access_token"], expired_jwt)
+
 
 if __name__ == "__main__":
     unittest.main()

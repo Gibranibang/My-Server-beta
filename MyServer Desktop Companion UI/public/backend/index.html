@@ -19324,9 +19324,12 @@
     let workspaceSessionSeq = 0;
 
     function getActiveServerScopeKey() {
-      const aid = window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServerId === 'function'
-        ? window.MyServerAndroidUI.getActiveServerId()
-        : '';
+      const aid = (window.MyServerDesktopUI && typeof window.MyServerDesktopUI.getActiveServerId === 'function'
+        ? window.MyServerDesktopUI.getActiveServerId()
+        : '')
+        || (window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServerId === 'function'
+          ? window.MyServerAndroidUI.getActiveServerId()
+          : '');
       if (aid) return String(aid).replace(/[^a-zA-Z0-9_-]/g, '_');
       const raw = (typeof backendOrigin !== 'undefined' && backendOrigin) ? backendOrigin : window.location.host;
       return String(raw || 'local').replace(/^https?:\/\//, '').replace(/[^a-zA-Z0-9._-]/g, '_');
@@ -30159,7 +30162,7 @@
     }
 
     function buildFullPublicShareUrl(shareObj) {
-      const base = (shareObj.public_base_url || cachedPublicBaseUrl || window.location.origin).replace(/\/+$/, '');
+      const base = (shareObj.public_base_url || cachedPublicBaseUrl || window.__MYSERVER_ACTIVE_SERVER_URL__ || '').replace(/\/+$/, '');
       return base + '/s/' + encodeURIComponent(shareObj.token);
     }
 
@@ -38917,9 +38920,13 @@
     let v3StaggerCleanupTimer = null;
 
     function v3DetectConnectionRouteTag() {
-      const srv = (window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')
-        ? window.MyServerAndroidUI.getActiveServer()
-        : null;
+      const srv = (window.MyServerDesktopUI && typeof window.MyServerDesktopUI.getActiveServer === 'function'
+        ? window.MyServerDesktopUI.getActiveServer()
+        : null)
+        || ((window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')
+          ? window.MyServerAndroidUI.getActiveServer()
+          : null);
+      if (srv && srv.active_route === 'remote') return 'P2P';
       if (srv && srv.secondary_base_url) {
         return srv.active_route === 'secondary' ? 'WAN' : 'LAN';
       }
@@ -38956,9 +38963,12 @@
     }
 
     function v3GetConnectedServerName() {
-      const srv = (window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')
-        ? window.MyServerAndroidUI.getActiveServer()
-        : null;
+      const srv = (window.MyServerDesktopUI && typeof window.MyServerDesktopUI.getActiveServer === 'function'
+        ? window.MyServerDesktopUI.getActiveServer()
+        : null)
+        || ((window.MyServerAndroidUI && typeof window.MyServerAndroidUI.getActiveServer === 'function')
+          ? window.MyServerAndroidUI.getActiveServer()
+          : null);
       if (srv && srv.name) return String(srv.name);
       if (typeof dashboardSummary !== 'undefined' && dashboardSummary && dashboardSummary.server_name) {
         return String(dashboardSummary.server_name);

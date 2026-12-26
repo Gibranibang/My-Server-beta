@@ -453,6 +453,44 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         ):
             self.assertIn(cmd, handler_body)
 
+        # Batch B contracts: TLS split (H5), heartbeat (M4), profile event (H7), probe_lock (M7),
+        # monitor bounds check & non-panicking proxy start (M9), route_fields_changed (M7).
+        self.assertIn("pub fn is_private_or_local_url(", routes_src)
+        self.assertIn("STRICT_PROBE_HTTP_CLIENT", routes_src)
+        self.assertIn("LAN_PROBE_HTTP_CLIENT", routes_src)
+        self.assertIn("danger_accept_invalid_certs(false)", routes_src)
+        self.assertIn("pub reported_at: Option<Instant>", routes_src)
+
+        self.assertIn("ROUTE_HEARTBEAT_INTERVAL_SECS", proxy_src)
+        self.assertIn("probe_lock", proxy_src)
+        self.assertIn("strict_client", proxy_src)
+        self.assertIn("lan_client", proxy_src)
+        self.assertIn("client_for_url", proxy_src)
+        self.assertIn("myserver:backend-profiles-updated", proxy_src)
+
+        self.assertIn("available_monitors()", self.lib_rs)
+        self.assertIn("route_fields_changed", self.lib_rs)
+        self.assertNotIn('.expect("Failed to start local MyServer Backend proxy")', self.lib_rs)
+        self.assertIn("start_local_proxy failed:", self.lib_rs)
+
+        # JS / sync contracts: H4 reconnectSyncWs, H7 profiles-updated listener, M5 desktop getters, M8 window.open.
+        backend_pub = os.path.join(REPO_ROOT, "MyServer Desktop Companion UI", "public", "backend")
+        with open(os.path.join(backend_pub, "desktop-bridge.js"), "r", encoding="utf-8") as fh:
+            bridge_js = fh.read()
+        with open(os.path.join(backend_pub, "desktop-modules.js"), "r", encoding="utf-8") as fh:
+            modules_js = fh.read()
+        with open(os.path.join(backend_pub, "index.html"), "r", encoding="utf-8") as fh:
+            synced_html = fh.read()
+        self.assertIn("__myserverDesktopWindowOpenWrapped", bridge_js)
+        self.assertIn("reconnectSyncWs", modules_js)
+        self.assertIn("disconnectRemoteControlSession", modules_js)
+        self.assertIn("myserver:backend-profiles-updated", modules_js)
+        self.assertIn("getActiveServerId", modules_js)
+        self.assertIn("window.MyServerDesktopUI.getActiveServerId", synced_html)
+        self.assertIn("window.MyServerDesktopUI.getActiveServer", synced_html)
+        self.assertIn("srv.active_route === 'remote'", synced_html)
+        self.assertIn("cachedPublicBaseUrl || window.__MYSERVER_ACTIVE_SERVER_URL__", synced_html)
+
 
 if __name__ == "__main__":
     unittest.main()

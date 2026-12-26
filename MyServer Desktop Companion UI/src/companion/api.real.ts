@@ -118,6 +118,19 @@ async function callCoreApi(endpoint: string, payload: Record<string, unknown> = 
   throw new Error("Core API unavailable")
 }
 
+function notifyBackendProxyChanged(resolveRoute = false): void {
+  const invoke = getTauriInvoke()
+  if (!invoke) return
+  invoke("sync_backend_profiles")
+    .then(() => {
+      if (resolveRoute) {
+        return invoke("resolve_active_backend_route", { forceLeaveLan: false })
+      }
+      return undefined
+    })
+    .catch(() => {})
+}
+
 
 
 /** Helper to interact with Python backend safely (supports Tauri Native IPC invoke and pywebview) */
@@ -1383,6 +1396,9 @@ export function createRealApi(): CompanionApi {
       try {
         const res = await callCoreApi("smb/source", { action: "set", ...payload })
         if (res && typeof res === "object") {
+          if ((res as FileManagerSourceStatus).success !== false) {
+            notifyBackendProxyChanged(false)
+          }
           return res as FileManagerSourceStatus
         }
       } catch (err) {
@@ -1651,6 +1667,7 @@ export function createRealApi(): CompanionApi {
             throw new Error(extractErrorMessage(res?.message || res?.error || res, "Gagal mengalihkan rute koneksi."))
           }
           triggerPollNow()
+          notifyBackendProxyChanged(true)
           if (res) return res
         }
       } catch (err) {
@@ -1789,6 +1806,7 @@ export function createRealApi(): CompanionApi {
             throw new Error(extractErrorMessage(res?.message || res?.error || res, "Gagal mengganti server."))
           }
           triggerPollNow()
+          notifyBackendProxyChanged(true)
           if (res) return res
         }
       } catch (err) {
@@ -1854,7 +1872,11 @@ export function createRealApi(): CompanionApi {
     async removeServer(data: { id?: string; serverId?: string }): Promise<any> {
       try {
         const api = await getPyApi()
-        if (api && api.remove_server) return await api.remove_server(data)
+        if (api && api.remove_server) {
+          const res = await api.remove_server(data)
+          if (res && res.success !== false) notifyBackendProxyChanged(true)
+          return res
+        }
         return { success: false, message: "API tidak tersedia" }
       } catch (err: any) {
         return { success: false, message: extractErrorMessage(err, "Operasi gagal") }
@@ -1923,7 +1945,10 @@ export function createRealApi(): CompanionApi {
 
         const api = await getPyApi()
 
-        if (api && api.delete_server) await api.delete_server(serverId)
+        if (api && api.delete_server) {
+          await api.delete_server(serverId)
+          notifyBackendProxyChanged(true)
+        }
 
       } catch (err) {
 

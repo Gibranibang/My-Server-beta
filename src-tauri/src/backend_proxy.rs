@@ -7,8 +7,9 @@
 //! - Emits `myserver:backend-route-changed` to `main` and `backend-window` on route transitions.
 
 use crate::backend_routes::{
-    normalize_route_preference, resolve_backend_route, BackendProfile, BackendProfilesSnapshot,
-    BackendRouteResolution, CachedBackendRoute, ROUTE_REFRESH_INTERVAL_SECS,
+    is_private_or_local_url, normalize_route_preference, resolve_backend_route, BackendProfile,
+    BackendProfilesSnapshot, BackendRouteResolution, CachedBackendRoute,
+    ROUTE_REFRESH_INTERVAL_SECS,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
@@ -26,19 +27,31 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
+const ROUTE_HEARTBEAT_INTERVAL_SECS: u64 = 25;
+
 #[derive(Clone)]
 pub struct BackendProxyState {
     pub app_handle: AppHandle,
     pub snapshot: Arc<RwLock<BackendProfilesSnapshot>>,
     pub route_cache: Arc<RwLock<HashMap<String, CachedBackendRoute>>>,
     pub route_refresh_inflight: Arc<RwLock<HashSet<String>>>,
-    pub client: Client,
+    pub probe_lock: Arc<tokio::sync::Mutex<()>>,
+    pub strict_client: Client,
+    pub lan_client: Client,
     pub proxy_port: u16,
 }
 
 impl BackendProxyState {
     pub fn proxy_base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.proxy_port)
+    }
+
+    pub fn client_for_url(&self, url: &str) -> &Client {
+        if is_private_or_local_url(url) {
+            &self.lan_client
+        } else {
+            &self.strict_client
+        }
     }
 
     pub async fn get_active_profile(&self) -> Option<BackendProfile> {
@@ -56,19 +69,59 @@ impl BackendProxyState {
         let parsed: BackendProfilesSnapshot = serde_json::from_value(raw)
             .map_err(|e| format!("Gagal mem-parsing profil Backend dari Core: {}", e))?;
         let valid_ids: HashSet<String> = parsed.servers.iter().map(|s| s.id.clone()).collect();
-        {
+        let next_sig = (
+            parsed.active_server_id.clone(),
+            parsed.login_mode.clone(),
+            parsed
+                .servers
+                .iter()
+                .find(|s| s.id == parsed.active_server_id)
+                .and_then(|s| s.auth.as_ref())
+                .map(|a| a.access_token.clone())
+                .unwrap_or_default(),
+        );
+        let should_emit_profiles = {
             let mut snap = self.snapshot.write().await;
+            let prev_sig = (
+                snap.active_server_id.clone(),
+                snap.login_mode.clone(),
+                snap.servers
+                    .iter()
+                    .find(|s| s.id == snap.active_server_id)
+                    .and_then(|s| s.auth.as_ref())
+                    .map(|a| a.access_token.clone())
+                    .unwrap_or_default(),
+            );
+            let changed = !prev_sig.0.is_empty() && prev_sig != next_sig;
             *snap = parsed.clone();
-        }
+            changed
+        };
         {
             let mut cache = self.route_cache.write().await;
             cache.retain(|k, _| valid_ids.contains(k));
+        }
+        if should_emit_profiles {
+            emit_backend_event(
+                &self.app_handle,
+                "myserver:backend-profiles-updated",
+                &json!({
+                    "active_server_id": parsed.active_server_id,
+                    "login_mode": parsed.login_mode,
+                }),
+            );
         }
         Ok(parsed)
     }
 
     pub async fn apply_and_broadcast_route(&self, res: &BackendRouteResolution) {
-        let changed = {
+        let now = Instant::now();
+        let latency_opt = match res.active_route.as_str() {
+            "primary" => res.primary_latency_ms,
+            "secondary" => res.secondary_latency_ms,
+            "remote" => res.remote_latency_ms,
+            _ => None,
+        };
+        let (changed, should_report_core) = {
             let mut cache = self.route_cache.write().await;
             let prev = cache.get(&res.server_id);
             let is_changed = match prev {
@@ -77,23 +130,28 @@ impl BackendProxyState {
                 }
                 None => true,
             };
-            let latency_ms = match res.active_route.as_str() {
-                "primary" => res.primary_latency_ms,
-                "secondary" => res.secondary_latency_ms,
-                "remote" => res.remote_latency_ms,
-                _ => None,
+            let needs_heartbeat = match prev.and_then(|e| e.reported_at) {
+                Some(ts) => ts.elapsed() >= Duration::from_secs(ROUTE_HEARTBEAT_INTERVAL_SECS),
+                None => true,
+            };
+            let do_report = (is_changed || needs_heartbeat) && !res.active_base_url.is_empty();
+            let reported_at = if do_report {
+                Some(now)
+            } else {
+                prev.and_then(|e| e.reported_at)
             };
             cache.insert(
                 res.server_id.clone(),
                 CachedBackendRoute {
                     route_name: res.active_route.clone(),
                     base_url: res.active_base_url.clone(),
-                    latency_ms,
+                    latency_ms: latency_opt,
                     lan_fail_streak: res.lan_fail_streak,
-                    checked_at: Instant::now(),
+                    checked_at: now,
+                    reported_at,
                 },
             );
-            is_changed
+            (is_changed, do_report)
         };
 
         {
@@ -101,22 +159,11 @@ impl BackendProxyState {
             if let Some(srv) = snap.servers.iter_mut().find(|s| s.id == res.server_id) {
                 srv.active_route = Some(res.active_route.clone());
                 srv.active_base_url = Some(res.active_base_url.clone());
-                srv.last_latency_ms = match res.active_route.as_str() {
-                    "primary" => res.primary_latency_ms,
-                    "secondary" => res.secondary_latency_ms,
-                    "remote" => res.remote_latency_ms,
-                    _ => srv.last_latency_ms,
-                };
+                srv.last_latency_ms = latency_opt.or(srv.last_latency_ms);
             }
         }
 
-        if changed && !res.active_base_url.is_empty() {
-            let latency_opt = match res.active_route.as_str() {
-                "primary" => res.primary_latency_ms,
-                "secondary" => res.secondary_latency_ms,
-                "remote" => res.remote_latency_ms,
-                _ => None,
-            };
+        if (changed || should_report_core) && !res.active_base_url.is_empty() {
             let payload = json!({
                 "server_id": res.server_id,
                 "active_route": res.active_route,
@@ -127,11 +174,15 @@ impl BackendProxyState {
                 "secondary_ok": res.secondary_ok,
                 "remote_ok": res.remote_ok,
             });
-            emit_backend_route_changed(&self.app_handle, &payload);
-            let core_payload = payload.clone();
-            tokio::spawn(async move {
-                let _ = crate::call_core_api_json("backend/route_state", core_payload).await;
-            });
+            if changed {
+                emit_backend_route_changed(&self.app_handle, &payload);
+            }
+            if should_report_core {
+                let core_payload = payload.clone();
+                tokio::spawn(async move {
+                    let _ = crate::call_core_api_json("backend/route_state", core_payload).await;
+                });
+            }
         }
     }
 
@@ -162,19 +213,23 @@ impl BackendProxyState {
     }
 }
 
-pub fn emit_backend_route_changed(app: &AppHandle, payload: &serde_json::Value) {
+pub fn emit_backend_event(app: &AppHandle, event_name: &str, payload: &serde_json::Value) {
     let Ok(json_str) = serde_json::to_string(payload) else {
         return;
     };
     let script = format!(
-        "window.dispatchEvent(new CustomEvent('myserver:backend-route-changed', {{ detail: {} }}));",
-        json_str
+        "window.dispatchEvent(new CustomEvent('{}', {{ detail: {} }}));",
+        event_name, json_str
     );
     for label in ["backend-window", "main"] {
         if let Some(wv) = app.get_webview_window(label) {
             let _ = wv.eval(&script);
         }
     }
+}
+
+pub fn emit_backend_route_changed(app: &AppHandle, payload: &serde_json::Value) {
+    emit_backend_event(app, "myserver:backend-route-changed", payload);
 }
 
 fn spawn_route_refresh(state: &BackendProxyState, profile: &BackendProfile) {
@@ -242,6 +297,10 @@ async fn resolve_proxy_route(
         }
     }
 
+    let _guard = state.probe_lock.lock().await;
+    if let Some(entry) = state.route_cache.read().await.get(&profile.id).cloned() {
+        return (entry.route_name, entry.base_url);
+    }
     let res = resolve_backend_route(profile, None, 0, false).await;
     state.apply_and_broadcast_route(&res).await;
     (res.active_route, res.active_base_url)
@@ -285,7 +344,7 @@ fn build_outgoing_request(
     drop_body: bool,
 ) -> reqwest::RequestBuilder {
     let conn_tokens = collect_connection_header_tokens(headers);
-    let mut outgoing = state.client.request(reqwest_method, target_url);
+    let mut outgoing = state.client_for_url(target_url).request(reqwest_method, target_url);
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
         if lower == "host"
@@ -542,20 +601,30 @@ pub async fn start_local_proxy(app_handle: AppHandle) -> Result<BackendProxyStat
         .map_err(|e| format!("Failed to inspect local Backend proxy address: {}", e))?
         .port();
 
-    let client = Client::builder()
+    let strict_client = Client::builder()
+        .connect_timeout(Duration::from_millis(4500))
+        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .danger_accept_invalid_certs(false)
+        .build()
+        .map_err(|e| format!("Failed to create strict Backend proxy HTTP client: {}", e))?;
+
+    let lan_client = Client::builder()
         .connect_timeout(Duration::from_millis(4500))
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
         .danger_accept_invalid_certs(true)
         .build()
-        .map_err(|e| format!("Failed to create Backend proxy HTTP client: {}", e))?;
+        .map_err(|e| format!("Failed to create LAN Backend proxy HTTP client: {}", e))?;
 
     let state = BackendProxyState {
         app_handle,
         snapshot: Arc::new(RwLock::new(BackendProfilesSnapshot::default())),
         route_cache: Arc::new(RwLock::new(HashMap::new())),
         route_refresh_inflight: Arc::new(RwLock::new(HashSet::new())),
-        client,
+        probe_lock: Arc::new(tokio::sync::Mutex::new(())),
+        strict_client,
+        lan_client,
         proxy_port: port,
     };
 

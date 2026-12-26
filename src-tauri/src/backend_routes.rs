@@ -186,6 +186,41 @@ pub struct CachedBackendRoute {
     pub latency_ms: Option<u64>,
     pub lan_fail_streak: u32,
     pub checked_at: Instant,
+    pub reported_at: Option<Instant>,
+}
+
+/// Returns `true` only for loopback, private RFC1918, link-local, CGNAT/P2P (100.64/10),
+/// mDNS (`*.local`/`*.lan`), and IPv6 ULA/link-local hosts. Public WAN domains return `false`
+/// so strict TLS certificate verification is enforced against MITM attacks.
+pub fn is_private_or_local_url(base_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let Some(host_raw) = parsed.host_str() else {
+        return false;
+    };
+    let host = host_raw.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".local") || host.ends_with(".lan") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                let o = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || (o[0] == 100 && (64..=127).contains(&o[1]))
+            }
+            IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback()
+                    || (seg0 & 0xfe00) == 0xfc00
+                    || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
 }
 
 fn is_ip_or_local_host(host: &str) -> bool {
@@ -290,23 +325,38 @@ pub fn normalize_backend_url(
     Ok(base)
 }
 
-static PROBE_HTTP_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+static STRICT_PROBE_HTTP_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
+static LAN_PROBE_HTTP_CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 
-fn shared_probe_client() -> Option<&'static Client> {
-    PROBE_HTTP_CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .danger_accept_invalid_certs(true)
-                .pool_max_idle_per_host(2)
-                .tcp_nodelay(true)
-                .build()
-                .ok()
-        })
-        .as_ref()
+fn shared_probe_client(allow_invalid_certs: bool) -> Option<&'static Client> {
+    if allow_invalid_certs {
+        LAN_PROBE_HTTP_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .danger_accept_invalid_certs(true)
+                    .pool_max_idle_per_host(2)
+                    .tcp_nodelay(true)
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    } else {
+        STRICT_PROBE_HTTP_CLIENT
+            .get_or_init(|| {
+                Client::builder()
+                    .danger_accept_invalid_certs(false)
+                    .pool_max_idle_per_host(2)
+                    .tcp_nodelay(true)
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
 }
 
 pub async fn probe_route_health(base_url: &str, timeout_ms: u64) -> (bool, Option<u64>) {
-    let Some(client) = shared_probe_client() else {
+    let allow_self_signed = is_private_or_local_url(base_url);
+    let Some(client) = shared_probe_client(allow_self_signed) else {
         return (false, None);
     };
     let clean = base_url.trim_end_matches('/');
@@ -681,5 +731,16 @@ mod tests {
         let r5 = resolve_backend_route_from_probe_results(&p, Some("remote"), r4.lan_fail_streak, false, (true, Some(5)), (true, Some(50)), (true, Some(30)));
         assert_eq!(r5.active_route, "primary");
         assert_eq!(r5.lan_fail_streak, 0);
+    }
+
+    #[test]
+    fn private_vs_public_tls_classification() {
+        assert!(!is_private_or_local_url("https://nas.example.com"));
+        assert!(!is_private_or_local_url("https://198.51.100.7:8443"));
+        assert!(is_private_or_local_url("http://zimaos.local:8080"));
+        assert!(is_private_or_local_url("https://192.168.55.40:8443"));
+        assert!(is_private_or_local_url("http://10.126.126.5:8080"));
+        assert!(is_private_or_local_url("https://100.64.0.9:8080"));
+        assert!(is_private_or_local_url("http://[::1]:8080"));
     }
 }

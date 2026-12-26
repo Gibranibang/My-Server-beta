@@ -5257,6 +5257,28 @@ def _apply_reported_backend_route(server_id, active_route, active_base_url, late
     }
 
 
+def _is_jwt_expiring_soon(token, leeway_sec=120):
+    """Returns True only when token looks like a JWT whose `exp` claim is within `leeway_sec` seconds."""
+    if not isinstance(token, str):
+        return False
+    parts = token.strip().split(".")
+    if len(parts) != 3:
+        return False
+    try:
+        import base64 as _base64
+        payload_b64 = parts[1]
+        pad = "=" * ((4 - (len(payload_b64) % 4)) % 4)
+        payload = json.loads(_base64.urlsafe_b64decode((payload_b64 + pad).encode("ascii")).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return False
+        exp = payload.get("exp")
+        if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+            return float(exp) <= (time.time() + float(leeway_sec))
+    except Exception:
+        return False
+    return False
+
+
 def _build_backend_profiles_snapshot(cfg=None):
     """Exports normalized Backend route profiles & desktop metadata for Rust proxy and backend-window (zero plaintext passwords)."""
     if cfg is None:
@@ -5283,13 +5305,26 @@ def _build_backend_profiles_snapshot(cfg=None):
             smb_cfg = config_manager.get_server_smb_source_config(srv) or {}
             smb_source = str(smb_cfg.get("source") or srv.get("smb_source") or "zimaos").strip().lower()
             access_tok = str(smb_cfg.get("access_token") or "").strip()
-            if smb_source == "backend" and access_tok:
-                auth_obj = {
-                    "source": "backend",
-                    "username": str(smb_cfg.get("username") or "").strip(),
-                    "role": str(smb_cfg.get("role") or "user").strip().lower() or "user",
-                    "access_token": access_tok,
-                }
+            if smb_source == "backend":
+                if (
+                    srv_id == active_srv_id
+                    and (not access_tok or _is_jwt_expiring_soon(access_tok))
+                    and active_base_url
+                    and smb_cfg.get("hasCredentials")
+                ):
+                    refreshed_tok = _resolve_backend_bearer_token_for_url(
+                        f"{active_base_url}/api/v1/storage/disks",
+                        force_refresh=False,
+                    )
+                    if refreshed_tok:
+                        access_tok = refreshed_tok
+                if access_tok:
+                    auth_obj = {
+                        "source": "backend",
+                        "username": str(smb_cfg.get("username") or "").strip(),
+                        "role": str(smb_cfg.get("role") or "user").strip().lower() or "user",
+                        "access_token": access_tok,
+                    }
         profiles.append({
             "id": srv_id,
             "name": str(srv.get("name") or srv_id).strip(),
@@ -5478,6 +5513,12 @@ def _resolve_backend_bearer_token_for_url(url, force_refresh=False):
                 str(cand.get("zerotier_virtual_ip") or "").strip().lower(),
                 str(cand.get("easytier_virtual_ip") or "").strip().lower(),
             }
+            for raw_bk in (cand.get("backend_lan_url"), cand.get("backend_wan_url")):
+                raw_bs = str(raw_bk or "").strip()
+                if raw_bs:
+                    b_parsed = urllib.parse.urlparse(raw_bs if "://" in raw_bs else f"http://{raw_bs}")
+                    if b_parsed.hostname:
+                        cand_hosts.add(str(b_parsed.hostname).strip().lower())
             for c_item in (cand.get("connections", []) or []):
                 if isinstance(c_item, dict):
                     if c_item.get("address"):
@@ -5518,7 +5559,7 @@ def _resolve_backend_bearer_token_for_url(url, force_refresh=False):
             uname = ""
             pwd = ""
 
-        if stored_tok and not force_refresh:
+        if stored_tok and not force_refresh and not _is_jwt_expiring_soon(stored_tok):
             return stored_tok
 
         if (prefer_admin_creds or smb_source == "zimaos") and (not uname or not pwd) and hasattr(config_manager, "get_server_credentials"):
@@ -5535,7 +5576,7 @@ def _resolve_backend_bearer_token_for_url(url, force_refresh=False):
         with _BACKEND_JWT_CACHE_LOCK:
             cached = _BACKEND_JWT_CACHE.get(cache_key)
             if cached and not force_refresh:
-                if cached.get("token"):
+                if cached.get("token") and not _is_jwt_expiring_soon(cached["token"]):
                     return cached["token"]
                 if float(cached.get("fail_until") or 0.0) > now_m:
                     return ""

@@ -1341,8 +1341,28 @@ fn open_or_focus_backend_window(app: &AppHandle, show_window: bool) -> Result<()
     .visible(show_window)
     .maximized(bounds.maximized);
 
-    if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
-        builder = builder.position(x, y);
+    let is_on_screen = if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+        app.available_monitors()
+            .ok()
+            .map(|mons| {
+                mons.iter().any(|mon| {
+                    let scale = mon.scale_factor();
+                    let mp = mon.position().to_logical::<f64>(scale);
+                    let ms = mon.size().to_logical::<f64>(scale);
+                    x >= mp.x - 100.0
+                        && y >= mp.y - 40.0
+                        && x < mp.x + ms.width - 80.0
+                        && y < mp.y + ms.height - 60.0
+                })
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if is_on_screen {
+        if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+            builder = builder.position(x, y);
+        }
     } else {
         builder = builder.center();
     }
@@ -1450,6 +1470,25 @@ async fn update_backend_route_config(
     app: AppHandle,
     payload: serde_json::Value,
 ) -> Result<backend_routes::BackendProfilesSnapshot, String> {
+    let route_fields_changed = payload
+        .as_object()
+        .map(|obj| {
+            [
+                "backend_lan_url",
+                "backendLanUrl",
+                "backend_wan_url",
+                "backendWanUrl",
+                "backend_route_preference",
+                "backendRoutePreference",
+                "route_preference",
+                "backend_auto_failover",
+                "backendAutoFailover",
+                "auto_failover",
+            ]
+            .iter()
+            .any(|k| obj.contains_key(*k))
+        })
+        .unwrap_or(false);
     let res = call_core_api_json("backend/config", payload).await?;
     if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
         return Err(res
@@ -1460,7 +1499,9 @@ async fn update_backend_route_config(
     }
     let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
     let _ = proxy.refresh_profiles_from_core().await?;
-    let _ = proxy.resolve_active_route(true).await;
+    if route_fields_changed {
+        let _ = proxy.resolve_active_route(true).await;
+    }
     let snap = proxy.snapshot.read().await.clone();
     Ok(snap)
 }
@@ -1671,7 +1712,10 @@ pub fn run() {
             let proxy_state = tauri::async_runtime::block_on(
                 backend_proxy::start_local_proxy(app.handle().clone()),
             )
-            .expect("Failed to start local MyServer Backend proxy");
+            .map_err(|e| {
+                trace_log(&format!("start_local_proxy failed: {}", e));
+                std::io::Error::other(e)
+            })?;
             app.manage(proxy_state.clone());
 
             if let Some(action) = cli_explorer_action {

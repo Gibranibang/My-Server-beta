@@ -1,4 +1,13 @@
 ===================================================
+[v5.0.1 - Beta] - 2026-12-26
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.2.1 & Android v1.2.1.
+- Music Player: animasi My-Server (text reveal, morphing, stagger 60ms, sweeping skeleton shimmer), animasi keluar, fix tombol matahari/bulan di Settings, ikon Back Home + animasi, dan swipe-down pill Now Playing untuk menghentikan sesi.
+- Music Player: opsi Seekbar Style terpisah (Default, MaterialGlass, Glass Round dengan thumb bulat).
+- Notifikasi otomatis App & Backend Updates ke Notification Center dengan toggle Auto-Check Updates di Settings.
+===================================================
+
+===================================================
 [v5.0.0 - Beta] - 2026-12-26
 Catatan:
 - Rilis mayor MyServer Desktop v5.0.0 Beta (sinkron dengan Backend v3.2.0 & Android v1.2.0).

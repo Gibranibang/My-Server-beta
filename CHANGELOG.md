@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.0.1 - Beta] - 2026-12-26
+- Sinkronisasi rilis dengan My-Server Backend `v3.2.1` dan Android `v1.2.1`.
+- Music Player: menyelaraskan animasi My-Server (text reveal, morphing, stagger 60ms, sweeping skeleton shimmer), animasi keluar overlay, perbaikan tombol matahari/bulan saat ganti Light/Dark di Settings, ikon panah Back Home + animasi, dan swipe-down pill Now Playing untuk menghentikan sesi musik.
+- Music Player: menambahkan opsi **Seekbar Style** terpisah (`Default`, `MaterialGlass`, `Glass Round` dengan thumb bulat) tanpa mengubah elemen UI lain.
+- Menambahkan notifikasi otomatis **App & Backend Updates** ke Notification Center lengkap dengan toggle **Auto-Check Updates** di Settings.
+
 ## [v5.0.0 - Beta] - 2026-12-26
 - Rilis mayor MyServer Desktop `v5.0.0` Beta (sinkron dengan Backend `v3.2.0` dan Android `v1.2.0`).
 - Perbaikan Music Player: daftar lagu di **Albums**, **Artists**, **Folders**, dan **Playlists** kini memuat seluruh lagu (1000–2000+) secara batch progresif ringan tanpa macet di 100 lagu, lengkap dengan indikator `loaded / total` dan scroll fallback.

@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.0.1",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.2.1 dan Android v1.2.1.",
+            "Music Player: menyelaraskan animasi My-Server (text reveal, morphing, stagger 60ms, sweeping skeleton shimmer), animasi keluar overlay, perbaikan tombol matahari/bulan saat ganti Light/Dark di Settings, ikon Back Home + animasi, serta swipe-down pill Now Playing untuk menghentikan sesi musik.",
+            "Music Player: menambahkan opsi Seekbar Style independen (Default, MaterialGlass, dan Glass Round dengan thumb bulat) tanpa mengubah elemen lain.",
+            "Menambahkan notifikasi otomatis App & Backend Updates ke Notification Center beserta toggle Auto-Check Updates di Settings."
+        ]
+    },
+    {
         "version": "5.0.0",
         "channel": "Beta",
         "date": "2026-12-26",

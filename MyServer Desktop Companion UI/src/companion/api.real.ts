@@ -1,4 +1,4 @@
-import type { CompanionApi, UpdateInfo } from "./api"
+import type { BackendRouteConfigPayload, CompanionApi, UpdateInfo } from "./api"
 import { APP_VERSION, APP_CHANNEL } from "./version"
 
 import { setServerIp, setServerUrl, setDefaultMac, DEFAULT_SETTINGS } from "./api"
@@ -1349,7 +1349,7 @@ export function createRealApi(): CompanionApi {
       return null
     },
 
-    async updateBackendRouteConfig(payload: Record<string, unknown>) {
+    async updateBackendRouteConfig(payload: BackendRouteConfigPayload) {
       const invoke = getTauriInvoke()
       if (invoke) {
         try {

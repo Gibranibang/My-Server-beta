@@ -166,31 +166,94 @@
     } catch (_) {}
   }
 
-  // Returns true if auth session changed and caller should re-run checkAuthOnLoad().
-  function applyFollowFileManagerSession(active, isInitialBoot) {
-    if (desktopState.loginMode !== 'follow_file_manager' || !active) return false;
-    var incomingTok = (active.auth && active.auth.access_token) ? String(active.auth.access_token).trim() : '';
-    if (!incomingTok) return false;
-
-    var key = LAST_SYNCED_FM_TOKEN_PREFIX + active.id;
-    var lastSynced = '';
-    var curTok = '';
+  function clearFollowFileManagerVault() {
     try {
-      lastSynced = localStorage.getItem(key) || '';
-      curTok = localStorage.getItem('myserver_auth_token') || '';
+      localStorage.removeItem('myserver_account_vault_v1');
     } catch (_) {}
+  }
 
-    if (curTok === incomingTok && lastSynced === incomingTok) return false;
-    if (!isInitialBoot && incomingTok === lastSynced) return false;
+  // Handles server/mode/FM-account transitions in strict order:
+  // stash previous independent session -> resetWorkspaceStateForSwitch() -> apply new token -> return true to trigger checkAuthOnLoad().
+  function applySessionTransition(prevServerId, prevLoginMode, nextActive, opts) {
+    var o = opts || {};
+    var nextId = nextActive ? String(nextActive.id || '') : '';
+    var serverSwitched = Boolean(prevServerId && nextId && prevServerId !== nextId);
+    var modeSwitched = Boolean(prevLoginMode && desktopState.loginMode !== prevLoginMode);
 
-    try {
-      localStorage.setItem('myserver_auth_token', incomingTok);
-      localStorage.setItem(key, incomingTok);
-    } catch (_) {}
-    try {
-      if (typeof authToken !== 'undefined') authToken = incomingTok;
-    } catch (_) {}
-    return !isInitialBoot;
+    if (prevLoginMode === 'independent' && (serverSwitched || modeSwitched)) {
+      stashIndependentSession(prevServerId);
+    }
+
+    if (desktopState.loginMode === 'follow_file_manager') {
+      clearFollowFileManagerVault();
+      var incomingTok = (nextActive && nextActive.auth && nextActive.auth.access_token)
+        ? String(nextActive.auth.access_token).trim()
+        : '';
+      var key = nextId ? (LAST_SYNCED_FM_TOKEN_PREFIX + nextId) : '';
+      var lastSynced = '';
+      var curTok = '';
+      try {
+        lastSynced = key ? (localStorage.getItem(key) || '') : '';
+        curTok = localStorage.getItem('myserver_auth_token') || '';
+      } catch (_) {}
+
+      if (o.isInitialBoot) {
+        if (incomingTok) {
+          try {
+            localStorage.setItem('myserver_auth_token', incomingTok);
+            if (key) localStorage.setItem(key, incomingTok);
+          } catch (_) {}
+          try { if (typeof authToken !== 'undefined') authToken = incomingTok; } catch (_) {}
+        } else {
+          try { localStorage.removeItem('myserver_auth_token'); } catch (_) {}
+          try { if (typeof authToken !== 'undefined') authToken = ''; } catch (_) {}
+        }
+        return false;
+      }
+
+      if (serverSwitched || modeSwitched) {
+        if (typeof resetWorkspaceStateForSwitch === 'function') {
+          try { resetWorkspaceStateForSwitch(); } catch (_) {}
+        }
+        if (incomingTok) {
+          try {
+            localStorage.setItem('myserver_auth_token', incomingTok);
+            if (key) localStorage.setItem(key, incomingTok);
+          } catch (_) {}
+          try { if (typeof authToken !== 'undefined') authToken = incomingTok; } catch (_) {}
+        } else {
+          try {
+            localStorage.removeItem('myserver_auth_token');
+            if (key) localStorage.removeItem(key);
+          } catch (_) {}
+          try { if (typeof authToken !== 'undefined') authToken = ''; } catch (_) {}
+        }
+        return true;
+      }
+
+      // Same server & mode: skip if user signed out manually (incomingTok === lastSynced).
+      if (!incomingTok || incomingTok === lastSynced || curTok === incomingTok) {
+        return false;
+      }
+      if (typeof resetWorkspaceStateForSwitch === 'function') {
+        try { resetWorkspaceStateForSwitch(); } catch (_) {}
+      }
+      try {
+        localStorage.setItem('myserver_auth_token', incomingTok);
+        if (key) localStorage.setItem(key, incomingTok);
+      } catch (_) {}
+      try { if (typeof authToken !== 'undefined') authToken = incomingTok; } catch (_) {}
+      return true;
+    }
+
+    if (serverSwitched || modeSwitched) {
+      if (typeof resetWorkspaceStateForSwitch === 'function') {
+        try { resetWorkspaceStateForSwitch(); } catch (_) {}
+      }
+      restoreIndependentSession(nextId);
+      return true;
+    }
+    return false;
   }
 
   function applyRouteUpdateEvent(detail) {
@@ -239,29 +302,13 @@
     if (desktopState.resolveInFlight) return desktopState.resolveInFlight;
 
     var prevActiveId = desktopState.activeServerId;
+    var prevLoginMode = desktopState.loginMode;
     var p = window.MyServerDesktopBridge.syncProfiles()
       .then(function (snap) {
-        var nextActiveId = snap && snap.active_server_id ? String(snap.active_server_id) : '';
-        var serverSwitched = Boolean(prevActiveId && nextActiveId && prevActiveId !== nextActiveId);
-        if (serverSwitched && desktopState.loginMode === 'independent') {
-          stashIndependentSession(prevActiveId);
-        }
         applySnapshot(snap);
-        if (serverSwitched) {
-          if (typeof resetWorkspaceStateForSwitch === 'function') {
-            try { resetWorkspaceStateForSwitch(); } catch (_) {}
-          }
-          if (desktopState.loginMode === 'independent') {
-            restoreIndependentSession(nextActiveId);
-            if (typeof checkAuthOnLoad === 'function') checkAuthOnLoad();
-          }
-        }
         var active = getActiveServer();
-        var authChanged = applyFollowFileManagerSession(active, false);
-        if (authChanged && typeof checkAuthOnLoad === 'function') {
-          if (typeof resetWorkspaceStateForSwitch === 'function') {
-            try { resetWorkspaceStateForSwitch(); } catch (_) {}
-          }
+        var shouldReauth = applySessionTransition(prevActiveId, prevLoginMode, active, { isInitialBoot: false });
+        if (shouldReauth && typeof checkAuthOnLoad === 'function') {
           checkAuthOnLoad();
         }
         return window.MyServerDesktopBridge.resolveActiveRoute(Boolean(forceLeaveLan));
@@ -473,21 +520,15 @@
       backend_preload_on_startup: Boolean((document.getElementById('msdPreloadToggle') || {}).checked)
     };
     if (saveBtn) saveBtn.disabled = true;
+    var prevServerId = desktopState.activeServerId;
     var prevLoginMode = desktopState.loginMode;
     window.MyServerDesktopBridge.updateRouteConfig(payload)
       .then(function (snap) {
         applySnapshot(snap);
-        if (desktopState.loginMode !== prevLoginMode) {
-          var nextActive = getActiveServer();
-          if (desktopState.loginMode === 'follow_file_manager') {
-            applyFollowFileManagerSession(nextActive, false);
-          } else if (nextActive) {
-            restoreIndependentSession(nextActive.id);
-          }
-          if (typeof resetWorkspaceStateForSwitch === 'function') {
-            try { resetWorkspaceStateForSwitch(); } catch (_) {}
-          }
-          if (typeof checkAuthOnLoad === 'function') checkAuthOnLoad();
+        var nextActive = getActiveServer();
+        var shouldReauth = applySessionTransition(prevServerId, prevLoginMode, nextActive, { isInitialBoot: false });
+        if (shouldReauth && typeof checkAuthOnLoad === 'function') {
+          checkAuthOnLoad();
         }
         closeSettingsModal();
         notify(dt('Saved', 'Tersimpan'), dt('Backend connection settings updated.', 'Pengaturan koneksi Backend diperbarui.'), 'ok');
@@ -531,9 +572,7 @@
         applyInitialThemeAndLang(boot);
         applySnapshot(boot);
         var active = getActiveServer();
-        if (desktopState.loginMode === 'follow_file_manager') {
-          applyFollowFileManagerSession(active, true);
-        }
+        applySessionTransition('', desktopState.loginMode, active, { isInitialBoot: true });
         return window.MyServerDesktopBridge.resolveActiveRoute(false).catch(function () { return null; });
       })
       .then(function (res) {

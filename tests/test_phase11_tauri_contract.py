@@ -397,14 +397,32 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertIn("LAN_FAIL_THRESHOLD: u32 = 2;", routes_src)
         self.assertIn("ROUTE_REFRESH_INTERVAL_SECS: u64 = 30;", routes_src)
 
-        # Proxy streaming, CORS header exposure, route monitor, and Core sync hooks.
+        # Proxy streaming, CORS header stripping/allowlist/exposure, hop-by-hop handling, and Core sync hooks.
         self.assertIn("DefaultBodyLimit::disable()", proxy_src)
         self.assertIn("x-myserver-active-route", proxy_src)
+        self.assertIn('lower.starts_with("access-control-")', proxy_src)
+        self.assertIn('lower == "vary"', proxy_src)
+        self.assertIn("AllowOrigin::list([", proxy_src)
+        self.assertNotIn("AllowOrigin::mirror_request()", proxy_src)
+        self.assertIn('HeaderName::from_static("content-length")', proxy_src)
+        self.assertIn('HeaderName::from_static("content-disposition")', proxy_src)
+        self.assertIn("connect_timeout(Duration::from_millis(4500))", proxy_src)
+        self.assertIn("is_hop_by_hop_header", proxy_src)
+        self.assertIn('drop_body && lower == "content-length"', proxy_src)
         self.assertIn("myserver:backend-route-changed", proxy_src)
         self.assertIn('call_core_api_json("backend/profiles"', proxy_src)
         self.assertIn('call_core_api_json("backend/route_state"', proxy_src)
         self.assertIn("/_desktop/health", proxy_src)
         self.assertIn("spawn_background_route_monitor", proxy_src)
+
+        # Cargo.toml pins reqwest >= 0.12.6 (avoids Body::wrap_stream Sync E0277 bug).
+        self.assertIn('reqwest = { version = "0.12.6"', self.cargo_toml)
+
+        # lib.rs enforces short 5s timeout for backend/* Core calls and checks success in set_backend_route_preference.
+        self.assertIn('ep.starts_with("backend/")', self.lib_rs)
+        self.assertIn("5000", self.lib_rs)
+        set_pref_block = _extract_block(self.lib_rs, "async fn set_backend_route_preference(")
+        self.assertIn('res.get("success").and_then(|v| v.as_bool()) == Some(false)', set_pref_block)
 
         # Native backend-window, keep-alive hide(), WebView2 anti-suspend, bounds persistence, and IPC commands.
         self.assertIn("--disable-background-media-suspend", self.lib_rs)

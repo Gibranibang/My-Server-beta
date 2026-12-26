@@ -614,6 +614,13 @@ async fn call_core_api(endpoint: String, payload: serde_json::Value) -> Result<s
             || ep.starts_with("server_backend_action")
         {
             420000
+        } else if ep.starts_with("backend/")
+            || matches!(
+                ep,
+                "backend_profiles" | "backend_route_state" | "backend_config"
+            )
+        {
+            5000
         } else if matches!(
             ep,
             "choose_log_folder"
@@ -1415,7 +1422,7 @@ async fn set_backend_route_preference(
     route_preference: String,
 ) -> Result<backend_routes::BackendProfilesSnapshot, String> {
     let norm = backend_routes::normalize_route_preference(Some(&route_preference));
-    let _ = call_core_api_json(
+    let res = call_core_api_json(
         "backend/config",
         serde_json::json!({
             "server_id": server_id,
@@ -1424,6 +1431,13 @@ async fn set_backend_route_preference(
         }),
     )
     .await?;
+    if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Gagal memperbarui preferensi rute Backend.")
+            .to_string());
+    }
     let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
     let _ = proxy.refresh_profiles_from_core().await?;
     let _ = proxy.resolve_active_route(true).await;

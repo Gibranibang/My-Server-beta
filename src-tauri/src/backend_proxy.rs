@@ -247,20 +247,59 @@ async fn resolve_proxy_route(
     (res.active_route, res.active_base_url)
 }
 
+fn is_hop_by_hop_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "expect"
+    )
+}
+
+fn collect_connection_header_tokens(headers: &HeaderMap) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for val in headers.get_all("connection").iter() {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let clean = tok.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    out.insert(clean);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn build_outgoing_request(
     state: &BackendProxyState,
     reqwest_method: reqwest::Method,
     target_url: &str,
     headers: &HeaderMap,
+    drop_body: bool,
 ) -> reqwest::RequestBuilder {
+    let conn_tokens = collect_connection_header_tokens(headers);
     let mut outgoing = state.client.request(reqwest_method, target_url);
     for (name, value) in headers.iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "host" || lower == "connection" || lower == "transfer-encoding" {
+        if lower == "host"
+            || is_hop_by_hop_header(&lower)
+            || conn_tokens.contains(&lower)
+            || (drop_body && lower == "content-length")
+        {
             continue;
         }
-        if let Ok(v) = value.to_str() {
-            outgoing = outgoing.header(name.as_str(), v);
+        if let (Ok(hn), Ok(hv)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            outgoing = outgoing.header(hn, hv);
         }
     }
     outgoing
@@ -348,7 +387,13 @@ async fn forward_to_active_server(
     };
 
     let is_idempotent = method == Method::GET || method == Method::HEAD;
-    let mut outgoing = build_outgoing_request(&state, reqwest_method.clone(), &target_url, &headers);
+    let mut outgoing = build_outgoing_request(
+        &state,
+        reqwest_method.clone(),
+        &target_url,
+        &headers,
+        is_idempotent,
+    );
     if !is_idempotent {
         let req_stream = req.into_body().into_data_stream();
         outgoing = outgoing.body(reqwest::Body::wrap_stream(req_stream));
@@ -375,7 +420,13 @@ async fn forward_to_active_server(
                 let mut last_err = primary_err.to_string();
                 for (alt_name, alt_base) in alt_candidates {
                     let alt_url = format!("{}{}", alt_base.trim_end_matches('/'), path_and_query);
-                    let retry_req = build_outgoing_request(&state, reqwest_method.clone(), &alt_url, &headers);
+                    let retry_req = build_outgoing_request(
+                        &state,
+                        reqwest_method.clone(),
+                        &alt_url,
+                        &headers,
+                        true,
+                    );
                     match retry_req.send().await {
                         Ok(r) => {
                             effective_route = alt_name.to_string();
@@ -429,10 +480,26 @@ async fn forward_to_active_server(
     };
 
     let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut resp_conn_tokens = HashSet::new();
+    for val in upstream.headers().get_all("connection").iter() {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let clean = tok.trim().to_ascii_lowercase();
+                if !clean.is_empty() {
+                    resp_conn_tokens.insert(clean);
+                }
+            }
+        }
+    }
     let mut resp_builder = Response::builder().status(status);
     for (name, value) in upstream.headers().iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if lower == "transfer-encoding" || lower == "connection" {
+        // Strip hop-by-hop and upstream CORS/Vary headers so CorsLayer emits a single authoritative set.
+        if is_hop_by_hop_header(&lower)
+            || resp_conn_tokens.contains(&lower)
+            || lower.starts_with("access-control-")
+            || lower == "vary"
+        {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -476,7 +543,7 @@ pub async fn start_local_proxy(app_handle: AppHandle) -> Result<BackendProxyStat
         .port();
 
     let client = Client::builder()
-        .connect_timeout(Duration::from_millis(2200))
+        .connect_timeout(Duration::from_millis(4500))
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
         .danger_accept_invalid_certs(true)
@@ -493,11 +560,23 @@ pub async fn start_local_proxy(app_handle: AppHandle) -> Result<BackendProxyStat
     };
 
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::mirror_request())
+        .allow_origin(AllowOrigin::list([
+            HeaderValue::from_static("http://tauri.localhost"),
+            HeaderValue::from_static("https://tauri.localhost"),
+            HeaderValue::from_static("tauri://localhost"),
+        ]))
         .allow_credentials(true)
         .allow_methods(AllowMethods::mirror_request())
         .allow_headers(AllowHeaders::mirror_request())
-        .expose_headers([HeaderName::from_static("x-myserver-active-route")]);
+        .expose_headers([
+            HeaderName::from_static("x-myserver-active-route"),
+            HeaderName::from_static("content-length"),
+            HeaderName::from_static("content-disposition"),
+            HeaderName::from_static("content-range"),
+            HeaderName::from_static("accept-ranges"),
+            HeaderName::from_static("etag"),
+            HeaderName::from_static("last-modified"),
+        ]);
 
     let app = Router::new()
         .route("/_desktop/health", get(proxy_health))

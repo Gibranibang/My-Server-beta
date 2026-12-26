@@ -330,11 +330,8 @@ describe("FilesView SMB source toggle & Backend login (D-06, SMB-05)", () => {
     })
 
     const openRes = await realApi.openBackendFileManager!()
-    expect(invoke).toHaveBeenCalledWith("call_core_api", {
-      endpoint: "open_backend_file_manager",
-      payload: {},
-    })
-    expect(openRes).toMatchObject({ success: true })
+    expect(invoke).toHaveBeenCalledWith("open_backend_window")
+    expect(openRes).toMatchObject({ success: true, url: "tauri://backend-window" })
   })
 
   it("renders connected root account card with hover classes and without redundant role Chip (WR-04)", async () => {
@@ -451,19 +448,27 @@ describe("FilesView SMB source toggle & Backend login (D-06, SMB-05)", () => {
       ;(window as any).__TAURI_INTERNALS__ = { invoke: invokeErr }
       const realApi = createRealApi()
       const errRes = await realApi.openBackendFileManager!()
+      expect(invokeErr).toHaveBeenCalledWith("open_backend_window")
       expect(errRes).toEqual({ success: false, error: "Core service offline" })
       expect(pyOpenSpy).not.toHaveBeenCalled()
 
-      const invoke503 = vi.fn(async () => ({
-        success: false,
-        error: "Backend tidak dapat dijangkau atau belum aktif.",
-      }))
-      ;(window as any).__TAURI_INTERNALS__ = { invoke: invoke503 }
+      const invokeUnreachable = vi.fn(async () => {
+        throw new Error("Backend tidak dapat dijangkau atau belum aktif.")
+      })
+      ;(window as any).__TAURI_INTERNALS__ = { invoke: invokeUnreachable }
       const res503 = await realApi.openBackendFileManager!()
+      expect(invokeUnreachable).toHaveBeenCalledWith("open_backend_window")
       expect(res503).toEqual({
         success: false,
-        url: undefined,
         error: "Backend tidak dapat dijangkau atau belum aktif.",
+      })
+      expect(pyOpenSpy).not.toHaveBeenCalled()
+
+      delete (window as any).__TAURI_INTERNALS__
+      const nonTauriRes = await realApi.openBackendFileManager!()
+      expect(nonTauriRes).toEqual({
+        success: false,
+        error: "Jendela Backend native hanya tersedia di aplikasi Desktop Tauri.",
       })
       expect(pyOpenSpy).not.toHaveBeenCalled()
     } finally {

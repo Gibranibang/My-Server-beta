@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.1.1 - Beta] - 2026-12-26
+- Sinkronisasi rilis dengan My-Server Backend `v3.3.1` dan Android `v1.3.1`.
+- Performa Now Playing & Swing (3): memangkas preload cover tepat 3 (`prev`, `current`, `next`) dengan resolusi `size=768` foreground & `size=256` backdrop + `decode()`, mengganti backdrop blur ke dual-layer crossfade tanpa flicker (`#p2ArtImg`/`#p2ArtImgB`), menunda update palet & side-effect frame 0 (`rAF`-coalesced drag), menyederhanakan fallback album art tanpa `filter: blur`/`feTurbulence`/`mix-blend-mode`, meringankan shadow exit clone, dan menghindari toggle `overflow` per-swipe pada `.p2-body`.
+- Desktop/Tablet Now Playing: menambahkan fade-out adaptif pada kartu keluar (lebih awal saat swipe Previous ke kanan agar tidak menabrak title/seekbar) sementara kartu baru tetap solid.
+- Music Player UI: menyelaraskan posisi vertikal topbar desktop (`26px`) dengan topbar My-Server dan mengganti path ikon favorit (love) dengan kurva Bézier simetris di semua mode.
+
 ## [v5.1.0 - Beta] - 2026-12-26
 - Sinkronisasi rilis dengan My-Server Backend `v3.3.0` dan Android `v1.3.0`.
 - Music Player Now Playing: menambahkan animasi swipe album art **Swing (3)** berbasis Web Animations API (pool 2 slot + ephemeral exit layer maks 3, arah terkunci sekali per swipe, deteksi flick velocity, preload cover HD, dukungan paused scale & layar pendek) serta animasi slide/fade kanan-kiri pada `.p2-meta`.

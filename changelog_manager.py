@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.1.1",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.3.1 dan Android v1.3.1.",
+            "Performa Now Playing & Swing (3): preload tepat 3 (prev/current/next, fg size=768, bg size=256 + decode()), dual-layer crossfade backdrop blur tanpa flicker, rAF-coalesced drag, defer palet & side-effect frame 0, fallback tanpa blur/feTurbulence, shadow exit clone ringan, serta hapus toggle overflow per-swipe pada .p2-body.",
+            "Exit fade-out adaptif pada kartu keluar (lebih awal saat swipe Previous di Desktop/Tablet agar tidak menabrak title/seekbar) dengan kartu baru tetap solid.",
+            "Music Player UI: menyelaraskan posisi vertikal topbar desktop (26px) dengan My-Server dan mengganti ikon favorit (love) ke kurva Bezier simetris di semua mode."
+        ]
+    },
+    {
         "version": "5.1.0",
         "channel": "Beta",
         "date": "2026-12-26",

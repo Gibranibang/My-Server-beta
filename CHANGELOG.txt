@@ -1,4 +1,13 @@
 ===================================================
+[v5.1.1 - Beta] - 2026-12-26
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.3.1 & Android v1.3.1.
+- Performa Now Playing & Swing (3): preload tepat 3 (prev/current/next, fg size=768, bg size=256 + decode()), dual-layer crossfade backdrop blur tanpa flicker, rAF-coalesced drag & defer side-effect/palet, fallback album art ringan tanpa blur/feTurbulence, shadow clone ringan, dan hapus toggle overflow per-swipe.
+- Exit fade-out adaptif di Desktop/Tablet saat swipe Previous agar kartu tidak menabrak title/seekbar (kartu baru tetap solid).
+- Music Player UI: sejajarkan posisi vertikal topbar desktop (26px) dengan My-Server dan perbaiki ikon love agar simetris di semua mode.
+===================================================
+
+===================================================
 [v5.1.0 - Beta] - 2026-12-26
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.3.0 & Android v1.3.0.

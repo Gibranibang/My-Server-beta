@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.34",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Memperbaiki bug backend-window yang sering refresh sendiri akibat rotasi JWT untuk user yang sama, penimpaan rute live oleh snapshot Core lama, failover GET tunggal tanpa anti-flap 2-strike, dan polling berulang pada server satu rute.",
+            "Memperbaiki normalisasi URL LAN (http://IP tanpa port kini otomatis memakai :8080 agar tidak salah menembak ZimaOS port 80 dan jatuh ke WAN).",
+            "Menyederhanakan editor rute Backend di mini tray & backend-window menjadi 1 box WAN opsional (LAN & P2P ditampilkan read-only otomatis, override LAN lama dibersihkan otomatis) lengkap dengan preview https://, validasi inline, serta tombol Cek Rute non-destruktif."
+        ]
+    },
+    {
         "version": "4.11.33",
         "channel": "Beta",
         "date": "2026-12-26",

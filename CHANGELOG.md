@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v4.11.34 - Beta] - 2026-12-26
+- Memperbaiki bug `backend-window` yang sering refresh sendiri akibat rotasi JWT user yang sama, penimpaan rute live oleh snapshot Core lama, failover GET tunggal tanpa anti-flap 2-strike, dan polling berulang pada server satu rute.
+- Memperbaiki normalisasi URL LAN (`http://IP` tanpa port kini otomatis memakai `:8080` agar tidak salah menembak ZimaOS port 80 dan jatuh ke WAN).
+- Menyederhanakan editor rute Backend menjadi 1 box WAN opsional (LAN & P2P tampil read-only otomatis, override LAN lama dibersihkan otomatis) lengkap dengan preview `https://`, validasi inline, dan `Cek Rute` non-destruktif.
+
 ## [v4.11.33 - Beta] - 2026-12-26
 - Menjalankan MyServer Backend UI penuh (Files, Gallery, Music Player, Listen Together, Remote Control) secara native di jendela Tauri `backend-window` melalui loopback proxy Axum streaming tanpa tab browser.
 - Menambahkan auto-route LAN -> WAN HTTPS -> P2P (anti-flap 2-strike & re-lock LAN), dua mode login eksplisit (`follow_file_manager` & `independent`), serta sinkronisasi otomatis lintas perubahan server/rute.

@@ -1,4 +1,12 @@
 ===================================================
+[v4.11.34 - Beta] - 2026-12-26
+Catatan:
+- Memperbaiki bug backend-window yang sering refresh sendiri (rotasi JWT user sama, snapshot Core stale, failover GET tunggal, polling 1 rute).
+- Memperbaiki normalisasi URL LAN (http://IP tanpa port otomatis :8080 agar tidak salah jatuh ke WAN).
+- Menyederhanakan editor rute Backend menjadi 1 box WAN opsional (LAN & P2P tampil read-only otomatis, preview https://, validasi inline, Cek Rute non-destruktif).
+===================================================
+
+===================================================
 [v4.11.33 - Beta] - 2026-12-26
 Catatan:
 - MyServer Backend UI penuh kini berjalan native di jendela Tauri backend-window via loopback proxy Axum streaming tanpa tab browser.

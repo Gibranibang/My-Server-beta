@@ -2444,7 +2444,9 @@ def _build_load_settings_payload() -> dict:
         "showTraffic": bool(cfg.get("show_traffic", True)),
         "autoOpenMiniTray": bool(cfg.get("auto_open_mini_tray", True)),
         "fileManagerClickTarget": str(cfg.get("file_manager_click_target", "explorer")),
-        "dashboardClickTarget": str(cfg.get("dashboard_click_target", "zimaos")),
+        "dashboardClickTarget": str(cfg.get("dashboard_click_target", "backend")),
+        "backendLoginMode": config_manager.normalize_backend_login_mode(cfg.get("backend_login_mode", "follow_file_manager")),
+        "backendPreloadOnStartup": bool(cfg.get("backend_preload_on_startup", False)),
         "language": str(cfg.get("language", "en")),
         "theme": str(cfg.get("theme", "dark")) if str(cfg.get("theme", "")).lower() in ("dark", "light") else "dark",
         "dpapiActive": bool(config_manager.is_dpapi_supported()),
@@ -4017,6 +4019,14 @@ def probe_url_endpoint(target_url, timeout=1.2):
 
 _deleted_vms_tombstone: dict = {}  # vm_id -> expiry_timestamp (TTL 60s)
 _backend_url_cache: dict = {}      # srv_id -> (url, expiry_timestamp) (TTL 25s)
+_backend_live_route_lock = threading.Lock()
+_backend_live_route_state: dict = {}  # srv_id -> {"active_route", "active_base_url", "latency_ms", "updated_at", "lan_fail_streak"}
+_backend_last_notified_route: dict = {"server_id": "", "url": ""}
+_BACKEND_PROBE_LAN_TIMEOUT_SEC = 1.8
+_BACKEND_PROBE_WAN_TIMEOUT_SEC = 4.0
+_BACKEND_PROBE_REMOTE_TIMEOUT_SEC = 2.5
+_BACKEND_LAN_FAIL_THRESHOLD = 2
+_BACKEND_LIVE_ROUTE_TTL_SEC = 45.0
 _recent_vm_mutations: dict = {}    # vm_id -> {"expires_at": float, "patch": dict}
 
 
@@ -4890,6 +4900,11 @@ def _format_backend_url(host, port=8080):
     h = (host or "").strip()
     if not h:
         return ""
+    if "://" in h and config_manager and hasattr(config_manager, "normalize_backend_url"):
+        try:
+            return config_manager.normalize_backend_url(h, default_port=None)
+        except ValueError:
+            return ""
     if ":" in h and not h.startswith("["):
         return f"http://[{h}]:{port}"
     return f"http://{h}:{port}"
@@ -4928,12 +4943,43 @@ def _select_target_server(cfg, target_server_id=None, strict=False):
 
 
 def _get_backend_url_candidates(cfg, target_server_id=None, srv=None, primary_url="", rem_info=None):
-    """Membangun daftar URL kandidat API backend ZimaOS (port 8080) terurut prioritas failover."""
+    """Membangun daftar URL kandidat API backend ZimaOS terurut prioritas failover (HTTPS WAN-aware)."""
     try:
         if srv is None:
             srv = _select_target_server(cfg, target_server_id=target_server_id)
         if not srv:
             return []
+
+        has_explicit_backend_cfg = bool(
+            str(srv.get("backend_lan_url") or "").strip()
+            or str(srv.get("backend_wan_url") or "").strip()
+            or str(srv.get("backend_route_preference") or "").strip().lower() not in ("", "auto")
+        )
+        if has_explicit_backend_cfg and config_manager and hasattr(config_manager, "get_server_backend_route_config"):
+            rc = config_manager.get_server_backend_route_config(srv, cfg)
+            p_url = str(rc.get("primary_base_url") or "").strip()
+            s_url = str(rc.get("secondary_base_url") or "").strip()
+            r_url = str(rc.get("remote_base_url") or "").strip()
+            if rem_info is not None and isinstance(rem_info, dict) and str(rem_info.get("ip") or "").strip():
+                r_url = _format_backend_url(str(rem_info.get("ip") or "").strip(), 8080)
+            pref = str(rc.get("route_preference") or "auto").strip().lower()
+            auto_fo = bool(rc.get("auto_failover", True))
+            if pref == "primary":
+                return [p_url] if p_url else []
+            if pref == "secondary":
+                return [s_url] if s_url else []
+            if pref == "remote":
+                return [r_url] if r_url else []
+            if not auto_fo:
+                for u in (p_url, s_url, r_url):
+                    if u:
+                        return [u]
+                return []
+            ordered = []
+            for u in (p_url, s_url, r_url):
+                if u and u not in ordered:
+                    ordered.append(u)
+            return ordered
 
         primary_host = ""
         if primary_url:
@@ -4974,7 +5020,7 @@ def _get_backend_url_candidates(cfg, target_server_id=None, srv=None, primary_ur
 
         ordered_hosts = []
         if primary_host and _is_wan_host_safe(primary_host):
-            # Port 8080 usually stays unexposed on WAN routers, so prefer P2P/LAN first.
+            # Port 8080 usually stays unexposed on WAN routers, so prefer P2P/LAN first when no explicit backend_wan_url is configured.
             ordered_hosts.extend(remote_hosts)
             ordered_hosts.extend(local_conn_hosts)
             ordered_hosts.append(primary_host)
@@ -4999,8 +5045,365 @@ def _get_backend_url_candidates(cfg, target_server_id=None, srv=None, primary_ur
         return []
 
 
+def _get_live_backend_route_entry(srv_id, max_age=_BACKEND_LIVE_ROUTE_TTL_SEC):
+    now = time.time()
+    with _backend_live_route_lock:
+        entry = _backend_live_route_state.get(srv_id)
+        if not entry:
+            return None
+        if (now - float(entry.get("updated_at") or 0.0)) > float(max_age):
+            return None
+        return dict(entry)
+
+
+def _clear_backend_route_caches(srv_id=None):
+    if srv_id:
+        _backend_url_cache.pop(srv_id, None)
+        with _backend_live_route_lock:
+            _backend_live_route_state.pop(srv_id, None)
+    else:
+        _backend_url_cache.clear()
+        with _backend_live_route_lock:
+            _backend_live_route_state.clear()
+
+
+def _notify_backend_realtime_workers():
+    try:
+        import clipboard_sync_manager
+        if hasattr(clipboard_sync_manager, "notify_connection_changed"):
+            clipboard_sync_manager.notify_connection_changed()
+    except Exception:
+        pass
+    try:
+        import remote_input_manager
+        if hasattr(remote_input_manager, "notify_connection_changed"):
+            remote_input_manager.notify_connection_changed()
+    except Exception:
+        pass
+
+
+def _default_probe_backend_health(base_url, timeout_sec):
+    started = time.monotonic()
+    clean = str(base_url or "").rstrip("/")
+    ok, _data, status = _backend_http_request(
+        f"{clean}/api/v1/health",
+        method="GET",
+        timeout=float(timeout_sec),
+        retries=0,
+    )
+    if ok and 200 <= int(status or 0) < 300:
+        return True, max(1, int((time.monotonic() - started) * 1000))
+    return False, None
+
+
+def resolve_backend_route_for_server(srv, cfg=None, probe_fn=None, prev_state=None, force_leave_lan=False):
+    """
+    Resolves Backend route using locked priority: LAN (1.8s) -> WAN HTTPS (4.0s) -> P2P (2.5s).
+    - Always probes LAN first so clients returning home automatically re-lock to LAN.
+    - Anti-flap: requires 2 consecutive LAN probe failures before leaving LAN (unless force_leave_lan=True).
+    """
+    rc = config_manager.get_server_backend_route_config(srv, cfg) if config_manager else {}
+    srv_id = str((srv or {}).get("id") or "")
+    p_url = str(rc.get("primary_base_url") or "").strip()
+    s_url = str(rc.get("secondary_base_url") or "").strip()
+    r_url = str(rc.get("remote_base_url") or "").strip()
+    pref = str(rc.get("route_preference") or "auto").strip().lower()
+    auto_fo = bool(rc.get("auto_failover", True))
+    probe = probe_fn or _default_probe_backend_health
+    prev = dict(prev_state) if isinstance(prev_state, dict) else (_get_live_backend_route_entry(srv_id, max_age=3600.0) or {})
+    prev_route = str(prev.get("active_route") or "").strip().lower()
+    prev_fail_streak = int(prev.get("lan_fail_streak") or 0)
+
+    def _result(route, url, p_ok=False, p_lat=None, s_ok=False, s_lat=None, r_ok=False, r_lat=None, streak=0, held=False):
+        return {
+            "server_id": srv_id,
+            "active_route": route,
+            "active_base_url": url,
+            "primary_ok": bool(p_ok),
+            "primary_latency_ms": p_lat,
+            "secondary_ok": bool(s_ok),
+            "secondary_latency_ms": s_lat,
+            "remote_ok": bool(r_ok),
+            "remote_latency_ms": r_lat,
+            "lan_fail_streak": int(streak),
+            "anti_flap_held": bool(held),
+        }
+
+    if pref == "primary":
+        p_ok, p_lat = probe(p_url, _BACKEND_PROBE_LAN_TIMEOUT_SEC) if p_url else (False, None)
+        return _result("primary", p_url, p_ok=p_ok, p_lat=p_lat, streak=0 if p_ok else prev_fail_streak + 1)
+
+    if pref == "secondary":
+        s_ok, s_lat = probe(s_url, _BACKEND_PROBE_WAN_TIMEOUT_SEC) if s_url else (False, None)
+        return _result("secondary", s_url, s_ok=s_ok, s_lat=s_lat)
+
+    if pref == "remote":
+        r_ok, r_lat = probe(r_url, _BACKEND_PROBE_REMOTE_TIMEOUT_SEC) if r_url else (False, None)
+        return _result("remote", r_url, r_ok=r_ok, r_lat=r_lat)
+
+    if not auto_fo:
+        target_route, target_url, t_sec = (
+            ("primary", p_url, _BACKEND_PROBE_LAN_TIMEOUT_SEC) if p_url
+            else ("secondary", s_url, _BACKEND_PROBE_WAN_TIMEOUT_SEC) if s_url
+            else ("remote", r_url, _BACKEND_PROBE_REMOTE_TIMEOUT_SEC)
+        )
+        ok, lat = probe(target_url, t_sec) if target_url else (False, None)
+        return _result(
+            target_route,
+            target_url,
+            p_ok=ok if target_route == "primary" else False,
+            p_lat=lat if target_route == "primary" else None,
+            s_ok=ok if target_route == "secondary" else False,
+            s_lat=lat if target_route == "secondary" else None,
+            r_ok=ok if target_route == "remote" else False,
+            r_lat=lat if target_route == "remote" else None,
+        )
+
+    # Auto mode: always probe LAN first so clients returning home re-lock onto LAN.
+    p_ok, p_lat = (False, None)
+    next_streak = prev_fail_streak
+    if p_url:
+        p_ok, p_lat = probe(p_url, _BACKEND_PROBE_LAN_TIMEOUT_SEC)
+        if p_ok:
+            return _result("primary", p_url, p_ok=True, p_lat=p_lat, streak=0)
+        next_streak = prev_fail_streak + 1
+        has_alt = bool(s_url or r_url)
+        if has_alt and prev_route == "primary" and not force_leave_lan and next_streak < _BACKEND_LAN_FAIL_THRESHOLD:
+            return _result("primary", p_url, p_ok=False, p_lat=p_lat, streak=next_streak, held=True)
+
+    if s_url:
+        s_ok, s_lat = probe(s_url, _BACKEND_PROBE_WAN_TIMEOUT_SEC)
+        if s_ok:
+            return _result("secondary", s_url, p_ok=False, p_lat=p_lat, s_ok=True, s_lat=s_lat, streak=next_streak)
+
+    if r_url:
+        r_ok, r_lat = probe(r_url, _BACKEND_PROBE_REMOTE_TIMEOUT_SEC)
+        if r_ok:
+            return _result("remote", r_url, p_ok=False, p_lat=p_lat, r_ok=True, r_lat=r_lat, streak=next_streak)
+
+    fallback_map = {"primary": p_url, "secondary": s_url, "remote": r_url}
+    if prev_route in fallback_map and fallback_map[prev_route]:
+        return _result(prev_route, fallback_map[prev_route], streak=next_streak)
+    for route_name, route_url in (("primary", p_url), ("secondary", s_url), ("remote", r_url)):
+        if route_url:
+            return _result(route_name, route_url, streak=next_streak)
+    return _result("primary", "", streak=next_streak)
+
+
+def _apply_reported_backend_route(server_id, active_route, active_base_url, latency_ms=None, lan_fail_streak=None):
+    """Updates live backend route state from Rust proxy and notifies real-time workers only on change."""
+    srv_id = str(server_id or "").strip()
+    if not srv_id:
+        return 400, {"success": False, "error": "server_id wajib diisi."}
+    route_clean = str(active_route or "primary").strip().lower()
+    if route_clean not in ("primary", "secondary", "remote"):
+        route_clean = "primary"
+    try:
+        clean_url = config_manager.normalize_backend_url(active_base_url, default_port=None) if active_base_url else ""
+    except ValueError as exc:
+        return 400, {"success": False, "error": str(exc)}
+    if not clean_url:
+        return 400, {"success": False, "error": "active_base_url tidak valid atau kosong."}
+
+    cfg = config_manager.load_or_create_config()
+    active_srv = config_manager.get_active_server(cfg) if config_manager else None
+    active_srv_id = str((active_srv or {}).get("id") or "")
+    target_srv = _select_target_server(cfg, target_server_id=srv_id, strict=True)
+    if target_srv is None:
+        return 404, {"success": False, "error": "Server tidak ditemukan."}
+
+    now = time.time()
+    lat_val = None
+    if latency_ms is not None and latency_ms != "":
+        try:
+            lat_val = max(0, int(latency_ms))
+        except (TypeError, ValueError):
+            lat_val = None
+
+    with _backend_live_route_lock:
+        prev_entry = _backend_live_route_state.get(srv_id) or {}
+        prev_streak = int(prev_entry.get("lan_fail_streak") or 0)
+        new_streak = (
+            max(0, int(lan_fail_streak))
+            if lan_fail_streak is not None
+            else (0 if route_clean == "primary" else prev_streak)
+        )
+        _backend_live_route_state[srv_id] = {
+            "server_id": srv_id,
+            "active_route": route_clean,
+            "active_base_url": clean_url,
+            "latency_ms": lat_val,
+            "updated_at": now,
+            "lan_fail_streak": new_streak,
+        }
+        prev_notified_sid = str(_backend_last_notified_route.get("server_id") or "")
+        prev_notified_url = str(_backend_last_notified_route.get("url") or "")
+        should_notify = (srv_id == active_srv_id) and (prev_notified_sid != srv_id or prev_notified_url != clean_url)
+        if srv_id == active_srv_id:
+            _backend_last_notified_route["server_id"] = srv_id
+            _backend_last_notified_route["url"] = clean_url
+
+    _backend_url_cache[srv_id] = (clean_url, now + 35.0)
+    if should_notify:
+        _clear_backend_http_pool()
+        _notify_backend_realtime_workers()
+
+    return 200, {
+        "success": True,
+        "server_id": srv_id,
+        "active_route": route_clean,
+        "active_base_url": clean_url,
+        "notified": bool(should_notify),
+    }
+
+
+def _build_backend_profiles_snapshot(cfg=None):
+    """Exports normalized Backend route profiles & desktop metadata for Rust proxy and backend-window (zero plaintext passwords)."""
+    if cfg is None:
+        cfg = config_manager.load_or_create_config() if config_manager else {}
+    active_srv = config_manager.get_active_server(cfg) if config_manager else None
+    active_srv_id = str((active_srv or {}).get("id") or "")
+    login_mode = config_manager.normalize_backend_login_mode(cfg.get("backend_login_mode", "follow_file_manager")) if config_manager else "follow_file_manager"
+    preload_on_startup = bool(cfg.get("backend_preload_on_startup", False))
+    ident = _get_desktop_device_identity()
+    profiles = []
+
+    for srv in (cfg.get("servers") or []):
+        if not isinstance(srv, dict):
+            continue
+        srv_id = str(srv.get("id") or "").strip()
+        if not srv_id:
+            continue
+        rc = config_manager.get_server_backend_route_config(srv, cfg) if config_manager else {}
+        live = _get_live_backend_route_entry(srv_id, max_age=3600.0)
+        active_route = str((live or {}).get("active_route") or "primary")
+        active_base_url = str((live or {}).get("active_base_url") or rc.get("primary_base_url") or rc.get("secondary_base_url") or rc.get("remote_base_url") or "")
+        auth_obj = None
+        if login_mode == "follow_file_manager" and config_manager and hasattr(config_manager, "get_server_smb_source_config"):
+            smb_cfg = config_manager.get_server_smb_source_config(srv) or {}
+            smb_source = str(smb_cfg.get("source") or srv.get("smb_source") or "zimaos").strip().lower()
+            access_tok = str(smb_cfg.get("access_token") or "").strip()
+            if smb_source == "backend" and access_tok:
+                auth_obj = {
+                    "source": "backend",
+                    "username": str(smb_cfg.get("username") or "").strip(),
+                    "role": str(smb_cfg.get("role") or "user").strip().lower() or "user",
+                    "access_token": access_tok,
+                }
+        profiles.append({
+            "id": srv_id,
+            "name": str(srv.get("name") or srv_id).strip(),
+            "backend_lan_url": rc.get("backend_lan_url", ""),
+            "backend_wan_url": rc.get("backend_wan_url", ""),
+            "derived_lan_url": rc.get("derived_lan_url", ""),
+            "primary_base_url": rc.get("primary_base_url", ""),
+            "secondary_base_url": rc.get("secondary_base_url", ""),
+            "remote_base_url": rc.get("remote_base_url", ""),
+            "route_preference": rc.get("route_preference", "auto"),
+            "auto_failover": bool(rc.get("auto_failover", True)),
+            "active_route": active_route,
+            "active_base_url": active_base_url,
+            "last_latency_ms": (live or {}).get("latency_ms"),
+            "auth": auth_obj,
+        })
+
+    return {
+        "success": True,
+        "active_server_id": active_srv_id,
+        "login_mode": login_mode,
+        "preload_on_startup": preload_on_startup,
+        "language": str(cfg.get("language", "en")),
+        "theme": str(cfg.get("theme", "dark")) if str(cfg.get("theme", "")).lower() in ("dark", "light") else "dark",
+        "device_id": str((ident or {}).get("device_id") or "").strip(),
+        "device_name": str((ident or {}).get("device_name") or socket.gethostname() or "MyServer Desktop").strip(),
+        "servers": profiles,
+    }
+
+
+def _update_backend_route_config(body):
+    """Validates and persists per-server Backend LAN/WAN route config and global Backend desktop options."""
+    if not isinstance(body, dict):
+        return 400, {"success": False, "error": "Payload tidak valid."}
+    cfg = config_manager.load_or_create_config()
+    modified = False
+    target_srv_id = str(body.get("server_id") or body.get("serverId") or "").strip() or None
+    route_fields_present = any(
+        k in body
+        for k in (
+            "backend_lan_url",
+            "backendLanUrl",
+            "backend_wan_url",
+            "backendWanUrl",
+            "backend_route_preference",
+            "backendRoutePreference",
+            "route_preference",
+            "backend_auto_failover",
+            "backendAutoFailover",
+            "auto_failover",
+        )
+    )
+    if route_fields_present:
+        srv = _select_target_server(cfg, target_server_id=target_srv_id, strict=bool(target_srv_id))
+        if srv is None:
+            return 404, {"success": False, "error": "Server tidak ditemukan."}
+        srv_id = str(srv.get("id") or "")
+        if "backend_lan_url" in body or "backendLanUrl" in body:
+            raw_lan = body.get("backend_lan_url") if "backend_lan_url" in body else body.get("backendLanUrl")
+            try:
+                srv["backend_lan_url"] = config_manager.normalize_backend_url(raw_lan, default_port=config_manager.DEFAULT_BACKEND_PORT, prefer_https=False)
+            except ValueError as exc:
+                return 400, {"success": False, "error": f"LAN URL tidak valid: {exc}"}
+            modified = True
+        if "backend_wan_url" in body or "backendWanUrl" in body:
+            raw_wan = body.get("backend_wan_url") if "backend_wan_url" in body else body.get("backendWanUrl")
+            try:
+                srv["backend_wan_url"] = config_manager.normalize_backend_url(raw_wan, default_port=None, prefer_https=True)
+            except ValueError as exc:
+                return 400, {"success": False, "error": f"WAN URL tidak valid: {exc}"}
+            modified = True
+        if "backend_route_preference" in body or "backendRoutePreference" in body or "route_preference" in body:
+            raw_pref = (
+                body.get("backend_route_preference")
+                if "backend_route_preference" in body
+                else body.get("backendRoutePreference")
+                if "backendRoutePreference" in body
+                else body.get("route_preference")
+            )
+            srv["backend_route_preference"] = config_manager.normalize_backend_route_preference(raw_pref)
+            modified = True
+        if "backend_auto_failover" in body or "backendAutoFailover" in body or "auto_failover" in body:
+            raw_fo = (
+                body.get("backend_auto_failover")
+                if "backend_auto_failover" in body
+                else body.get("backendAutoFailover")
+                if "backendAutoFailover" in body
+                else body.get("auto_failover")
+            )
+            srv["backend_auto_failover"] = bool(raw_fo)
+            modified = True
+        if modified:
+            _clear_backend_route_caches(srv_id)
+
+    if "backend_login_mode" in body or "backendLoginMode" in body:
+        raw_lm = body.get("backend_login_mode") if "backend_login_mode" in body else body.get("backendLoginMode")
+        cfg["backend_login_mode"] = config_manager.normalize_backend_login_mode(raw_lm)
+        modified = True
+    if "backend_preload_on_startup" in body or "backendPreloadOnStartup" in body:
+        raw_pl = body.get("backend_preload_on_startup") if "backend_preload_on_startup" in body else body.get("backendPreloadOnStartup")
+        cfg["backend_preload_on_startup"] = bool(raw_pl)
+        modified = True
+
+    if modified:
+        config_manager.save_config(cfg)
+        if route_fields_present:
+            _clear_backend_http_pool()
+            _notify_backend_realtime_workers()
+
+    return 200, _build_backend_profiles_snapshot(cfg)
+
+
 def _get_active_server_backend_url(cfg, target_server_id=None):
-    """Menentukan URL REST API MyServer Backend di ZimaOS (port 8080) secara dinamis dengan failover WAN dan TTL Cache."""
+    """Menentukan URL REST API MyServer Backend secara dinamis (live Rust route -> cache -> candidates)."""
     now = time.time()
     try:
         srv = _select_target_server(cfg, target_server_id=target_server_id)
@@ -5008,6 +5411,12 @@ def _get_active_server_backend_url(cfg, target_server_id=None):
             return None
 
         srv_id = srv.get("id") or "default"
+        live = _get_live_backend_route_entry(srv_id)
+        if live and live.get("active_base_url"):
+            pref = config_manager.normalize_backend_route_preference(srv.get("backend_route_preference", "auto")) if config_manager else "auto"
+            if pref == "auto" or live.get("active_route") == pref:
+                return str(live["active_base_url"])
+
         cached = _backend_url_cache.get(srv_id)
         if cached and now < cached[1]:
             return cached[0]
@@ -7882,6 +8291,10 @@ def invalidate_active_route_cache():
     _active_metrics_client = None
     _active_metrics_client_key = None
     _backend_url_cache.clear()
+    with _backend_live_route_lock:
+        _backend_live_route_state.clear()
+        _backend_last_notified_route["server_id"] = ""
+        _backend_last_notified_route["url"] = ""
     _clear_backend_http_pool()
     _cached_backend_info["timestamp"] = 0
     _cached_backend_info["server_id"] = ""
@@ -28443,6 +28856,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             self._send_json(logger_manager.get_log_status() if hasattr(logger_manager, "get_log_status") else {"logDirectory": "", "defaultDirectory": "", "isCustom": False})
             return
 
+        if path == "/api/backend/profiles":
+            self._send_json(_build_backend_profiles_snapshot())
+            return
+
         if path in ("/api/state", "/api/get_state"):
 
 
@@ -29035,7 +29452,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             target_url = (body.get("url") or body.get("arg") or "").strip()
             win_title = (body.get("title") or "").strip()
             if not target_url or target_url == "server" or "127.0.0.1" in target_url:
-                dash_target = str(cfg.get("dashboard_click_target", "zimaos")).lower().strip()
+                dash_target = str(cfg.get("dashboard_click_target", "backend")).lower().strip()
                 if dash_target == "backend":
                     backend_u = _get_active_server_backend_url(cfg, target_server_id=(srv.get("id") if srv else None))
                     if backend_u:
@@ -35259,6 +35676,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     d_val = str(settings["dashboardClickTarget"]).lower().strip()
                     if d_val in ("zimaos", "backend"):
                         cfg["dashboard_click_target"] = d_val
+                if "backendLoginMode" in settings:
+                    cfg["backend_login_mode"] = config_manager.normalize_backend_login_mode(settings["backendLoginMode"])
+                if "backendPreloadOnStartup" in settings:
+                    cfg["backend_preload_on_startup"] = bool(settings["backendPreloadOnStartup"])
 
 
 
@@ -35501,6 +35922,16 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                 if isinstance(body.get("payload"), dict):
                     body = {**body, **body["payload"]}
                 path = "/api/open_backend_file_manager"
+            elif ep in ("backend/profiles", "backend_profiles"):
+                path = "/api/backend/profiles"
+            elif ep in ("backend/route_state", "backend_route_state"):
+                if isinstance(body.get("payload"), dict):
+                    body = {**body, **body["payload"]}
+                path = "/api/backend/route_state"
+            elif ep in ("backend/config", "backend_config"):
+                if isinstance(body.get("payload"), dict):
+                    body = {**body, **body["payload"]}
+                path = "/api/backend/config"
 
         # --- Endpoints Persisten VM, Migrasi Server & Terminal SSH (v4.5.5 Beta) ---
         if path in ("/api/vms/delete", "/api/vms_delete"):
@@ -35873,6 +36304,26 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/share/browse_receive_folder":
             status_code, res = _handle_browse_share_receive_folder(body)
+            self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/backend/profiles":
+            self._send_json(_build_backend_profiles_snapshot())
+            return
+
+        if path == "/api/backend/route_state":
+            status_code, res = _apply_reported_backend_route(
+                server_id=body.get("server_id") or body.get("serverId"),
+                active_route=body.get("active_route") or body.get("activeRoute"),
+                active_base_url=body.get("active_base_url") or body.get("activeBaseUrl"),
+                latency_ms=body.get("latency_ms") if "latency_ms" in body else body.get("latencyMs"),
+                lan_fail_streak=body.get("lan_fail_streak") if "lan_fail_streak" in body else body.get("lanFailStreak"),
+            )
+            self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/backend/config":
+            status_code, res = _update_backend_route_config(body)
             self._send_json(res, status=status_code)
             return
 
@@ -41231,8 +41682,11 @@ if __name__ == "__main__":
             try:
                 cfg = config_manager.load_or_create_config()
                 srv = config_manager.get_active_server(cfg) if hasattr(config_manager, "get_active_server") else None
-                urls = _get_backend_url_candidates(cfg, srv=srv) or []
-                url = str(urls[0]).strip().rstrip("/") if urls else ""
+                srv_id = srv.get("id") if srv else None
+                url = str(_get_active_server_backend_url(cfg, target_server_id=srv_id) or "").strip().rstrip("/")
+                if not url:
+                    urls = _get_backend_url_candidates(cfg, target_server_id=srv_id, srv=srv) or []
+                    url = str(urls[0]).strip().rstrip("/") if urls else ""
                 tok = _resolve_backend_bearer_token_for_url(f"{url}/api/v1/clipboard/latest", force_refresh=False) if url else ""
                 smb_cfg = (
                     config_manager.get_server_smb_source_config(srv)

@@ -22,6 +22,9 @@ DEFAULT_DESKTOP_STABLE_REPO = "Gibranibang/My-Server-Stable"
 DEFAULT_DESKTOP_BETA_REPO = "Gibranibang/My-Server-beta"
 DEFAULT_BACKEND_GITHUB_REPO = "Gibranibang/My-Server-Backend"
 DEFAULT_GITHUB_REPO = DEFAULT_DESKTOP_STABLE_REPO
+DEFAULT_BACKEND_PORT = 8080
+VALID_BACKEND_ROUTE_PREFS = ("auto", "primary", "secondary", "remote")
+VALID_BACKEND_LOGIN_MODES = ("follow_file_manager", "independent")
 _config_lock = threading.RLock()
 
 if sys.platform == "win32":
@@ -522,6 +525,10 @@ def get_default_config():
                     "wan_url": "",
                     "api_key": ""
                 },
+                "backend_lan_url": "",
+                "backend_wan_url": "",
+                "backend_route_preference": "auto",
+                "backend_auto_failover": True,
                 "wake_on_lan": {
                     "mac_address": "",
                     "broadcast_ip": "255.255.255.255",
@@ -540,6 +547,9 @@ def get_default_config():
         "github_repo": DEFAULT_DESKTOP_STABLE_REPO,
         "use_beta_updates": False,
         "backend_github_repo": DEFAULT_BACKEND_GITHUB_REPO,
+        "dashboard_click_target": "backend",
+        "backend_login_mode": "follow_file_manager",
+        "backend_preload_on_startup": False,
         "language": "en",
         "notifications_enabled": True,
         "popup_alerts_enabled": False,
@@ -780,6 +790,24 @@ def migrate_config_schema(cfg):
                 w_cfg["port"] = 9
                 modified = True
 
+        if "backend_lan_url" not in s:
+            s["backend_lan_url"] = ""
+            modified = True
+        if "backend_wan_url" not in s:
+            s["backend_wan_url"] = ""
+            modified = True
+        if "backend_route_preference" not in s:
+            s["backend_route_preference"] = "auto"
+            modified = True
+        else:
+            norm_pref = normalize_backend_route_preference(s.get("backend_route_preference"))
+            if s.get("backend_route_preference") != norm_pref:
+                s["backend_route_preference"] = norm_pref
+                modified = True
+        if "backend_auto_failover" not in s:
+            s["backend_auto_failover"] = True
+            modified = True
+
     if "local_syncthing" not in cfg:
         cfg["local_syncthing"] = {
             "enabled": True,
@@ -791,6 +819,23 @@ def migrate_config_schema(cfg):
 
     if "language" not in cfg:
         cfg["language"] = "en"
+        modified = True
+
+    if "dashboard_click_target" not in cfg:
+        cfg["dashboard_click_target"] = "backend"
+        modified = True
+
+    if "backend_login_mode" not in cfg:
+        cfg["backend_login_mode"] = "follow_file_manager"
+        modified = True
+    else:
+        norm_lm = normalize_backend_login_mode(cfg.get("backend_login_mode"))
+        if cfg.get("backend_login_mode") != norm_lm:
+            cfg["backend_login_mode"] = norm_lm
+            modified = True
+
+    if "backend_preload_on_startup" not in cfg:
+        cfg["backend_preload_on_startup"] = False
         modified = True
 
     if not str(cfg.get("github_repo") or "").strip():
@@ -1978,6 +2023,205 @@ def save_server_smb_source_config(
         return True
 
     return False
+
+
+def normalize_backend_route_preference(raw):
+    val = str(raw or "auto").strip().lower()
+    if val in VALID_BACKEND_ROUTE_PREFS:
+        return val
+    return "auto"
+
+
+def normalize_backend_login_mode(raw):
+    val = str(raw or "follow_file_manager").strip().lower()
+    if val in VALID_BACKEND_LOGIN_MODES:
+        return val
+    return "follow_file_manager"
+
+
+def _is_ip_or_local_host(host):
+    h = str(host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h == "localhost" or h.endswith(".local") or h.endswith(".lan"):
+        return True
+    try:
+        ipaddress.ip_address(h)
+        return True
+    except ValueError:
+        return False
+
+
+def _format_host_with_port(host, port=DEFAULT_BACKEND_PORT, scheme="http"):
+    h = str(host or "").strip().strip("[]")
+    if not h:
+        return ""
+    host_fmt = f"[{h}]" if ":" in h else h
+    p = int(port) if port is not None else None
+    if p is None or (scheme == "http" and p == 80) or (scheme == "https" and p == 443):
+        return f"{scheme}://{host_fmt}"
+    return f"{scheme}://{host_fmt}:{p}"
+
+
+def normalize_backend_url(raw_input, default_port=None, prefer_https=None):
+    """
+    Normalizes and strictly validates a Backend base URL (IP, domain, or full URL).
+    - Returns "" for empty input.
+    - Explicit http:// or https:// preserves exact scheme and custom port (omits default 80/443).
+    - Bare IPv4 / IPv6 / localhost / *.local / *.lan defaults to http:// (+ default_port if given).
+    - Bare public domain defaults to https:// (no :8080 appended) unless prefer_https=False.
+    - Raises ValueError for dangerous schemes, whitespace, control chars, userinfo, or malformed hosts.
+    """
+    trimmed = str(raw_input or "").strip()
+    if not trimmed:
+        return ""
+
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() or ch in ('"', "'", "`", "<", ">", "\\") for ch in trimmed):
+        raise ValueError("URL Backend mengandung karakter tidak diizinkan.")
+
+    lower = trimmed.lower()
+    has_explicit_scheme = "://" in trimmed
+    if has_explicit_scheme:
+        if not (lower.startswith("http://") or lower.startswith("https://")):
+            raise ValueError("Hanya skema http:// atau https:// yang diizinkan.")
+        candidate = trimmed
+    else:
+        host_part = trimmed.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if host_part.startswith("["):
+            host_only = host_part.split("]", 1)[0].lstrip("[")
+        else:
+            # Distinguish bare IPv6 literal (multiple colons) from host:port.
+            if host_part.count(":") > 1:
+                host_only = host_part
+                trimmed = f"[{host_part}]"
+            else:
+                host_only = host_part.split(":", 1)[0]
+        is_local = _is_ip_or_local_host(host_only)
+        use_https = (not is_local) if prefer_https is None else bool(prefer_https)
+        scheme = "https" if use_https else "http"
+        candidate = f"{scheme}://{trimmed}"
+
+    parsed = urllib.parse.urlparse(candidate)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("Hanya skema http:// atau https:// yang diizinkan.")
+
+    netloc = parsed.netloc or ""
+    if not netloc or "@" in netloc:
+        raise ValueError("Host URL Backend tidak valid.")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Port URL Backend tidak valid.") from exc
+
+    if port is not None and (port < 1 or port > 65535):
+        raise ValueError("Port URL Backend harus di antara 1 sampai 65535.")
+
+    host = (parsed.hostname or "").strip()
+    if not host or host.startswith(".") or host.endswith(".") or ".." in host:
+        raise ValueError("Host URL Backend tidak valid.")
+
+    if not has_explicit_scheme and port is None and scheme == "http" and _is_ip_or_local_host(host) and default_port is not None:
+        port = int(default_port)
+
+    return _format_host_with_port(host, port=port, scheme=scheme)
+
+
+def _extract_conn_hostname(raw_url):
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    if "://" not in s:
+        if s.count(":") > 1 and not s.startswith("["):
+            return s
+        s = f"http://{s}"
+    try:
+        return str(urllib.parse.urlparse(s).hostname or "").strip()
+    except Exception:
+        return ""
+
+
+def get_server_backend_route_config(server, config=None):
+    """
+    Returns normalized Backend LAN / WAN / P2P route config for a server profile.
+    - Explicit backend_lan_url / backend_wan_url always preserve exact scheme and port.
+    - derived_lan_url falls back to the first Tier-1 LAN connection host on port 8080.
+    - remote_base_url comes from active EasyTier / ZeroTier virtual IP on port 8080.
+    """
+    if not isinstance(server, dict):
+        return {
+            "backend_lan_url": "",
+            "backend_wan_url": "",
+            "derived_lan_url": "",
+            "primary_base_url": "",
+            "secondary_base_url": "",
+            "remote_base_url": "",
+            "route_preference": "auto",
+            "auto_failover": True,
+        }
+
+    explicit_lan = ""
+    raw_lan = str(server.get("backend_lan_url") or "").strip()
+    if raw_lan:
+        try:
+            explicit_lan = normalize_backend_url(raw_lan, default_port=DEFAULT_BACKEND_PORT, prefer_https=False)
+        except ValueError:
+            explicit_lan = ""
+
+    explicit_wan = ""
+    raw_wan = str(server.get("backend_wan_url") or "").strip()
+    if raw_wan:
+        try:
+            explicit_wan = normalize_backend_url(raw_wan, default_port=None, prefer_https=True)
+        except ValueError:
+            explicit_wan = ""
+
+    derived_lan = ""
+    mdns_lan_fallback = ""
+    for conn in (server.get("connections") or []):
+        if not isinstance(conn, dict):
+            continue
+        tier, _ = classify_connection_priority(conn)
+        host = _extract_conn_hostname(conn.get("url", ""))
+        if not host or is_domain_or_wan_host(host):
+            continue
+        if tier == 1:
+            derived_lan = _format_host_with_port(host, port=DEFAULT_BACKEND_PORT, scheme="http")
+            break
+        if not mdns_lan_fallback and (host.lower().endswith(".local") or host.lower().endswith(".lan")):
+            mdns_lan_fallback = _format_host_with_port(host, port=DEFAULT_BACKEND_PORT, scheme="http")
+    if not derived_lan:
+        derived_lan = mdns_lan_fallback
+
+    remote_ip = ""
+    try:
+        rem_info = get_dynamic_remote_info(server, config)
+        if isinstance(rem_info, dict):
+            remote_ip = str(rem_info.get("ip") or "").strip()
+    except Exception:
+        remote_ip = ""
+    if not remote_ip:
+        for key in ("easytier_virtual_ip", "zerotier_virtual_ip", "remote_ip"):
+            cand = str(server.get(key) or "").strip()
+            if cand:
+                remote_ip = cand
+                break
+    remote_base = _format_host_with_port(remote_ip, port=DEFAULT_BACKEND_PORT, scheme="http") if remote_ip else ""
+
+    route_pref = normalize_backend_route_preference(server.get("backend_route_preference", "auto"))
+    auto_failover = bool(server.get("backend_auto_failover", True))
+
+    return {
+        "backend_lan_url": explicit_lan,
+        "backend_wan_url": explicit_wan,
+        "derived_lan_url": derived_lan,
+        "primary_base_url": explicit_lan or derived_lan,
+        "secondary_base_url": explicit_wan,
+        "remote_base_url": remote_base,
+        "route_preference": route_pref,
+        "auto_failover": auto_failover,
+    }
 
 
 

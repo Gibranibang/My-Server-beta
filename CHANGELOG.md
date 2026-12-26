@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v4.11.33 - Beta] - 2026-12-26
+- Menjalankan MyServer Backend UI penuh (Files, Gallery, Music Player, Listen Together, Remote Control) secara native di jendela Tauri `backend-window` melalui loopback proxy Axum streaming tanpa tab browser.
+- Menambahkan auto-route LAN -> WAN HTTPS -> P2P (anti-flap 2-strike & re-lock LAN), dua mode login eksplisit (`follow_file_manager` & `independent`), serta sinkronisasi otomatis lintas perubahan server/rute.
+- Perbaikan audit Batch A & B: isolasi CORS & hop-by-hop proxy, verifikasi TLS strict untuk WAN publik, refresh JWT server aktif, heartbeat rute 25 detik, reconnect WebSocket Listen Together & Remote Control saat ganti rute, serta validasi bounds multi-monitor.
+
 ## [v4.11.32 - Beta] - 2026-12-20
 - Perbaikan Share to Mobile yang gagal di 0% akibat urutan tuple sesi terbalik serta tampilan alasan error pada jendela Transfer.
 - Penambahan watchdog auto-respawn pada daemon lokal Syncthing agar otomatis aktif kembali bila berhenti tak terduga (tetap menghormati stop manual).

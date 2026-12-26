@@ -1,4 +1,12 @@
 ===================================================
+[v4.11.33 - Beta] - 2026-12-26
+Catatan:
+- MyServer Backend UI penuh kini berjalan native di jendela Tauri backend-window via loopback proxy Axum streaming tanpa tab browser.
+- Auto-route LAN -> WAN HTTPS -> P2P (anti-flap 2-strike & re-lock LAN), 2 mode login (follow_file_manager & independent), serta sinkronisasi otomatis lintas server/rute.
+- Perbaikan audit Batch A & B: CORS & hop-by-hop proxy, TLS strict WAN publik, refresh JWT server aktif, heartbeat rute 25s, reconnect WS Listen Together & Remote Control saat ganti rute, dan validasi bounds multi-monitor.
+===================================================
+
+===================================================
 [v4.11.32 - Beta] - 2026-12-20
 Catatan:
 - Perbaikan Share to Mobile yang gagal di 0% (urutan tuple sesi & banner alasan error di jendela Transfer).

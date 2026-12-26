@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "4.11.33",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Menjalankan MyServer Backend UI penuh (Files, Gallery, Music Player, Listen Together, Remote Control) secara native di jendela Tauri backend-window melalui loopback proxy Axum streaming tanpa membuka tab browser.",
+            "Menambahkan auto-route LAN -> WAN HTTPS -> P2P (anti-flap 2-strike, probe LAN berkala untuk re-lock di rumah), dua mode login eksplisit (follow_file_manager & independent), serta sinkronisasi lintas perubahan server/rute.",
+            "Memperkuat keamanan dan reliabilitas Batch A & B: isolasi CORS & hop-by-hop proxy, verifikasi TLS strict untuk WAN publik, refresh JWT aktif, heartbeat rute 25 detik, reconnect otomatis WebSocket Listen Together & Remote Control saat ganti rute, serta validasi bounds multi-monitor."
+        ]
+    },
+    {
         "version": "4.11.32",
         "channel": "Beta",
         "date": "2026-12-20",

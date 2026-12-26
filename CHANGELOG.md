@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v5.0.0 - Beta] - 2026-12-26
+- Rilis mayor MyServer Desktop `v5.0.0` Beta (sinkron dengan Backend `v3.2.0` dan Android `v1.2.0`).
+- Perbaikan Music Player: daftar lagu di **Albums**, **Artists**, **Folders**, dan **Playlists** kini memuat seluruh lagu (1000–2000+) secara batch progresif ringan tanpa macet di 100 lagu, lengkap dengan indikator `loaded / total` dan scroll fallback.
+- Perbaikan **Play Queue**: lagu yang sedang diputar kini selalu berada tepat di tengah saat menu Play Queue dibuka (menghapus drift `content-visibility`, buffer batch `+20`, dan centering presisi pasca-render).
+
 ## [v4.11.34 - Beta] - 2026-12-26
 - Memperbaiki bug `backend-window` yang sering refresh sendiri akibat rotasi JWT user yang sama, penimpaan rute live oleh snapshot Core lama, failover GET tunggal tanpa anti-flap 2-strike, dan polling berulang pada server satu rute.
 - Memperbaiki normalisasi URL LAN (`http://IP` tanpa port kini otomatis memakai `:8080` agar tidak salah menembak ZimaOS port 80 dan jatuh ke WAN).

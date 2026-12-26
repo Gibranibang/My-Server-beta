@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.0.0",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Merilis MyServer Desktop v5.0.0 Beta dengan integrasi penuh Backend native Tauri, auto-route LAN/WAN/P2P, dan sinkronisasi 3-arah music-player.{js,css} bersama Backend v3.2.0 dan Android v1.2.0.",
+            "Memperbaiki daftar lagu pada Albums, Artists, Folders, dan Playlists yang sebelumnya terhenti di 100 lagu: kini memakai batch loading progresif (100/batch) dengan indikator progres loaded/total, scroll listener fallback, dan observer yang dipasang setelah sheet tampil.",
+            "Memperbaiki posisi buka Play Queue yang sebelumnya meleset ke baris ~70-80: menghapus drift content-visibility pada baris queue, memperluas buffer batch baris aktif (+20), dan memusatkan lagu yang sedang diputar secara presisi setelah sheet dirender."
+        ]
+    },
+    {
         "version": "4.11.34",
         "channel": "Beta",
         "date": "2026-12-26",

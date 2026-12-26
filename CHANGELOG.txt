@@ -1,4 +1,12 @@
 ===================================================
+[v5.0.0 - Beta] - 2026-12-26
+Catatan:
+- Rilis mayor MyServer Desktop v5.0.0 Beta (sinkron dengan Backend v3.2.0 & Android v1.2.0).
+- Albums, Artists, Folders, dan Playlists kini memuat seluruh lagu (1000-2000+) secara batch progresif ringan (100/batch) lengkap dengan indikator loaded/total dan scroll fallback.
+- Play Queue kini langsung memusatkan lagu yang sedang diputar secara presisi tanpa meleset ke baris 70-80.
+===================================================
+
+===================================================
 [v4.11.34 - Beta] - 2026-12-26
 Catatan:
 - Memperbaiki bug backend-window yang sering refresh sendiri (rotasi JWT user sama, snapshot Core stale, failover GET tunggal, polling 1 rute).

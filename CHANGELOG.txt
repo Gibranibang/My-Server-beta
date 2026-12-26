@@ -1,4 +1,14 @@
 ===================================================
+[v5.1.0 - Beta] - 2026-12-26
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.3.0 & Android v1.3.0.
+- Music Player Now Playing: animasi swipe album art Swing (3) berbasis WAAPI (pool 2 slot + maks 3 exit layer, preload cover HD, flick velocity, arah terkunci) serta animasi slide/fade kanan-kiri .p2-meta.
+- Music Player UI: header My Music memakai Favorite & Profile, subtitle statis Music & My Music, fix sudut album art iPadOS, fix tint Frosted tema Default, morph topbar/pill dock & search pill Desktop/iPad.
+- Metadata & Library: pemisahan asli Albums vs Folders (ID3v2, FLAC, OGG, MP4/M4A/ALAC + SQLite cache & Android MediaMetadataRetriever).
+- Updates & Notifikasi: slide stagger-out Clear All, perbaikan auto-update otomatis, dan In-App APK Self-Update Android via PackageInstaller.
+===================================================
+
+===================================================
 [v5.0.2 - Beta] - 2026-12-26
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.2.2 & Android v1.2.2.

@@ -12,6 +12,18 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.1.0",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.3.0 dan Android v1.3.0.",
+            "Music Player Now Playing: menambahkan animasi swipe album art Swing (3) berbasis WAAPI (pool 2 slot + maks 3 exit layer, preload cover HD, flick velocity, arah terkunci, dukungan paused scale & layar pendek) serta animasi slide/fade kanan-kiri .p2-meta.",
+            "Music Player UI: mengganti tombol (...) di header My Music dengan Favorite & Profile, menambahkan subtitle statis pada Music dan My Music, memperbaiki corner album art di iPadOS, memperbaiki tint Frosted pada tema Default, serta menyelaraskan animasi morph topbar, pill dock, dan search pill Desktop/iPad.",
+            "Metadata & Library: memisahkan Albums dari Folders dengan ekstraksi tag audio asli (ID3v2, FLAC, OGG Vorbis/Opus, MP4/M4A/ALAC) beserta cache SQLite Backend dan Android MediaMetadataRetriever.",
+            "Notification Center & Updates: menambahkan animasi slide stagger-out saat Clear All, memperbaiki auto-update otomatis, serta menghadirkan In-App APK Self-Update Android via PackageInstaller Session API."
+        ]
+    },
+    {
         "version": "5.0.2",
         "channel": "Beta",
         "date": "2026-12-26",

@@ -1,5 +1,12 @@
 # Changelog MyServer Desktop
 
+## [v5.1.0 - Beta] - 2026-12-26
+- Sinkronisasi rilis dengan My-Server Backend `v3.3.0` dan Android `v1.3.0`.
+- Music Player Now Playing: menambahkan animasi swipe album art **Swing (3)** berbasis Web Animations API (pool 2 slot + ephemeral exit layer maks 3, arah terkunci sekali per swipe, deteksi flick velocity, preload cover HD, dukungan paused scale & layar pendek) serta animasi slide/fade kanan-kiri pada `.p2-meta`.
+- Music Player UI: mengganti tombol `(...)` di header **My Music** menjadi Favorite & Profile, menambah subtitle ringkas pada **Music** (`What to play next`) dan **My Music** (`Browse across server and phone`), memperbaiki corner blur album art iPadOS, memperbaiki tint **Frosted** pada tema Default, serta menyelaraskan animasi morph topbar, pill dock, dan search pill di Desktop/iPad.
+- Metadata & Library: memisahkan **Albums** dari **Folders** dengan ekstraksi metadata audio asli (ID3v2, FLAC, OGG Vorbis/Opus, MP4/M4A/ALAC) lengkap dengan cache SQLite Backend dan Android `MediaMetadataRetriever`.
+- Notification Center & Updates: menambah animasi slide stagger-out saat **Clear All**, memperbaiki deteksi auto-update otomatis tanpa cek manual, dan menghadirkan **In-App APK Self-Update** via Android `PackageInstaller` Session API.
+
 ## [v5.0.2 - Beta] - 2026-12-26
 - Sinkronisasi rilis dengan My-Server Backend `v3.2.2` dan Android `v1.2.2`.
 - Music Player: mengganti nama opsi seekbar menjadi **Material Pill** dan **Material Round**.

@@ -517,6 +517,10 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertIn("function previewBackendUrl(", server_view_src)
         self.assertIn("backendRouteEditorOpenRef", server_view_src)
         self.assertIn("syncBackendProfile(backendProfile.id, false)", server_view_src)
+        # Single WAN box simplification: LAN & P2P shown read-only, manual LAN inputs removed.
+        self.assertIn("msdAutoRoutesInfo", modules_js)
+        self.assertNotIn("msdLanUrl", modules_js)
+        self.assertNotIn("beLanInput", server_view_src)
 
 
 if __name__ == "__main__":

@@ -209,6 +209,38 @@
   border-color: var(--danger-border, var(--danger, #ef4444));
 }
 
+.msd-auto-routes {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--btn-sec-bg, rgba(255, 255, 255, 0.03));
+  font-size: 11.5px;
+}
+
+.msd-auto-route-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.msd-auto-route-label {
+  font-weight: 600;
+  color: var(--ink-subtle);
+  flex-shrink: 0;
+}
+
+.msd-auto-route-val {
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .msd-input,
 .msd-select {
   width: 100%;

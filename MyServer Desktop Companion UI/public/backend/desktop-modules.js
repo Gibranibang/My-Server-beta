@@ -574,28 +574,28 @@
 
   function updateModalUrlHints() {
     var active = getActiveServer();
-    var lanIn = document.getElementById('msdLanUrl');
-    var lanHint = document.getElementById('msdLanHint');
+    var autoBox = document.getElementById('msdAutoRoutesInfo');
     var wanIn = document.getElementById('msdWanUrl');
     var wanHint = document.getElementById('msdWanHint');
     var saveBtn = document.getElementById('msdSaveBtn');
-    var lanCheck = previewBackendUrl(lanIn ? lanIn.value : '', 'lan');
     var wanCheck = previewBackendUrl(wanIn ? wanIn.value : '', 'wan');
 
-    if (lanIn) lanIn.classList.toggle('is-invalid', Boolean(lanCheck.error));
-    if (lanHint) {
-      if (lanCheck.error) {
-        lanHint.className = 'msd-hint is-err';
-        lanHint.textContent = lanCheck.error;
-      } else if (lanCheck.normalized) {
-        lanHint.className = 'msd-hint is-preview';
-        lanHint.textContent = '→ ' + lanCheck.normalized;
-      } else {
-        lanHint.className = 'msd-hint';
-        lanHint.textContent = active && active.derived_lan_url
-          ? dt('Leave blank for auto: ', 'Kosongkan untuk otomatis: ') + active.derived_lan_url + dt(' (IP without http:// is OK)', ' (boleh isi IP tanpa http://)')
-          : dt('Leave blank to auto-derive port 8080. IP without http:// is OK.', 'Kosongkan agar otomatis memakai port 8080. Boleh isi IP saja tanpa http://.');
+    if (autoBox) {
+      var autoLan = active ? String(active.derived_lan_url || active.primary_base_url || '') : '';
+      var autoP2p = active ? String(active.remote_base_url || '') : '';
+      var rows = '<div class="msd-auto-route-row"><span class="msd-auto-route-label">' +
+        escapeHtml(dt('Auto LAN', 'LAN Otomatis')) +
+        '</span><span class="msd-auto-route-val" title="' + escapeHtml(autoLan) + '">' +
+        escapeHtml(autoLan ? autoLan.replace(/^https?:\/\//i, '') : dt('Not detected', 'Belum terdeteksi')) +
+        '</span></div>';
+      if (autoP2p) {
+        rows += '<div class="msd-auto-route-row"><span class="msd-auto-route-label">' +
+          escapeHtml(dt('Auto P2P', 'P2P Otomatis')) +
+          '</span><span class="msd-auto-route-val" title="' + escapeHtml(autoP2p) + '">' +
+          escapeHtml(autoP2p.replace(/^https?:\/\//i, '')) +
+          '</span></div>';
       }
+      autoBox.innerHTML = rows;
     }
 
     if (wanIn) wanIn.classList.toggle('is-invalid', Boolean(wanCheck.error));
@@ -612,8 +612,8 @@
       }
     }
 
-    if (saveBtn) saveBtn.disabled = Boolean(lanCheck.error || wanCheck.error);
-    return { lanCheck: lanCheck, wanCheck: wanCheck };
+    if (saveBtn) saveBtn.disabled = Boolean(wanCheck.error);
+    return { wanCheck: wanCheck };
   }
 
   function ensureSettingsModal() {
@@ -634,13 +634,9 @@
       '    </div>' +
       '    <button type="button" id="msdModalCloseBtn" class="msd-modal-close" aria-label="Close">×</button>' +
       '  </div>' +
+      '  <div id="msdAutoRoutesInfo" class="msd-auto-routes"></div>' +
       '  <div class="msd-field">' +
-      '    <label class="msd-label" for="msdLanUrl">' + escapeHtml(dt('Backend LAN URL (optional)', 'URL Backend LAN (opsional)')) + '</label>' +
-      '    <input id="msdLanUrl" class="msd-input" type="text" placeholder="192.168.x.x:8080">' +
-      '    <span id="msdLanHint" class="msd-hint"></span>' +
-      '  </div>' +
-      '  <div class="msd-field">' +
-      '    <label class="msd-label" for="msdWanUrl">' + escapeHtml(dt('Backend WAN URL (HTTPS / custom port)', 'URL Backend WAN (HTTPS / port kustom)')) + '</label>' +
+      '    <label class="msd-label" for="msdWanUrl">' + escapeHtml(dt('Backend WAN URL (optional, outside home)', 'URL Backend WAN (opsional, luar rumah)')) + '</label>' +
       '    <input id="msdWanUrl" class="msd-input" type="text" placeholder="files.example.com">' +
       '    <span id="msdWanHint" class="msd-hint"></span>' +
       '  </div>' +
@@ -681,26 +677,24 @@
     });
     document.getElementById('msdModalCloseBtn').addEventListener('click', closeSettingsModal);
     document.getElementById('msdCancelBtn').addEventListener('click', closeSettingsModal);
-    document.getElementById('msdLanUrl').addEventListener('input', updateModalUrlHints);
     document.getElementById('msdWanUrl').addEventListener('input', updateModalUrlHints);
     document.getElementById('msdCheckRouteBtn').addEventListener('click', function () {
       var stEl = document.getElementById('msdModalStatus');
       var checkBtn = document.getElementById('msdCheckRouteBtn');
       var checks = updateModalUrlHints();
-      if (checks.lanCheck.error || checks.wanCheck.error) {
+      if (checks.wanCheck.error) {
         if (stEl) {
           stEl.className = 'msd-modal-status is-visible is-err';
-          stEl.textContent = checks.lanCheck.error || checks.wanCheck.error;
+          stEl.textContent = checks.wanCheck.error;
         }
         return;
       }
       var active = getActiveServer();
-      var lanVal = String((document.getElementById('msdLanUrl') || {}).value || '').trim();
       var wanVal = String((document.getElementById('msdWanUrl') || {}).value || '').trim();
       var prefVal = String((document.getElementById('msdRoutePref') || {}).value || 'auto');
       var isDirty = Boolean(
         active && (
-          lanVal !== String(active.backend_lan_url || '') ||
+          Boolean(String(active.backend_lan_url || '').trim()) ||
           wanVal !== String(active.backend_wan_url || '') ||
           prefVal !== String(active.route_preference || 'auto')
         )
@@ -715,7 +709,7 @@
       var saveFirst = (isDirty && window.MyServerDesktopBridge && typeof window.MyServerDesktopBridge.updateRouteConfig === 'function')
         ? window.MyServerDesktopBridge.updateRouteConfig({
             server_id: active ? active.id : '',
-            backend_lan_url: lanVal,
+            backend_lan_url: '',
             backend_wan_url: wanVal,
             backend_route_preference: prefVal,
             backend_auto_failover: prefVal === 'auto'
@@ -738,7 +732,7 @@
               : (res.active_route === 'remote' ? res.remote_latency_ms : res.primary_latency_ms);
             var parts = [dt('Active: ', 'Aktif: ') + routeLabel(res.active_route) + (activeLat != null ? ' (' + activeLat + 'ms)' : '')];
             var cur = getActiveServer();
-            if ((cur && cur.primary_base_url) || checks.lanCheck.normalized) {
+            if (cur && (cur.derived_lan_url || cur.primary_base_url)) {
               parts.push(res.primary_ok ? ('LAN ✓' + (res.primary_latency_ms != null ? ' ' + res.primary_latency_ms + 'ms' : '')) : 'LAN ✗');
             }
             if ((cur && cur.secondary_base_url) || checks.wanCheck.normalized) {
@@ -772,15 +766,12 @@
     desktopState.lastFocused = document.activeElement;
     var modal = ensureSettingsModal();
     var active = getActiveServer();
-    var lanIn = document.getElementById('msdLanUrl');
-    var lanHint = document.getElementById('msdLanHint');
     var wanIn = document.getElementById('msdWanUrl');
     var prefSel = document.getElementById('msdRoutePref');
     var lmSel = document.getElementById('msdLoginMode');
     var plChk = document.getElementById('msdPreloadToggle');
     var stEl = document.getElementById('msdModalStatus');
 
-    if (lanIn) lanIn.value = active ? (active.backend_lan_url || '') : '';
     if (wanIn) wanIn.value = active ? (active.backend_wan_url || '') : '';
     if (prefSel) prefSel.value = active ? (active.route_preference || 'auto') : 'auto';
     if (lmSel) lmSel.value = desktopState.loginMode || 'follow_file_manager';
@@ -809,7 +800,7 @@
     var prefVal = String((document.getElementById('msdRoutePref') || {}).value || 'auto');
     var payload = {
       server_id: active ? active.id : '',
-      backend_lan_url: String((document.getElementById('msdLanUrl') || {}).value || '').trim(),
+      backend_lan_url: '',
       backend_wan_url: String((document.getElementById('msdWanUrl') || {}).value || '').trim(),
       backend_route_preference: prefVal,
       backend_auto_failover: prefVal === 'auto',

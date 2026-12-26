@@ -5,7 +5,8 @@
   "windows": [
     "main",
     "share-window",
-    "transfer-window"
+    "transfer-window",
+    "backend-window"
   ],
   "permissions": [
     "core:default"

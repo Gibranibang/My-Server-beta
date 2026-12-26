@@ -1,0 +1,518 @@
+//! Local loopback reverse proxy on `127.0.0.1:<ephemeral_port>` for `backend-window`.
+//!
+//! Mirrors My-Server Android's Axum streaming proxy:
+//! - Streams `/api/*` and `/s/*` (SSE, Range media, chunked uploads) with `DefaultBodyLimit::disable()`.
+//! - Mirrors origin + credentials via `CorsLayer`, exposing `x-myserver-active-route`.
+//! - Syncs server profiles & route transitions with Python Core Service (`/api/backend/*`).
+//! - Emits `myserver:backend-route-changed` to `main` and `backend-window` on route transitions.
+
+use crate::backend_routes::{
+    normalize_route_preference, resolve_backend_route, BackendProfile, BackendProfilesSnapshot,
+    BackendRouteResolution, CachedBackendRoute, ROUTE_REFRESH_INTERVAL_SECS,
+};
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use reqwest::Client;
+use serde_json::json;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Manager};
+use tokio::net::TcpListener;
+use tokio::sync::RwLock;
+use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
+
+#[derive(Clone)]
+pub struct BackendProxyState {
+    pub app_handle: AppHandle,
+    pub snapshot: Arc<RwLock<BackendProfilesSnapshot>>,
+    pub route_cache: Arc<RwLock<HashMap<String, CachedBackendRoute>>>,
+    pub route_refresh_inflight: Arc<RwLock<HashSet<String>>>,
+    pub client: Client,
+    pub proxy_port: u16,
+}
+
+impl BackendProxyState {
+    pub fn proxy_base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.proxy_port)
+    }
+
+    pub async fn get_active_profile(&self) -> Option<BackendProfile> {
+        let snap = self.snapshot.read().await;
+        if !snap.active_server_id.is_empty() {
+            if let Some(found) = snap.servers.iter().find(|s| s.id == snap.active_server_id) {
+                return Some(found.clone());
+            }
+        }
+        snap.servers.first().cloned()
+    }
+
+    pub async fn refresh_profiles_from_core(&self) -> Result<BackendProfilesSnapshot, String> {
+        let raw = crate::call_core_api_json("backend/profiles", json!({})).await?;
+        let parsed: BackendProfilesSnapshot = serde_json::from_value(raw)
+            .map_err(|e| format!("Gagal mem-parsing profil Backend dari Core: {}", e))?;
+        let valid_ids: HashSet<String> = parsed.servers.iter().map(|s| s.id.clone()).collect();
+        {
+            let mut snap = self.snapshot.write().await;
+            *snap = parsed.clone();
+        }
+        {
+            let mut cache = self.route_cache.write().await;
+            cache.retain(|k, _| valid_ids.contains(k));
+        }
+        Ok(parsed)
+    }
+
+    pub async fn apply_and_broadcast_route(&self, res: &BackendRouteResolution) {
+        let changed = {
+            let mut cache = self.route_cache.write().await;
+            let prev = cache.get(&res.server_id);
+            let is_changed = match prev {
+                Some(entry) => {
+                    entry.route_name != res.active_route || entry.base_url != res.active_base_url
+                }
+                None => true,
+            };
+            let latency_ms = match res.active_route.as_str() {
+                "primary" => res.primary_latency_ms,
+                "secondary" => res.secondary_latency_ms,
+                "remote" => res.remote_latency_ms,
+                _ => None,
+            };
+            cache.insert(
+                res.server_id.clone(),
+                CachedBackendRoute {
+                    route_name: res.active_route.clone(),
+                    base_url: res.active_base_url.clone(),
+                    latency_ms,
+                    lan_fail_streak: res.lan_fail_streak,
+                    checked_at: Instant::now(),
+                },
+            );
+            is_changed
+        };
+
+        {
+            let mut snap = self.snapshot.write().await;
+            if let Some(srv) = snap.servers.iter_mut().find(|s| s.id == res.server_id) {
+                srv.active_route = Some(res.active_route.clone());
+                srv.active_base_url = Some(res.active_base_url.clone());
+                srv.last_latency_ms = match res.active_route.as_str() {
+                    "primary" => res.primary_latency_ms,
+                    "secondary" => res.secondary_latency_ms,
+                    "remote" => res.remote_latency_ms,
+                    _ => srv.last_latency_ms,
+                };
+            }
+        }
+
+        if changed && !res.active_base_url.is_empty() {
+            let latency_opt = match res.active_route.as_str() {
+                "primary" => res.primary_latency_ms,
+                "secondary" => res.secondary_latency_ms,
+                "remote" => res.remote_latency_ms,
+                _ => None,
+            };
+            let payload = json!({
+                "server_id": res.server_id,
+                "active_route": res.active_route,
+                "active_base_url": res.active_base_url,
+                "latency_ms": latency_opt,
+                "lan_fail_streak": res.lan_fail_streak,
+                "primary_ok": res.primary_ok,
+                "secondary_ok": res.secondary_ok,
+                "remote_ok": res.remote_ok,
+            });
+            emit_backend_route_changed(&self.app_handle, &payload);
+            let core_payload = payload.clone();
+            tokio::spawn(async move {
+                let _ = crate::call_core_api_json("backend/route_state", core_payload).await;
+            });
+        }
+    }
+
+    pub async fn resolve_active_route(&self, force_leave_lan: bool) -> Result<BackendRouteResolution, String> {
+        if let Err(err) = self.refresh_profiles_from_core().await {
+            crate::trace_log(&format!("refresh_profiles_from_core warning: {}", err));
+        }
+        let active = self
+            .get_active_profile()
+            .await
+            .ok_or_else(|| "Belum ada server yang dikonfigurasi.".to_string())?;
+        let (prev_route, prev_streak) = {
+            let cache = self.route_cache.read().await;
+            match cache.get(&active.id) {
+                Some(entry) => (Some(entry.route_name.clone()), entry.lan_fail_streak),
+                None => (active.active_route.clone(), 0),
+            }
+        };
+        let res = resolve_backend_route(
+            &active,
+            prev_route.as_deref(),
+            prev_streak,
+            force_leave_lan,
+        )
+        .await;
+        self.apply_and_broadcast_route(&res).await;
+        Ok(res)
+    }
+}
+
+pub fn emit_backend_route_changed(app: &AppHandle, payload: &serde_json::Value) {
+    let Ok(json_str) = serde_json::to_string(payload) else {
+        return;
+    };
+    let script = format!(
+        "window.dispatchEvent(new CustomEvent('myserver:backend-route-changed', {{ detail: {} }}));",
+        json_str
+    );
+    for label in ["backend-window", "main"] {
+        if let Some(wv) = app.get_webview_window(label) {
+            let _ = wv.eval(&script);
+        }
+    }
+}
+
+fn spawn_route_refresh(state: &BackendProxyState, profile: &BackendProfile) {
+    let profile_id = profile.id.clone();
+    let prof_clone = profile.clone();
+    let state_clone = state.clone();
+    tokio::spawn(async move {
+        {
+            let mut set = state_clone.route_refresh_inflight.write().await;
+            if !set.insert(profile_id.clone()) {
+                return;
+            }
+        }
+        let (prev_route, prev_streak) = {
+            let cache = state_clone.route_cache.read().await;
+            match cache.get(&profile_id) {
+                Some(entry) => (Some(entry.route_name.clone()), entry.lan_fail_streak),
+                None => (prof_clone.active_route.clone(), 0),
+            }
+        };
+        let res = resolve_backend_route(&prof_clone, prev_route.as_deref(), prev_streak, false).await;
+        state_clone.apply_and_broadcast_route(&res).await;
+        let mut set = state_clone.route_refresh_inflight.write().await;
+        set.remove(&profile_id);
+    });
+}
+
+async fn resolve_proxy_route(
+    state: &BackendProxyState,
+    profile: &BackendProfile,
+) -> (String, String) {
+    let pref = normalize_route_preference(Some(&profile.route_preference));
+    if pref == "primary" {
+        return ("primary".to_string(), profile.primary_base_url.clone());
+    }
+    if pref == "secondary" {
+        return ("secondary".to_string(), profile.secondary_base_url.clone());
+    }
+    if pref == "remote" {
+        return ("remote".to_string(), profile.remote_base_url.clone());
+    }
+    if !profile.auto_failover || !profile.has_alternate_route() {
+        let first = profile
+            .ordered_auto_routes()
+            .into_iter()
+            .next()
+            .unwrap_or(("primary", profile.primary_base_url.clone()));
+        return (first.0.to_string(), first.1);
+    }
+
+    let cached_opt = {
+        let cache = state.route_cache.read().await;
+        cache.get(&profile.id).cloned()
+    };
+    if let Some(entry) = cached_opt {
+        if entry.checked_at.elapsed() >= Duration::from_secs(ROUTE_REFRESH_INTERVAL_SECS) {
+            spawn_route_refresh(state, profile);
+        }
+        return (entry.route_name, entry.base_url);
+    }
+    if let (Some(ar), Some(ab)) = (&profile.active_route, &profile.active_base_url) {
+        if !ab.is_empty() {
+            spawn_route_refresh(state, profile);
+            return (ar.clone(), ab.clone());
+        }
+    }
+
+    let res = resolve_backend_route(profile, None, 0, false).await;
+    state.apply_and_broadcast_route(&res).await;
+    (res.active_route, res.active_base_url)
+}
+
+fn build_outgoing_request(
+    state: &BackendProxyState,
+    reqwest_method: reqwest::Method,
+    target_url: &str,
+    headers: &HeaderMap,
+) -> reqwest::RequestBuilder {
+    let mut outgoing = state.client.request(reqwest_method, target_url);
+    for (name, value) in headers.iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "host" || lower == "connection" || lower == "transfer-encoding" {
+            continue;
+        }
+        if let Ok(v) = value.to_str() {
+            outgoing = outgoing.header(name.as_str(), v);
+        }
+    }
+    outgoing
+}
+
+async fn proxy_health(State(state): State<BackendProxyState>) -> impl IntoResponse {
+    let snap = state.snapshot.read().await.clone();
+    let active = if !snap.active_server_id.is_empty() {
+        snap.servers.iter().find(|s| s.id == snap.active_server_id).cloned()
+    } else {
+        snap.servers.first().cloned()
+    };
+    let cached = if let Some(ref srv) = active {
+        let cache = state.route_cache.read().await;
+        cache.get(&srv.id).cloned()
+    } else {
+        None
+    };
+
+    let active_route = cached
+        .as_ref()
+        .map(|c| c.route_name.clone())
+        .or_else(|| active.as_ref().and_then(|s| s.active_route.clone()))
+        .unwrap_or_else(|| "primary".to_string());
+    let active_base_url = cached
+        .as_ref()
+        .map(|c| c.base_url.clone())
+        .or_else(|| active.as_ref().and_then(|s| s.active_base_url.clone()))
+        .or_else(|| active.as_ref().map(|s| s.primary_base_url.clone()))
+        .unwrap_or_default();
+
+    Json(json!({
+        "ok": true,
+        "proxy_port": state.proxy_port,
+        "active_server_id": active.as_ref().map(|s| s.id.clone()),
+        "active_route": active_route,
+        "active_base_url": active_base_url,
+        "primary_base_url": active.as_ref().map(|s| s.primary_base_url.clone()),
+        "secondary_base_url": active.as_ref().map(|s| s.secondary_base_url.clone()),
+        "remote_base_url": active.as_ref().map(|s| s.remote_base_url.clone()),
+        "auto_failover": active.as_ref().map(|s| s.auto_failover).unwrap_or(true),
+        "route_preference": active.as_ref().map(|s| s.route_preference.clone()).unwrap_or_else(|| "auto".to_string()),
+        "login_mode": snap.login_mode,
+    }))
+}
+
+async fn forward_to_active_server(
+    State(state): State<BackendProxyState>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    req: Request<Body>,
+) -> Response {
+    let mut active_opt = state.get_active_profile().await;
+    if active_opt.is_none() {
+        let _ = state.refresh_profiles_from_core().await;
+        active_opt = state.get_active_profile().await;
+    }
+    let Some(active_profile) = active_opt else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "detail": "Belum ada server MyServer Backend yang dikonfigurasi."
+            })),
+        )
+            .into_response();
+    };
+
+    let (chosen_route, base_url) = resolve_proxy_route(&state, &active_profile).await;
+    if base_url.trim().is_empty() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "detail": "Rute URL MyServer Backend kosong. Periksa pengaturan LAN/WAN server."
+            })),
+        )
+            .into_response();
+    }
+
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let target_url = format!("{}{}", base_url.trim_end_matches('/'), path_and_query);
+    let reqwest_method = match reqwest::Method::from_bytes(method.as_str().as_bytes()) {
+        Ok(m) => m,
+        Err(_) => return (StatusCode::BAD_REQUEST, "Unsupported HTTP method").into_response(),
+    };
+
+    let is_idempotent = method == Method::GET || method == Method::HEAD;
+    let mut outgoing = build_outgoing_request(&state, reqwest_method.clone(), &target_url, &headers);
+    if !is_idempotent {
+        let req_stream = req.into_body().into_data_stream();
+        outgoing = outgoing.body(reqwest::Body::wrap_stream(req_stream));
+    }
+
+    let mut effective_route = chosen_route.clone();
+    let upstream = match outgoing.send().await {
+        Ok(r) => r,
+        Err(primary_err) => {
+            let can_failover = active_profile.auto_failover
+                && normalize_route_preference(Some(&active_profile.route_preference)) == "auto";
+            let alt_candidates: Vec<(&'static str, String)> = if can_failover {
+                active_profile
+                    .ordered_auto_routes()
+                    .into_iter()
+                    .filter(|(r, u)| *r != chosen_route.as_str() && u.as_str() != base_url.as_str())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            if is_idempotent && !alt_candidates.is_empty() {
+                let mut found_resp = None;
+                let mut last_err = primary_err.to_string();
+                for (alt_name, alt_base) in alt_candidates {
+                    let alt_url = format!("{}{}", alt_base.trim_end_matches('/'), path_and_query);
+                    let retry_req = build_outgoing_request(&state, reqwest_method.clone(), &alt_url, &headers);
+                    match retry_req.send().await {
+                        Ok(r) => {
+                            effective_route = alt_name.to_string();
+                            let resolution = BackendRouteResolution {
+                                server_id: active_profile.id.clone(),
+                                active_route: alt_name.to_string(),
+                                active_base_url: alt_base,
+                                primary_ok: alt_name == "primary",
+                                primary_latency_ms: None,
+                                secondary_ok: alt_name == "secondary",
+                                secondary_latency_ms: None,
+                                remote_ok: alt_name == "remote",
+                                remote_latency_ms: None,
+                                lan_fail_streak: if alt_name == "primary" { 0 } else { 2 },
+                                anti_flap_held: false,
+                            };
+                            state.apply_and_broadcast_route(&resolution).await;
+                            found_resp = Some(r);
+                            break;
+                        }
+                        Err(e2) => {
+                            last_err = e2.to_string();
+                        }
+                    }
+                }
+                match found_resp {
+                    Some(r) => r,
+                    None => {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(json!({
+                                "detail": format!("Tidak dapat menjangkau MyServer Backend ({}): {}", base_url, last_err)
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            } else {
+                if can_failover {
+                    spawn_route_refresh(&state, &active_profile);
+                }
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({
+                        "detail": format!("Tidak dapat menjangkau MyServer Backend ({}): {}", base_url, primary_err)
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut resp_builder = Response::builder().status(status);
+    for (name, value) in upstream.headers().iter() {
+        let lower = name.as_str().to_ascii_lowercase();
+        if lower == "transfer-encoding" || lower == "connection" {
+            continue;
+        }
+        if let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            resp_builder = resp_builder.header(hn, hv);
+        }
+    }
+    if let Ok(hv) = HeaderValue::from_str(&effective_route) {
+        resp_builder = resp_builder.header(HeaderName::from_static("x-myserver-active-route"), hv);
+    }
+    let body = Body::from_stream(upstream.bytes_stream());
+    resp_builder
+        .body(body)
+        .unwrap_or_else(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Proxy build error").into_response())
+}
+
+fn spawn_background_route_monitor(state: BackendProxyState) {
+    tokio::spawn(async move {
+        // Give Core Service a brief moment to boot on cold start.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(ROUTE_REFRESH_INTERVAL_SECS));
+        loop {
+            ticker.tick().await;
+            if let Err(err) = state.resolve_active_route(false).await {
+                crate::trace_log(&format!("backend route monitor tick: {}", err));
+            }
+        }
+    });
+}
+
+/// Starts the local loopback proxy on `127.0.0.1:0` and returns the managed state.
+pub async fn start_local_proxy(app_handle: AppHandle) -> Result<BackendProxyState, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("Failed to bind local Backend proxy: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("Failed to inspect local Backend proxy address: {}", e))?
+        .port();
+
+    let client = Client::builder()
+        .connect_timeout(Duration::from_millis(2200))
+        .pool_max_idle_per_host(8)
+        .tcp_nodelay(true)
+        .danger_accept_invalid_certs(true)
+        .build()
+        .map_err(|e| format!("Failed to create Backend proxy HTTP client: {}", e))?;
+
+    let state = BackendProxyState {
+        app_handle,
+        snapshot: Arc::new(RwLock::new(BackendProfilesSnapshot::default())),
+        route_cache: Arc::new(RwLock::new(HashMap::new())),
+        route_refresh_inflight: Arc::new(RwLock::new(HashSet::new())),
+        client,
+        proxy_port: port,
+    };
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::mirror_request())
+        .allow_credentials(true)
+        .allow_methods(AllowMethods::mirror_request())
+        .allow_headers(AllowHeaders::mirror_request())
+        .expose_headers([HeaderName::from_static("x-myserver-active-route")]);
+
+    let app = Router::new()
+        .route("/_desktop/health", get(proxy_health))
+        .fallback(forward_to_active_server)
+        .layer(DefaultBodyLimit::disable())
+        .layer(cors)
+        .with_state(state.clone());
+
+    let serve_handle = tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            log::error!("Local Backend proxy stopped: {}", e);
+        }
+    });
+    let _ = serve_handle;
+
+    spawn_background_route_monitor(state.clone());
+    Ok(state)
+}

@@ -187,7 +187,10 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
 
     def test_01_capabilities_allowlists_main_and_share_window(self):
         self.assertEqual(self.cap.get("identifier"), "default")
-        self.assertEqual(self.cap.get("windows"), ["main", "share-window", "transfer-window"])
+        self.assertEqual(
+            self.cap.get("windows"),
+            ["main", "share-window", "transfer-window", "backend-window"],
+        )
         self.assertEqual(self.cap.get("permissions"), ["core:default"])
 
     def test_02_lib_rs_delimiters_and_syntax_sanity(self):
@@ -338,7 +341,7 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertIn("--quick-share", tests_src)
         self.assertIn('Z:\\"', tests_src)
 
-    def test_09_cargo_toml_adds_zero_new_crates(self):
+    def test_09_cargo_toml_declares_expected_proxy_and_shell_crates(self):
         deps_section = self.cargo_toml.split("[dependencies]", 1)[1]
         dep_names = sorted(
             line.split("=", 1)[0].strip()
@@ -348,14 +351,89 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertEqual(
             dep_names,
             [
+                "axum",
                 "log",
+                "reqwest",
                 "serde",
                 "serde_json",
                 "tauri",
                 "tauri-plugin-log",
                 "tauri-plugin-single-instance",
+                "tokio",
+                "tower-http",
+                "url",
             ],
         )
+
+    def test_10_backend_window_proxy_and_routes_contract(self):
+        routes_path = os.path.join(REPO_ROOT, "src-tauri", "src", "backend_routes.rs")
+        proxy_path = os.path.join(REPO_ROOT, "src-tauri", "src", "backend_proxy.rs")
+        tauri_conf_path = os.path.join(REPO_ROOT, "src-tauri", "tauri.conf.json")
+        self.assertTrue(os.path.isfile(routes_path))
+        self.assertTrue(os.path.isfile(proxy_path))
+
+        with open(routes_path, "r", encoding="utf-8") as fh:
+            routes_src = fh.read()
+        with open(proxy_path, "r", encoding="utf-8") as fh:
+            proxy_src = fh.read()
+        with open(tauri_conf_path, "r", encoding="utf-8") as fh:
+            tauri_conf = json.loads(fh.read())
+
+        ok_r, msg_r = _check_rust_delimiters(routes_src)
+        ok_p, msg_p = _check_rust_delimiters(proxy_src)
+        self.assertTrue(ok_r, f"backend_routes.rs unbalanced: {msg_r}")
+        self.assertTrue(ok_p, f"backend_proxy.rs unbalanced: {msg_p}")
+
+        # Rust 2024 reserved keyword safety: no bare `gen` identifiers.
+        self.assertIsNone(re.search(r"\blet\s+(?:mut\s+)?gen\b|\bfn\s+gen\b", routes_src + "\n" + proxy_src))
+
+        # Global Tauri enabled for desktop-bridge.js parity with Android.
+        self.assertIs(tauri_conf.get("app", {}).get("withGlobalTauri"), True)
+
+        # Locked route timeouts & 2-strike anti-flap constants.
+        self.assertIn("PROBE_LAN_TIMEOUT_MS: u64 = 1800;", routes_src)
+        self.assertIn("PROBE_WAN_TIMEOUT_MS: u64 = 4000;", routes_src)
+        self.assertIn("PROBE_REMOTE_TIMEOUT_MS: u64 = 2500;", routes_src)
+        self.assertIn("LAN_FAIL_THRESHOLD: u32 = 2;", routes_src)
+        self.assertIn("ROUTE_REFRESH_INTERVAL_SECS: u64 = 30;", routes_src)
+
+        # Proxy streaming, CORS header exposure, route monitor, and Core sync hooks.
+        self.assertIn("DefaultBodyLimit::disable()", proxy_src)
+        self.assertIn("x-myserver-active-route", proxy_src)
+        self.assertIn("myserver:backend-route-changed", proxy_src)
+        self.assertIn('call_core_api_json("backend/profiles"', proxy_src)
+        self.assertIn('call_core_api_json("backend/route_state"', proxy_src)
+        self.assertIn("/_desktop/health", proxy_src)
+        self.assertIn("spawn_background_route_monitor", proxy_src)
+
+        # Native backend-window, keep-alive hide(), WebView2 anti-suspend, bounds persistence, and IPC commands.
+        self.assertIn("--disable-background-media-suspend", self.lib_rs)
+        self.assertIn('WebviewUrl::App("backend/index.html".into())', self.lib_rs)
+        self.assertIn(".decorations(true)", self.lib_rs)
+        self.assertIn(".resizable(true)", self.lib_rs)
+        self.assertIn("backend_window_bounds.json", self.lib_rs)
+        self.assertIn(".manage(BackendWindowBoundsState::default())", self.lib_rs)
+        self.assertIn('if window.label() == "backend-window"', self.lib_rs)
+        close_guard = _extract_block(self.lib_rs, 'if window.label() == "backend-window"')
+        self.assertIn("api.prevent_close()", close_guard)
+        self.assertIn("window.hide()", close_guard)
+        self.assertNotIn("myserver:reset-home", close_guard)
+
+        handler_match = re.search(
+            r"tauri::generate_handler!\[(.*?)\]", self.lib_rs, re.DOTALL
+        )
+        self.assertIsNotNone(handler_match)
+        handler_body = handler_match.group(1)
+        for cmd in (
+            "open_backend_window",
+            "hide_backend_window",
+            "get_backend_bootstrap",
+            "sync_backend_profiles",
+            "resolve_active_backend_route",
+            "set_backend_route_preference",
+            "update_backend_route_config",
+        ):
+            self.assertIn(cmd, handler_body)
 
 
 if __name__ == "__main__":

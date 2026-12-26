@@ -1,3 +1,5 @@
+mod backend_proxy;
+mod backend_routes;
 mod explorer_hook;
 mod wizard_state;
 
@@ -1157,6 +1159,298 @@ fn get_transfer_window_state(app: AppHandle) -> Option<serde_json::Value> {
     guard.clone()
 }
 
+pub(crate) async fn call_core_api_json(
+    endpoint: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    call_core_api(endpoint.to_string(), payload).await
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BackendWindowBounds {
+    pub width: f64,
+    pub height: f64,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+impl Default for BackendWindowBounds {
+    fn default() -> Self {
+        Self {
+            width: 1280.0,
+            height: 820.0,
+            x: None,
+            y: None,
+            maximized: false,
+        }
+    }
+}
+
+pub struct BackendWindowBoundsState(std::sync::Mutex<BackendWindowBounds>);
+
+impl Default for BackendWindowBoundsState {
+    fn default() -> Self {
+        Self(std::sync::Mutex::new(load_backend_window_bounds()))
+    }
+}
+
+fn backend_window_bounds_path() -> Option<std::path::PathBuf> {
+    if let Ok(custom_dir) = std::env::var("MYSERVER_DATA_DIR") {
+        let trimmed = custom_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(std::path::PathBuf::from(trimmed).join("backend_window_bounds.json"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|p| std::path::PathBuf::from(p).join("MyServer").join("backend_window_bounds.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            return Some(
+                std::path::PathBuf::from(local_appdata)
+                    .join("MyServer")
+                    .join("backend_window_bounds.json"),
+            );
+        }
+        std::env::var("HOME").ok().map(|h| {
+            std::path::PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("MyServer")
+                .join("backend_window_bounds.json")
+        })
+    }
+}
+
+fn clamp_backend_bounds(mut b: BackendWindowBounds) -> BackendWindowBounds {
+    b.width = if b.width.is_finite() { b.width.clamp(640.0, 3840.0) } else { 1280.0 };
+    b.height = if b.height.is_finite() { b.height.clamp(480.0, 2160.0) } else { 820.0 };
+    b.x = b.x.filter(|v| v.is_finite() && *v >= -3200.0 && *v <= 16000.0);
+    b.y = b.y.filter(|v| v.is_finite() && *v >= -3200.0 && *v <= 16000.0);
+    if b.x.is_none() || b.y.is_none() {
+        b.x = None;
+        b.y = None;
+    }
+    b
+}
+
+fn load_backend_window_bounds() -> BackendWindowBounds {
+    let Some(path) = backend_window_bounds_path() else {
+        return BackendWindowBounds::default();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<BackendWindowBounds>(&s).ok())
+        .map(clamp_backend_bounds)
+        .unwrap_or_default()
+}
+
+fn persist_backend_window_bounds(bounds: &BackendWindowBounds) {
+    let Some(path) = backend_window_bounds_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(bounds) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn snapshot_backend_window_bounds(window: &WebviewWindow, persist: bool) {
+    if window.is_minimized().unwrap_or(false) {
+        if persist {
+            let state = window.app_handle().state::<BackendWindowBoundsState>();
+            let cur = state.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            persist_backend_window_bounds(&cur);
+        }
+        return;
+    }
+    let maximized = window.is_maximized().unwrap_or(false);
+    let scale = window.scale_factor().unwrap_or(1.0);
+    let updated = {
+        let state = window.app_handle().state::<BackendWindowBoundsState>();
+        let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.maximized = maximized;
+        if !maximized {
+            if let Ok(size) = window.inner_size() {
+                let logical = size.to_logical::<f64>(scale);
+                if logical.width >= 640.0 && logical.height >= 480.0 {
+                    guard.width = logical.width;
+                    guard.height = logical.height;
+                }
+            }
+            if let Ok(pos) = window.outer_position() {
+                let logical = pos.to_logical::<f64>(scale);
+                guard.x = Some(logical.x);
+                guard.y = Some(logical.y);
+            }
+        }
+        *guard = clamp_backend_bounds(guard.clone());
+        guard.clone()
+    };
+    if persist {
+        persist_backend_window_bounds(&updated);
+    }
+}
+
+fn open_or_focus_backend_window(app: &AppHandle, show_window: bool) -> Result<(), String> {
+    if let Some(wv) = app.get_webview_window("backend-window") {
+        if show_window {
+            let _ = wv.unminimize();
+            let _ = wv.show();
+            let _ = wv.set_focus();
+        }
+        return Ok(());
+    }
+
+    let bounds = {
+        let state = app.state::<BackendWindowBoundsState>();
+        let guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        clamp_backend_bounds(guard.clone())
+    };
+
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        "backend-window",
+        WebviewUrl::App("backend/index.html".into()),
+    )
+    .title("MyServer Backend")
+    .inner_size(bounds.width, bounds.height)
+    .min_inner_size(640.0, 480.0)
+    .resizable(true)
+    .decorations(true)
+    .transparent(false)
+    .always_on_top(false)
+    .visible(show_window)
+    .maximized(bounds.maximized);
+
+    if let (Some(x), Some(y)) = (bounds.x, bounds.y) {
+        builder = builder.position(x, y);
+    } else {
+        builder = builder.center();
+    }
+
+    let win = builder
+        .build()
+        .map_err(|e| format!("Gagal membuka backend-window: {}", e))?;
+    set_window_taskbar_icon(&win);
+    if show_window {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn open_backend_window(app: AppHandle) -> Result<(), String> {
+    let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+    let _ = proxy.refresh_profiles_from_core().await;
+    open_or_focus_backend_window(&app, true)
+}
+
+#[tauri::command]
+fn hide_backend_window(app: AppHandle) -> Result<(), String> {
+    if let Some(wv) = app.get_webview_window("backend-window") {
+        snapshot_backend_window_bounds(&wv, true);
+        let _ = wv.hide();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_backend_bootstrap(app: AppHandle) -> Result<serde_json::Value, String> {
+    let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+    let snap = match proxy.refresh_profiles_from_core().await {
+        Ok(s) => s,
+        Err(_) => proxy.snapshot.read().await.clone(),
+    };
+    Ok(serde_json::json!({
+        "proxy_base_url": proxy.proxy_base_url(),
+        "platform": "desktop",
+        "active_server_id": snap.active_server_id,
+        "login_mode": snap.login_mode,
+        "preload_on_startup": snap.preload_on_startup,
+        "language": snap.language,
+        "theme": snap.theme,
+        "device_id": snap.device_id,
+        "device_name": snap.device_name,
+        "servers": snap.servers,
+    }))
+}
+
+#[tauri::command]
+async fn sync_backend_profiles(
+    app: AppHandle,
+) -> Result<backend_routes::BackendProfilesSnapshot, String> {
+    let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+    proxy.refresh_profiles_from_core().await
+}
+
+#[tauri::command]
+async fn resolve_active_backend_route(
+    app: AppHandle,
+    force_leave_lan: Option<bool>,
+) -> Result<backend_routes::BackendRouteResolution, String> {
+    let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+    proxy
+        .resolve_active_route(force_leave_lan.unwrap_or(false))
+        .await
+}
+
+#[tauri::command]
+async fn set_backend_route_preference(
+    app: AppHandle,
+    server_id: String,
+    route_preference: String,
+) -> Result<backend_routes::BackendProfilesSnapshot, String> {
+    let norm = backend_routes::normalize_route_preference(Some(&route_preference));
+    let _ = call_core_api_json(
+        "backend/config",
+        serde_json::json!({
+            "server_id": server_id,
+            "backend_route_preference": norm,
+            "backend_auto_failover": norm == "auto",
+        }),
+    )
+    .await?;
+    let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+    let _ = proxy.refresh_profiles_from_core().await?;
+    let _ = proxy.resolve_active_route(true).await;
+    let snap = proxy.snapshot.read().await.clone();
+    Ok(snap)
+}
+
+#[tauri::command]
+async fn update_backend_route_config(
+    app: AppHandle,
+    payload: serde_json::Value,
+) -> Result<backend_routes::BackendProfilesSnapshot, String> {
+    let res = call_core_api_json("backend/config", payload).await?;
+    if res.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        return Err(res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Gagal memperbarui konfigurasi rute Backend.")
+            .to_string());
+    }
+    let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+    let _ = proxy.refresh_profiles_from_core().await?;
+    let _ = proxy.resolve_active_route(true).await;
+    let snap = proxy.snapshot.read().await.clone();
+    Ok(snap)
+}
+
 #[tauri::command]
 fn set_explorer_hotkey_enabled(enabled: bool) -> Result<bool, String> {
     explorer_hook::set_explorer_hotkey_enabled(enabled);
@@ -1170,7 +1464,7 @@ pub fn run() {
         unsafe {
             std::env::set_var(
                 "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-                "--disable-background-timer-throttling --disable-renderer-backgrounding",
+                "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-background-media-suspend",
             );
         }
     }
@@ -1183,6 +1477,7 @@ pub fn run() {
         .manage(wizard_state::WizardWindowState::default())
         .manage(ShareWindowState::default())
         .manage(TransferWindowState::default())
+        .manage(BackendWindowBoundsState::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             trace_log("single_instance callback triggered!");
             if let Some(action) = parse_share_cli_action(&args) {
@@ -1359,6 +1654,12 @@ pub fn run() {
                 }
             }
 
+            let proxy_state = tauri::async_runtime::block_on(
+                backend_proxy::start_local_proxy(app.handle().clone()),
+            )
+            .expect("Failed to start local MyServer Backend proxy");
+            app.manage(proxy_state.clone());
+
             if let Some(action) = cli_explorer_action {
                 if !open_wizard {
                     let app_handle = app.handle().clone();
@@ -1366,6 +1667,22 @@ pub fn run() {
                         app_handle, action, true,
                     ));
                 }
+            }
+
+            let preload_backend = cfg_opt
+                .as_ref()
+                .and_then(|val| val.get("backend_preload_on_startup"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if preload_backend && !open_wizard {
+                let app_handle = app.handle().clone();
+                let proxy_clone = proxy_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    if wait_for_core_service_ready(15000).await {
+                        let _ = proxy_clone.refresh_profiles_from_core().await;
+                        let _ = open_or_focus_backend_window(&app_handle, false);
+                    }
+                });
             }
 
             trace_log("setup hook finished successfully");
@@ -1387,6 +1704,17 @@ pub fn run() {
                     *guard = None;
                     return;
                 }
+                if window.label() == "backend-window" {
+                    trace_log("backend-window CloseRequested -> hiding (keep-alive)");
+                    if let Some(wv) = window.app_handle().get_webview_window("backend-window") {
+                        snapshot_backend_window_bounds(&wv, true);
+                    }
+                    if !ALLOW_EXIT.load(Ordering::SeqCst) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    return;
+                }
                 trace_log("window CloseRequested -> hiding");
                 if !ALLOW_EXIT.load(Ordering::SeqCst) {
                     api.prevent_close();
@@ -1401,6 +1729,13 @@ pub fn run() {
                     }
                 }
                 let _ = window.hide();
+            }
+            tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
+                if window.label() == "backend-window" {
+                    if let Some(wv) = window.app_handle().get_webview_window("backend-window") {
+                        snapshot_backend_window_bounds(&wv, false);
+                    }
+                }
             }
             tauri::WindowEvent::DragDrop(drop_event) => {
                 if window.label() != "main" {
@@ -1462,17 +1797,26 @@ pub fn run() {
             open_transfer_window,
             close_transfer_window,
             get_transfer_window_state,
+            open_backend_window,
+            hide_backend_window,
+            get_backend_bootstrap,
+            sync_backend_profiles,
+            resolve_active_backend_route,
+            set_backend_route_preference,
+            update_backend_route_config,
             set_explorer_hotkey_enabled
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
 
     trace_log("builder.build() returned, calling app.run()");
-    app.run(|_app_handle, event| {
+    app.run(|app_handle, event| {
         if let tauri::RunEvent::ExitRequested { api, .. } = event {
             trace_log("RunEvent::ExitRequested");
             if !ALLOW_EXIT.load(Ordering::SeqCst) {
                 api.prevent_exit();
+            } else if let Some(wv) = app_handle.get_webview_window("backend-window") {
+                snapshot_backend_window_bounds(&wv, true);
             }
         }
     });

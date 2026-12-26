@@ -191,6 +191,8 @@ export interface Settings {
   autoOpenMiniTray?: boolean
   fileManagerClickTarget?: "explorer" | "zimaos" | "backend"
   dashboardClickTarget?: "zimaos" | "backend"
+  backendLoginMode?: "follow_file_manager" | "independent"
+  backendPreloadOnStartup?: boolean
   language?: "en" | "id"
   dpapiActive?: boolean
   theme?: "dark" | "light"

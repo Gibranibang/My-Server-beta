@@ -26,7 +26,7 @@ import {
   Zap,
 } from "lucide-react"
 import { FooterStatus, TrayChip } from "../FlyoutShell"
-import { getCompanionApi } from "../api"
+import { getCompanionApi, type BackendRouteProfile } from "../api"
 import { errorText, useCompanion, useNotice } from "../store"
 import { Button, Card, Chip, IconBadge, Mono, SectionLabel, StatusDot, cx } from "../ui"
 import type { ServerDetails, ServerRoute } from "../types"
@@ -55,8 +55,40 @@ export default function ServerView({ go }: ViewProps) {
   const [copiedSsh, setCopiedSsh] = useState(false)
   const [backendLoading, setBackendLoading] = useState(false)
   const [backendAction, setBackendAction] = useState<"install" | "update" | null>(null)
+  const [backendProfile, setBackendProfile] = useState<BackendRouteProfile | null>(null)
+  const [backendRouteEditorOpen, setBackendRouteEditorOpen] = useState(false)
+  const [beLanInput, setBeLanInput] = useState("")
+  const [beWanInput, setBeWanInput] = useState("")
+  const [bePrefInput, setBePrefInput] = useState<"auto" | "primary" | "secondary" | "remote">("auto")
+  const [beSaving, setBeSaving] = useState(false)
+  const [beChecking, setBeChecking] = useState(false)
   const [routeMenuOpenId, setRouteMenuOpenId] = useState<string | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
+
+  const syncBackendProfile = (targetServerId?: string) => {
+    if (!api.getBackendProfiles) return
+    api
+      .getBackendProfiles()
+      .then((snap) => {
+        if (!snap || !Array.isArray(snap.servers)) return
+        const sid = targetServerId || snap.active_server_id || ""
+        const found =
+          snap.servers.find((s) => s.id === sid) ||
+          snap.servers.find((s) => s.id === snap.active_server_id) ||
+          snap.servers[0] ||
+          null
+        setBackendProfile(found)
+        if (found) {
+          setBeLanInput(found.backend_lan_url || "")
+          setBeWanInput(found.backend_wan_url || "")
+          const pref = String(found.route_preference || "auto").toLowerCase()
+          setBePrefInput(
+            pref === "primary" || pref === "secondary" || pref === "remote" ? pref : "auto",
+          )
+        }
+      })
+      .catch(() => {})
+  }
 
   const loadDetails = () => {
     api
@@ -64,6 +96,7 @@ export default function ServerView({ go }: ViewProps) {
       .then((data) => {
         setDetails(data)
         const activeSid = data?.serverId || (data as any)?.id || ""
+        syncBackendProfile(activeSid || undefined)
         if (api.getBackendStatus) {
           api
             .getBackendStatus(activeSid || undefined)
@@ -90,8 +123,28 @@ export default function ServerView({ go }: ViewProps) {
 
   useEffect(() => {
     loadDetails()
+    const handleBackendRouteChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<any>)?.detail
+      if (!detail || !detail.server_id) return
+      setBackendProfile((prev) => {
+        if (!prev || prev.id !== detail.server_id) return prev
+        return {
+          ...prev,
+          active_route: detail.active_route || prev.active_route,
+          active_base_url: detail.active_base_url || prev.active_base_url,
+          last_latency_ms:
+            detail.latency_ms !== undefined && detail.latency_ms !== null
+              ? detail.latency_ms
+              : prev.last_latency_ms,
+        }
+      })
+    }
     window.addEventListener("myserver:refresh", loadDetails)
-    return () => window.removeEventListener("myserver:refresh", loadDetails)
+    window.addEventListener("myserver:backend-route-changed", handleBackendRouteChanged)
+    return () => {
+      window.removeEventListener("myserver:refresh", loadDetails)
+      window.removeEventListener("myserver:backend-route-changed", handleBackendRouteChanged)
+    }
   }, [])
 
   // Auto-close inline route menu when clicking outside
@@ -757,6 +810,158 @@ export default function ServerView({ go }: ViewProps) {
                 )}
               </button>
             )}
+
+            {/* Native Backend LAN / WAN / P2P Auto-Route Status & Editor */}
+            {backendProfile && (() => {
+              const bRouteKey = String(backendProfile.active_route || "primary").toLowerCase()
+              const bRouteLabel =
+                bRouteKey === "secondary" ? "WAN" : bRouteKey === "remote" ? "P2P" : "LAN"
+              const bRouteUrl =
+                backendProfile.active_base_url ||
+                backendProfile.primary_base_url ||
+                backendProfile.secondary_base_url ||
+                backendProfile.remote_base_url ||
+                ""
+              const bLat = backendProfile.last_latency_ms
+              return (
+                <div className="w-full pt-1.5 mt-0.5 border-t border-line/40 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2 px-0.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        data-testid="backend-route-badge"
+                        className={cx(
+                          "inline-flex items-center shrink-0 px-1.5 py-0.5 rounded-full font-bold text-[10px] tracking-wide border",
+                          bRouteKey === "secondary"
+                            ? "bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/30"
+                            : bRouteKey === "remote"
+                              ? "bg-amber-500/10 text-amber-600 dark:text-amber-400 border-amber-500/30"
+                              : "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/30",
+                        )}
+                      >
+                        {bRouteLabel}
+                      </span>
+                      <span className="text-[10px] text-ink-subtle truncate" title={bRouteUrl}>
+                        {bRouteUrl ? bRouteUrl.replace(/^https?:\/\//i, "") : t("backend_route_unset", "Belum diatur")}
+                        {bLat != null ? ` · ${bLat}ms` : ""}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="backend-route-toggle"
+                      onClick={() => setBackendRouteEditorOpen((v) => !v)}
+                      className="shrink-0 text-[10px] font-semibold text-brand hover:underline cursor-pointer"
+                    >
+                      {backendRouteEditorOpen
+                        ? t("close_btn", "Tutup")
+                        : t("backend_route_edit_btn", "Rute Backend")}
+                    </button>
+                  </div>
+
+                  {backendRouteEditorOpen && (
+                    <div className="flex flex-col gap-1.5 rounded-tile border border-line bg-surface p-2">
+                      <label className="flex flex-col gap-0.5">
+                        <span className="text-[10px] font-semibold text-ink-subtle">
+                          {t("backend_lan_url_label", "Backend LAN URL (opsional)")}
+                        </span>
+                        <input
+                          type="text"
+                          value={beLanInput}
+                          onChange={(e) => setBeLanInput(e.target.value)}
+                          placeholder={backendProfile.derived_lan_url || "http://192.168.x.x:8080"}
+                          className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-nano text-ink"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5">
+                        <span className="text-[10px] font-semibold text-ink-subtle">
+                          {t("backend_wan_url_label", "Backend WAN URL (HTTPS / port kustom)")}
+                        </span>
+                        <input
+                          type="text"
+                          value={beWanInput}
+                          onChange={(e) => setBeWanInput(e.target.value)}
+                          placeholder="https://nas.example.com"
+                          className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-nano text-ink"
+                        />
+                      </label>
+                      <label className="flex flex-col gap-0.5">
+                        <span className="text-[10px] font-semibold text-ink-subtle">
+                          {t("backend_route_pref_label", "Preferensi Rute")}
+                        </span>
+                        <select
+                          value={bePrefInput}
+                          onChange={(e) =>
+                            setBePrefInput(e.target.value as "auto" | "primary" | "secondary" | "remote")
+                          }
+                          className="w-full rounded-control border border-line bg-surface-sunken px-2 py-1 text-nano text-ink"
+                        >
+                          <option value="auto">{t("backend_route_auto", "Auto (LAN → WAN → P2P)")}</option>
+                          <option value="primary">{t("backend_route_lan", "LAN saja")}</option>
+                          <option value="secondary">{t("backend_route_wan", "WAN HTTPS saja")}</option>
+                          <option value="remote">{t("backend_route_p2p", "P2P (EasyTier / ZeroTier)")}</option>
+                        </select>
+                      </label>
+                      <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                        <button
+                          type="button"
+                          disabled={beChecking}
+                          onClick={async () => {
+                            if (!api.resolveActiveBackendRoute) return
+                            setBeChecking(true)
+                            try {
+                              const res = await api.resolveActiveBackendRoute(false)
+                              if (res && res.active_base_url) {
+                                const lbl =
+                                  res.active_route === "secondary"
+                                    ? "WAN"
+                                    : res.active_route === "remote"
+                                      ? "P2P"
+                                      : "LAN"
+                                notify(`${lbl}: ${res.active_base_url}`, "info")
+                                syncBackendProfile(backendProfile.id)
+                              } else {
+                                notify(t("backend_route_unreachable", "Rute Backend tidak terjangkau."), "danger")
+                              }
+                            } finally {
+                              setBeChecking(false)
+                            }
+                          }}
+                          className="rounded-control border border-line bg-surface-sunken px-2 py-1 text-[10px] font-semibold text-ink hover:bg-line cursor-pointer disabled:opacity-50"
+                        >
+                          {beChecking ? t("checking_label", "Mengecek...") : t("backend_route_check_btn", "Cek Rute")}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={beSaving}
+                          onClick={async () => {
+                            if (!api.updateBackendRouteConfig) return
+                            setBeSaving(true)
+                            try {
+                              await api.updateBackendRouteConfig({
+                                server_id: backendProfile.id,
+                                backend_lan_url: beLanInput.trim(),
+                                backend_wan_url: beWanInput.trim(),
+                                backend_route_preference: bePrefInput,
+                                backend_auto_failover: bePrefInput === "auto",
+                              })
+                              syncBackendProfile(backendProfile.id)
+                              setBackendRouteEditorOpen(false)
+                              notify(t("backend_route_saved", "Rute Backend disimpan."), "success")
+                            } catch (err) {
+                              notify(errorText(err), "danger")
+                            } finally {
+                              setBeSaving(false)
+                            }
+                          }}
+                          className="rounded-control bg-brand px-2.5 py-1 text-[10px] font-semibold text-brand-ink cursor-pointer disabled:opacity-50"
+                        >
+                          {beSaving ? t("saving_label", "Menyimpan...") : t("save_btn", "Simpan")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )
+            })()}
           </div>
         </Card>
 

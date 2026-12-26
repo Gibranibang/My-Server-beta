@@ -667,7 +667,7 @@ export default function FilesView() {
                     const res = await api.openBackendFileManager?.()
                     if (res && res.success === true) {
                       notify(
-                        t("opening_backend_fm_notice", "Membuka Storage Explorer Backend..."),
+                        t("opening_backend_fm_notice", "Membuka Backend native..."),
                         "info",
                       )
                     } else {

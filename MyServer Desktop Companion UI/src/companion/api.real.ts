@@ -1298,27 +1298,73 @@ export function createRealApi(): CompanionApi {
     },
 
     async openBackendFileManager() {
-      try {
-        const res = await callCoreApi("open_backend_file_manager", {})
-        if (res && typeof res === "object") {
-          const ok = res.success !== undefined ? Boolean(res.success) : res.status === "ok"
-          return {
-            success: ok,
-            url: typeof res.url === "string" ? res.url : undefined,
-            error:
-              typeof res.error === "string"
-                ? res.error
-                : typeof res.message === "string"
-                  ? res.message
-                  : undefined,
-          }
+      const invoke = getTauriInvoke()
+      if (invoke) {
+        try {
+          await invoke("open_backend_window")
+          return { success: true, url: "tauri://backend-window" }
+        } catch (err) {
+          const errMsg = extractErrorMessage(err, "Gagal membuka jendela Backend native.")
+          console.error("[RealApi] open_backend_window error:", errMsg)
+          return { success: false, error: errMsg }
         }
-        return { success: false, error: "Respons Core API tidak valid." }
-      } catch (err) {
-        const errMsg = extractErrorMessage(err, "Operasi gagal")
-        console.error("[RealApi] Open Backend File Manager error:", errMsg)
-        return { success: false, error: errMsg }
       }
+      return {
+        success: false,
+        error: "Jendela Backend native hanya tersedia di aplikasi Desktop Tauri.",
+      }
+    },
+
+    async getBackendProfiles() {
+      const invoke = getTauriInvoke()
+      if (invoke) {
+        try {
+          const res = await invoke("sync_backend_profiles")
+          if (res && typeof res === "object") return res as any
+        } catch (err) {
+          console.warn("[RealApi] sync_backend_profiles error:", err)
+        }
+      }
+      try {
+        const res = await callCoreApi("backend/profiles", {})
+        if (res && typeof res === "object") return res as any
+      } catch (err) {
+        console.warn("[RealApi] backend/profiles error:", err)
+      }
+      return null
+    },
+
+    async resolveActiveBackendRoute(forceLeaveLan?: boolean) {
+      const invoke = getTauriInvoke()
+      if (invoke) {
+        try {
+          const res = await invoke("resolve_active_backend_route", {
+            forceLeaveLan: Boolean(forceLeaveLan),
+          })
+          if (res && typeof res === "object") return res as any
+        } catch (err) {
+          console.warn("[RealApi] resolve_active_backend_route error:", err)
+        }
+      }
+      return null
+    },
+
+    async updateBackendRouteConfig(payload: Record<string, unknown>) {
+      const invoke = getTauriInvoke()
+      if (invoke) {
+        try {
+          const res = await invoke("update_backend_route_config", { payload })
+          if (res && typeof res === "object") return res as any
+        } catch (err) {
+          const errMsg = extractErrorMessage(err, "Gagal memperbarui rute Backend.")
+          throw new Error(errMsg)
+        }
+      }
+      const res = await callCoreApi("backend/config", payload)
+      if (res && typeof res === "object" && (res as any).success === false) {
+        throw new Error(String((res as any).error || "Gagal memperbarui rute Backend."))
+      }
+      return (res && typeof res === "object" ? res : null) as any
     },
 
     async getFileManagerSource(): Promise<FileManagerSourceStatus> {

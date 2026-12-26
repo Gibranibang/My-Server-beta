@@ -78,6 +78,54 @@ export interface UpdateDownloadStatus {
   installerLaunched?: boolean
 }
 
+export interface BackendRouteProfile {
+  id: string
+  name: string
+  backend_lan_url?: string
+  backend_wan_url?: string
+  derived_lan_url?: string
+  primary_base_url?: string
+  secondary_base_url?: string
+  remote_base_url?: string
+  route_preference?: "auto" | "primary" | "secondary" | "remote" | string
+  auto_failover?: boolean
+  active_route?: "primary" | "secondary" | "remote" | string | null
+  active_base_url?: string | null
+  last_latency_ms?: number | null
+}
+
+export interface BackendProfilesSnapshot {
+  success?: boolean
+  active_server_id: string
+  login_mode: "follow_file_manager" | "independent"
+  preload_on_startup: boolean
+  servers: BackendRouteProfile[]
+}
+
+export interface BackendRouteResolution {
+  server_id: string
+  active_route: "primary" | "secondary" | "remote" | string
+  active_base_url: string
+  primary_ok: boolean
+  primary_latency_ms?: number | null
+  secondary_ok: boolean
+  secondary_latency_ms?: number | null
+  remote_ok: boolean
+  remote_latency_ms?: number | null
+  lan_fail_streak?: number
+  anti_flap_held?: boolean
+}
+
+export interface BackendRouteConfigPayload {
+  server_id?: string
+  backend_lan_url?: string
+  backend_wan_url?: string
+  backend_route_preference?: "auto" | "primary" | "secondary" | "remote"
+  backend_auto_failover?: boolean
+  backend_login_mode?: "follow_file_manager" | "independent"
+  backend_preload_on_startup?: boolean
+}
+
 export interface CompanionApi {
 
   /** Push live metrics (about every 1-2 s). Return an unsubscribe function. */
@@ -233,6 +281,12 @@ export interface CompanionApi {
   openZimaFileManager(): Promise<void>
 
   openBackendFileManager?(): Promise<{ success: boolean; url?: string; error?: string } | void>
+
+  getBackendProfiles?(): Promise<BackendProfilesSnapshot | null>
+
+  resolveActiveBackendRoute?(forceLeaveLan?: boolean): Promise<BackendRouteResolution | null>
+
+  updateBackendRouteConfig?(payload: BackendRouteConfigPayload): Promise<BackendProfilesSnapshot | null>
 
   getFileManagerSource?(): Promise<FileManagerSourceStatus>
 
@@ -688,7 +742,11 @@ export const DEFAULT_SETTINGS: Settings = {
 
   fileManagerClickTarget: "explorer",
 
-  dashboardClickTarget: "zimaos",
+  dashboardClickTarget: "backend",
+
+  backendLoginMode: "follow_file_manager",
+
+  backendPreloadOnStartup: false,
 
   language: "id",
 
@@ -1254,7 +1312,71 @@ export function createMockApi(): CompanionApi {
     async openZimaFileManager() {},
 
     async openBackendFileManager() {
-      return { success: true, url: "http://127.0.0.1:8080/" }
+      return { success: true, url: "tauri://backend-window" }
+    },
+
+    async getBackendProfiles(): Promise<BackendProfilesSnapshot> {
+      return {
+        success: true,
+        active_server_id: "srv_1",
+        login_mode: "follow_file_manager",
+        preload_on_startup: false,
+        servers: [
+          {
+            id: "srv_1",
+            name: "Server Utama",
+            backend_lan_url: "",
+            backend_wan_url: "",
+            derived_lan_url: "http://zimaos.local:8080",
+            primary_base_url: "http://zimaos.local:8080",
+            secondary_base_url: "",
+            remote_base_url: "",
+            route_preference: "auto",
+            auto_failover: true,
+            active_route: "primary",
+            active_base_url: "http://zimaos.local:8080",
+            last_latency_ms: 8,
+          },
+        ],
+      }
+    },
+
+    async resolveActiveBackendRoute(): Promise<BackendRouteResolution> {
+      return {
+        server_id: "srv_1",
+        active_route: "primary",
+        active_base_url: "http://zimaos.local:8080",
+        primary_ok: true,
+        primary_latency_ms: 8,
+        secondary_ok: false,
+        remote_ok: false,
+      }
+    },
+
+    async updateBackendRouteConfig(payload: BackendRouteConfigPayload): Promise<BackendProfilesSnapshot> {
+      return {
+        success: true,
+        active_server_id: payload.server_id || "srv_1",
+        login_mode: payload.backend_login_mode || "follow_file_manager",
+        preload_on_startup: Boolean(payload.backend_preload_on_startup),
+        servers: [
+          {
+            id: payload.server_id || "srv_1",
+            name: "Server Utama",
+            backend_lan_url: payload.backend_lan_url || "",
+            backend_wan_url: payload.backend_wan_url || "",
+            derived_lan_url: "http://zimaos.local:8080",
+            primary_base_url: payload.backend_lan_url || "http://zimaos.local:8080",
+            secondary_base_url: payload.backend_wan_url || "",
+            remote_base_url: "",
+            route_preference: payload.backend_route_preference || "auto",
+            auto_failover: payload.backend_auto_failover ?? true,
+            active_route: "primary",
+            active_base_url: payload.backend_lan_url || "http://zimaos.local:8080",
+            last_latency_ms: 8,
+          },
+        ],
+      }
     },
 
     async getFileManagerSource() {

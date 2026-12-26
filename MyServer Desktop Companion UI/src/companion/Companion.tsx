@@ -474,7 +474,7 @@ export function CompanionFrame({
 
   let header
   if (view === "home") {
-    const isBackendDashboard = settings?.dashboardClickTarget === "backend"
+    const isBackendDashboard = (settings?.dashboardClickTarget ?? "backend") === "backend"
     header = (
       <FlyoutHeader
         leading={

@@ -964,7 +964,7 @@ export default function SettingsView() {
                   }}
                   className={cx(
                     "flex items-center justify-center gap-1.5 rounded-control px-2 py-1.5 text-nano font-medium transition cursor-pointer border min-w-0",
-                    (settings.dashboardClickTarget || "zimaos") === "zimaos"
+                    (settings.dashboardClickTarget || "backend") === "zimaos"
                       ? "bg-brand text-brand-ink border-transparent font-semibold shadow-xs"
                       : "bg-surface-sunken text-ink-subtle border-line hover:text-ink",
                   )}
@@ -981,7 +981,7 @@ export default function SettingsView() {
                   }}
                   className={cx(
                     "flex items-center justify-center gap-1.5 rounded-control px-2 py-1.5 text-nano font-medium transition cursor-pointer border min-w-0",
-                    settings.dashboardClickTarget === "backend"
+                    (settings.dashboardClickTarget || "backend") === "backend"
                       ? "bg-brand text-brand-ink border-transparent font-semibold shadow-xs"
                       : "bg-surface-sunken text-ink-subtle border-line hover:text-ink",
                   )}
@@ -990,6 +990,70 @@ export default function SettingsView() {
                   <span className="truncate">{t("dashboard_target_backend", "Backend Dashboard")}</span>
                 </button>
               </div>
+            </div>
+
+            {/* Native Backend Login Mode & Startup Pre-load */}
+            <div className="flex flex-col gap-1.5 rounded-tile border border-line bg-surface p-2.5">
+              <span className="text-micro font-semibold text-ink">
+                {t("backend_login_mode_title", "Backend Native Login Mode")}
+              </span>
+              <span className="text-nano text-ink-subtle">
+                {t("backend_login_mode_sub", "Follow the File Manager Backend session or use independent multi-account login")}
+              </span>
+              <div className="grid grid-cols-2 gap-1.5 pt-1">
+                <button
+                  type="button"
+                  data-testid="backend-login-follow-fm"
+                  onClick={() => {
+                    void setSetting("backendLoginMode", "follow_file_manager")
+                    void api.getBackendProfiles?.()
+                    notify(t("backend_login_mode_fm_notice", "Backend window follows File Manager login"), "success")
+                  }}
+                  className={cx(
+                    "flex items-center justify-center gap-1 rounded-control px-2 py-1.5 text-nano font-medium transition cursor-pointer border min-w-0",
+                    (settings.backendLoginMode || "follow_file_manager") === "follow_file_manager"
+                      ? "bg-brand text-brand-ink border-transparent font-semibold shadow-xs"
+                      : "bg-surface-sunken text-ink-subtle border-line hover:text-ink",
+                  )}
+                >
+                  <Lock className="size-3 shrink-0" />
+                  <span className="truncate">{t("backend_login_mode_fm", "Follow File Manager")}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="backend-login-independent"
+                  onClick={() => {
+                    void setSetting("backendLoginMode", "independent")
+                    void api.getBackendProfiles?.()
+                    notify(t("backend_login_mode_indep_notice", "Backend window uses independent login"), "success")
+                  }}
+                  className={cx(
+                    "flex items-center justify-center gap-1 rounded-control px-2 py-1.5 text-nano font-medium transition cursor-pointer border min-w-0",
+                    settings.backendLoginMode === "independent"
+                      ? "bg-brand text-brand-ink border-transparent font-semibold shadow-xs"
+                      : "bg-surface-sunken text-ink-subtle border-line hover:text-ink",
+                  )}
+                >
+                  <ShieldCheck className="size-3 shrink-0" />
+                  <span className="truncate">{t("backend_login_mode_indep", "Independent Login")}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="overflow-hidden rounded-tile border border-line bg-surface">
+              <SettingToggleRow
+                icon={AppWindow}
+                label={t("backend_preload_label", "Pre-load Backend at Startup")}
+                caption={t(
+                  settings.backendPreloadOnStartup
+                    ? "backend_preload_on"
+                    : "backend_preload_off",
+                  settings.backendPreloadOnStartup
+                    ? "Keep Listen Together ready in background (uses extra RAM)"
+                    : "Open Backend window lazily when requested (saves RAM)",
+                )}
+                settingKey="backendPreloadOnStartup"
+              />
             </div>
 
             {/* Setup Wizard re-entry */}

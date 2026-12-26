@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.1.2",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.3.2 dan Android v1.3.2.",
+            "Fix kritis warna dinamis Now Playing: menggunakan canvas 24x24 bersih per sampel agar cross-origin drawImage tidak men-taint canvas secara permanen dan mengunci latar/aksen pada hijau default.",
+            "Fix ikon header Music Player: menyamakan ikon Back My Music & Settings dengan Home/My-Server serta mengunci alignment vertikal ikon favorit di Home dan My Music.",
+            "Fix Desktop/Tablet swipe Previous: membatasi drop kartu tetap di kolom kiri (tx <= 92px, +26deg) dengan fade cepat agar tidak pernah mengganggu title/seekbar."
+        ]
+    },
+    {
         "version": "5.1.1",
         "channel": "Beta",
         "date": "2026-12-26",

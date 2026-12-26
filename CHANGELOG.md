@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.1.2 - Beta] - 2026-12-26
+- Sinkronisasi rilis dengan My-Server Backend `v3.3.2` dan Android `v1.3.2`.
+- Fix kritis warna dinamis Now Playing: menggunakan canvas `24x24` bersih per sampel (memperbaiki taint permanen cross-origin yang mengunci aksen & latar pada hijau default), serta penerapan palet langsung saat track pertama dimuat dan `onload` backdrop tanpa tertahan `decode()`.
+- Fix ikon header Music Player: menyamakan ikon Back di **My Music** & **Settings** dengan ikon Back Home/My-Server (`M19 12H5m7-7-7 7 7 7`, `stroke-width: 2.2`), serta mengunci `padding: 0; line-height: 0; display: block` pada `.circle-btn` & `.mp-icon-swap` agar ikon favorit sejajar simetris di Home maupun My Music.
+- Fix Desktop/Tablet swipe Previous: membatasi jarak & rotasi drop kartu kolom kiri (`tx <= 92px`, `+26deg`) dengan fade cepat sehingga kartu tidak pernah lagi melintasi title maupun seekbar di kolom kanan.
+
 ## [v5.1.1 - Beta] - 2026-12-26
 - Sinkronisasi rilis dengan My-Server Backend `v3.3.1` dan Android `v1.3.1`.
 - Performa Now Playing & Swing (3): memangkas preload cover tepat 3 (`prev`, `current`, `next`) dengan resolusi `size=768` foreground & `size=256` backdrop + `decode()`, mengganti backdrop blur ke dual-layer crossfade tanpa flicker (`#p2ArtImg`/`#p2ArtImgB`), menunda update palet & side-effect frame 0 (`rAF`-coalesced drag), menyederhanakan fallback album art tanpa `filter: blur`/`feTurbulence`/`mix-blend-mode`, meringankan shadow exit clone, dan menghindari toggle `overflow` per-swipe pada `.p2-body`.

@@ -1,4 +1,13 @@
 ===================================================
+[v5.1.2 - Beta] - 2026-12-26
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.3.2 & Android v1.3.2.
+- Fix kritis warna dinamis Now Playing: canvas 24x24 bersih per sampel (fix permanent cross-origin taint yang mengunci warna hijau) dan apply langsung pada track pertama.
+- Fix ikon header: ikon Back My Music/Settings disamakan dengan Home/My-Server, plus fix vertical centering ikon favorit (padding/line-height/svg display:block) agar identik di Home & My Music.
+- Fix Desktop/Tablet swipe Previous: kartu tetap di kolom kiri (tx <= 92px, +26deg) dengan fade cepat tanpa menabrak title/seekbar.
+===================================================
+
+===================================================
 [v5.1.1 - Beta] - 2026-12-26
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.3.1 & Android v1.3.1.

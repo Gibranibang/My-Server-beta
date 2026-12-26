@@ -1004,8 +1004,8 @@ export default function SettingsView() {
                 <button
                   type="button"
                   data-testid="backend-login-follow-fm"
-                  onClick={() => {
-                    void setSetting("backendLoginMode", "follow_file_manager")
+                  onClick={async () => {
+                    await setSetting("backendLoginMode", "follow_file_manager")
                     void api.getBackendProfiles?.()
                     notify(t("backend_login_mode_fm_notice", "Backend window follows File Manager login"), "success")
                   }}
@@ -1022,8 +1022,8 @@ export default function SettingsView() {
                 <button
                   type="button"
                   data-testid="backend-login-independent"
-                  onClick={() => {
-                    void setSetting("backendLoginMode", "independent")
+                  onClick={async () => {
+                    await setSetting("backendLoginMode", "independent")
                     void api.getBackendProfiles?.()
                     notify(t("backend_login_mode_indep_notice", "Backend window uses independent login"), "success")
                   }}

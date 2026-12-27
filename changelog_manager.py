@@ -12,6 +12,19 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.2.1",
+        "channel": "Beta",
+        "date": "2026-12-27",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.4.1 dan Android v1.4.1.",
+            "Fix kritis Now Playing & Lyrics Settings: mengangkat setToggle ke scope modul agar bindEvents() tidak berhenti (memulihkan seluruh tombol, swipe, daftar Active Providers, dan toggle Lyrics & Providers).",
+            "Mode lirik Now Playing menampilkan panggung lirik bold bersih penuh saat aktif, dengan pengaturan lirik & romanization dipindahkan ke menu ( . . . ).",
+            "Menambahkan opsi Original + Romanization (ON/OFF) untuk menampilkan teks asli bersama romanization atau romanization saja.",
+            "Track Actions: memperbaiki CSS [hidden] agar Remove from Playlist hanya tampil secara dinamis saat dibuka dari dalam playlist.",
+            "Auto-Check Update berkala (Backend 30 menit, Desktop & Android 15 menit termasuk notifikasi APK otomatis) serta perbaikan deduplikasi lagu Android."
+        ]
+    },
+    {
         "version": "5.2.0",
         "channel": "Beta",
         "date": "2026-12-26",

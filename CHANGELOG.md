@@ -1,5 +1,13 @@
 # Changelog MyServer Desktop
 
+## [v5.2.1 - Beta] - 2026-12-27
+- Sinkronisasi rilis dengan My-Server Backend `v3.4.1` dan Android `v1.4.1`.
+- Fix kritis Now Playing & Lyrics Settings: mengangkat helper `setToggle` ke scope modul sehingga tidak lagi melempar `ReferenceError` yang menghentikan `bindEvents()`, mengaktifkan kembali seluruh tombol/swipe Now Playing, daftar `Active Providers`, dan toggle `Lyrics & Providers`.
+- Mode lirik Now Playing: tombol lirik kiri kini hanya menyembunyikan album art & menampilkan panggung lirik bold penuh yang bersih; pengaturan lirik & romanization dipindahkan ke menu `( . . . )`.
+- Opsi Romanization ganda: menambahkan toggle `Original + Romanization` (ON: tampilkan teks asli + romanization bersamaan, OFF: tampilkan romanization saja untuk aksara non-Latin).
+- Track Actions: memperbaiki aturan CSS `[hidden]` agar `Remove from Playlist` hanya muncul secara dinamis saat dibuka dari dalam playlist.
+- Auto-Check Update & Deduplikasi: mengaktifkan polling berkala otomatis di Backend (`30 min`), Desktop, dan Android (`15 min`, termasuk notifikasi update APK otomatis setelah login) serta mencegah duplikasi lagu Android lintas jalur (`/sdcard` vs `/storage/emulated/0` & lintas sumber Server/Phone).
+
 ## [v5.2.0 - Beta] - 2026-12-26
 - Sinkronisasi rilis dengan My-Server Backend `v3.4.0` dan Android `v1.4.0`.
 - Listen Together Volume & Mute: menambahkan slider volume **All Devices (Universal)** dan **per-device** lengkap dengan 1 tombol dinamis Mute/Unmute (3 state ikon), berlaku untuk room sementara maupun **Saved Rooms** (persistensi SQLite + kontrol volume tersimpan).

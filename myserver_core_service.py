@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.2.0"
+APP_VERSION_NUMBER = "5.2.1"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -28467,7 +28467,7 @@ def check_github_update_core() -> dict:
 
 
 def auto_update_checker_loop():
-    """Worker background periodik: memeriksa update GitHub setiap 45 menit (2700 detik)."""
+    """Worker background periodik: memeriksa update GitHub setiap 30 menit (1800 detik)."""
     global _last_update_balloon_time
     time.sleep(15)  # Tunggu 15 detik setelah boot
     while True:
@@ -28478,16 +28478,16 @@ def auto_update_checker_loop():
                 info = check_github_update_core()
                 if info and not info.get("upToDate"):
                     now = time.time()
-                    if now - _last_update_balloon_time > 2700:  # 1 notifikasi per siklus 45 menit jika update belum dipasang
+                    if now - _last_update_balloon_time > 1800:  # 1 notifikasi per siklus 30 menit jika update belum dipasang
                         _last_update_balloon_time = now
                         logger_manager.log_info(f"[AutoUpdateLoop] Update terdeteksi (v{info.get('version')}), memicu notifikasi Windows tray...")
                         _trigger_windows_balloon(
                             "Pembaruan Tersedia",
-                            "MyServer versi terbaru telah dirilis di GitHub."
+                            f"MyServer v{info.get('version')} telah dirilis di GitHub."
                         )
         except Exception as e:
             logger_manager.log_debug(f"[AutoUpdateLoop] Kesalahan: {e}")
-        time.sleep(2700)
+        time.sleep(1800)
 
 
 def auto_start_easytier_worker():

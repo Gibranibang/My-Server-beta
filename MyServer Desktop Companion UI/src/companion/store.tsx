@@ -550,15 +550,24 @@ export function CompanionStoreProvider({ children }: { children: ReactNode }) {
       }, remaining)
     })
 
-    // v4.1.0: Silent background check for updates on startup if enabled
-    const autoUpdateCheckTimer = setTimeout(() => {
+    // Periodic silent background check for updates (startup + every 30 min + online + visible)
+    let autoUpdateLastTs = 0
+    let autoUpdateInFlight = false
+    const AUTO_UPDATE_INTERVAL_MS = 30 * 60 * 1000
+    const runAutoUpdateCheck = (force = false) => {
+      if (effectDisposed || autoUpdateInFlight) return
+      if (!force && autoUpdateLastTs > 0 && Date.now() - autoUpdateLastTs < AUTO_UPDATE_INTERVAL_MS) return
+      autoUpdateInFlight = true
       try {
         const checkPromise = typeof api.loadSettings === "function" ? api.loadSettings() : Promise.resolve(null)
-        Promise.resolve(checkPromise).then((loadedSettings: any) => {
-          const autoCheck = loadedSettings?.autoCheckUpdate ?? true
-          if (autoCheck && typeof api.checkForUpdate === "function") {
-            api.checkForUpdate().then((info) => {
-              if (info && !info.upToDate) {
+        Promise.resolve(checkPromise)
+          .then((loadedSettings: any) => {
+            const autoCheck = loadedSettings?.autoCheckUpdate ?? true
+            if (!autoCheck || typeof api.checkForUpdate !== "function") return
+            return api.checkForUpdate().then((info) => {
+              if (!info || info.warning) return
+              autoUpdateLastTs = Date.now()
+              if (!info.upToDate) {
                 const parseVer = (v: string) => {
                   const parts = (v || "").match(/\d+/g)
                   return parts ? parts.map(Number) : [0, 0, 0]
@@ -583,11 +592,24 @@ export function CompanionStoreProvider({ children }: { children: ReactNode }) {
                   }),
                 )
               }
-            }).catch(() => {})
-          }
-        }).catch(() => {})
-      } catch {}
-    }, 3500)
+            })
+          })
+          .catch(() => {})
+          .finally(() => {
+            autoUpdateInFlight = false
+          })
+      } catch {
+        autoUpdateInFlight = false
+      }
+    }
+    const autoUpdateCheckTimer = setTimeout(() => runAutoUpdateCheck(true), 3500)
+    const autoUpdateInterval = setInterval(() => runAutoUpdateCheck(false), 15 * 60 * 1000)
+    const onAutoUpdateOnline = () => runAutoUpdateCheck(false)
+    const onAutoUpdateVisibility = () => {
+      if (document.visibilityState === "visible") runAutoUpdateCheck(false)
+    }
+    window.addEventListener("online", onAutoUpdateOnline)
+    document.addEventListener("visibilitychange", onAutoUpdateVisibility)
 
     // Safety fallback: ensure monitoring skeleton doesn't spin forever if core service or server is unreachable
     const monitoringFallbackTimer = setTimeout(() => {
@@ -619,6 +641,9 @@ export function CompanionStoreProvider({ children }: { children: ReactNode }) {
       clearInterval(milestoneInterval)
       clearTimeout(monitoringFallbackTimer)
       clearTimeout(autoUpdateCheckTimer)
+      clearInterval(autoUpdateInterval)
+      window.removeEventListener("online", onAutoUpdateOnline)
+      document.removeEventListener("visibilitychange", onAutoUpdateVisibility)
       window.removeEventListener("myserver:refresh", onStoreRefresh)
     }
   }, [api, refreshWebApps, telemetrySuspended])

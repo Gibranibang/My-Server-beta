@@ -1,4 +1,15 @@
 ===================================================
+[v5.2.1 - Beta] - 2026-12-27
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.4.1 & Android v1.4.1.
+- Fix kritis Now Playing & Lyrics Settings: memindahkan helper setToggle ke scope modul agar bindEvents() berjalan penuh (tombol, swipe, Active Providers, dan semua toggle lirik kembali berfungsi).
+- Mode lirik Now Playing bersih tanpa toolbar di panggung lirik; pengaturan lirik & romanization dipindah ke menu ( . . . ).
+- Menambahkan opsi Original + Romanization (ON/OFF) untuk menampilkan teks asli bersamaan dengan romanization atau romanization saja.
+- Track Actions: memperbaiki CSS [hidden] agar Remove from Playlist hanya muncul dinamis di dalam playlist.
+- Auto-Check Update berkala di Backend/Desktop/Android serta perbaikan deduplikasi lagu Android.
+===================================================
+
+===================================================
 [v5.2.0 - Beta] - 2026-12-26
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.4.0 & Android v1.4.0.

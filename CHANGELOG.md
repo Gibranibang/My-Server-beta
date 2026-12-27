@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.4.0 - Beta] - 2026-12-27
+- Sinkronisasi rilis dengan My-Server Backend `v3.6.0` dan Android `v1.6.0`.
+- Auto-Move Music Downloads (Watch Folder per Akun): memindahkan musik hasil download SSD (audio + cover + .lrc) secara aman ke HDD tiap akun dengan settle window 45 detik, atomic copy -> fsync -> verifikasi size/mtime -> os.replace, strict realpath jail (anti-symlink & root watch folder tidak pernah dihapus), cek ruang kosong HDD, fast-skip saat kosong, I/O pacing (20/40/80/Unlimited), batas paralel Admin (1..3), log aktivitas, dan notifikasi Notification Center.
+- File Manager standar industri: progress bar hapus file/folder lengkap dengan persentase Doto & tombol Cancel, endpoint & dialog resolusi konflik Copy/Move (Keep Both / Replace / Skip / New Name), menu Info / Properties untuk semua file & folder (total ukuran, jumlah folder/file, Copy Path, izin, tanggal), seleksi stem-only saat Rename, serta perbaikan modal selaras Design System My-Server.
+- Music Player UI & Transisi: merapikan Audio Options & memindahkan Inline Lyrics ke Lyrics Settings, menghapus badge titik pada tombol More Now Playing, memperbaiki transisi buka/tutup Music Player <-> My-Server tanpa mengurangi optimasi performa, serta perbaikan aksen dinamis Now Playing, filter ketat Server Music Folders, dan UI Edit Group Metadata (Shared Fields / Auto-Tag / History).
+
 ## [v5.3.0 - Beta] - 2026-12-27
 - Sinkronisasi rilis dengan My-Server Backend `v3.5.0` dan Android `v1.5.0`.
 - Music Player Shuffle & Play Queue: perbaikan algoritma shuffle agar mengacak urutan play queue secara tetap per scope (All Music, Album, Folder, Playlist, Liked, Recent) tanpa mengulang lagu, berhenti bersih saat `repeat` Off, mengembalikan urutan asli saat OFF, dan menghasilkan urutan baru saat dinyalakan ulang; serta deduplikasi antrean penuh.

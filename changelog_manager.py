@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.4.0",
+        "channel": "Beta",
+        "date": "2026-12-27",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.6.0 dan Android v1.6.0.",
+            "Auto-Move Music Downloads (Watch Folder per Akun): pemindahan otomatis SSD ke HDD yang aman dengan settle window 45 detik, atomic replace, strict realpath jail, anti-symlink, pre-flight free space check, I/O pacing, batas paralel Admin (1..3), dan ringkasan Notification Center.",
+            "File Manager standar industri: progress bar hapus dengan persentase & Cancel, dialog konflik Copy/Move (Keep Both / Replace / Skip / New Name), menu Info/Properties untuk file & folder, perbaikan Rename stem-only, dan penyelarasan Design System My-Server.",
+            "Music Player: pembersihan Audio Options (Inline Lyrics dipindah ke Lyrics Settings), hapus titik badge tombol More Now Playing, animasi buka/tutup lebih mulus tanpa menghilangkan optimasi thermal, aksen dinamis Now Playing stabil, filter ketat Server Music Folders, serta UI Edit Group Metadata yang rapi."
+        ]
+    },
+    {
         "version": "5.3.0",
         "channel": "Beta",
         "date": "2026-12-27",

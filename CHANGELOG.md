@@ -1,5 +1,12 @@
 # Changelog MyServer Desktop
 
+## [v5.2.2 - Beta] - 2026-12-27
+- Hotfix performa & suhu Music Player (sinkronisasi dengan Backend `v3.4.2` dan Android `v1.4.2`).
+- Ambient Background (`myserver-ambient-bg.js`): mengganti spin `rAF` 60-120Hz ke penjadwalan tidur 24fps, melewati canvas `0x0`, mem-pause ambient host saat Music Player terbuka, serta membatasi maksimal 1 canvas aktif (0 saat Now Playing).
+- Playback Progress & Layering: memisahkan `syncPlaybackProgressTick()` dari rebuild penuh `syncNowPlaying()`, caching SVG/lirik/`MediaMetadata`, `scaleX` mini-progress bar, `30fps` + cache lebar untuk seekbar wavy (berhenti saat `document.hidden`), `is-music-overlay-settled` & `.is-p2-settled`, jeda polling dashboard saat Music Player buka, dan pemangkasan `will-change` / live blur idle.
+- Radio & `AudioContext`: gating `syncStatusTimer` 3 detik saat solo/pause (tetap push seketika saat device ke-2 terhubung), melepas `WifiLock` Android khusus lagu lokal offline di luar room Listen Together, dan suspend idle `15s` untuk EQ `audioCtx`.
+- Album Art HD & Pre-Blurred Backdrop: menaikkan ketajaman album art utama Now Playing (Server & Lokal HP) ke `size=1280` (kualitas `92`, `LANCZOS`/`method=2`) tanpa mengubah ukuran kotak; menambahkan `?size=256` untuk thumbnail/list/backdrop lokal HP; serta memindah blur latar Now Playing ke pre-blur offscreen `96x96` (`filter: none` saat aktif, fallback otomatis bila CORS).
+
 ## [v5.2.1 - Beta] - 2026-12-27
 - Sinkronisasi rilis dengan My-Server Backend `v3.4.1` dan Android `v1.4.1`.
 - Fix kritis Now Playing & Lyrics Settings: mengangkat helper `setToggle` ke scope modul sehingga tidak lagi melempar `ReferenceError` yang menghentikan `bindEvents()`, mengaktifkan kembali seluruh tombol/swipe Now Playing, daftar `Active Providers`, dan toggle `Lyrics & Providers`.

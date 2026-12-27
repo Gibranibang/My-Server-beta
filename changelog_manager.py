@@ -12,6 +12,19 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.2.2",
+        "channel": "Beta",
+        "date": "2026-12-27",
+        "highlights": [
+            "Hotfix performa & suhu Music Player (Backend v3.4.2 & Android v1.4.2).",
+            "Ambient background 24fps tidur antar-frame (menghilangkan spin rAF 120Hz), skip canvas 0x0, pause host saat Music Player buka, dan maks 1 canvas aktif (0 di Now Playing).",
+            "Memisahkan syncPlaybackProgressTick() dari syncNowPlaying() dengan cache SVG/lirik/MediaMetadata, mini-progress GPU scaleX, dan wavy seekbar 30fps yang berhenti saat layar mati.",
+            "Layering aman (is-music-overlay-settled & .is-p2-settled), jeda polling dashboard saat Music Player buka, dan pelepasan blur/will-change idle.",
+            "Gating syncStatusTimer saat solo/pause, pelepasan WifiLock untuk lagu lokal HP di luar room Listen Together, dan suspend idle 15s untuk EQ audioCtx.",
+            "Album art utama Now Playing dinaikkan ke size=1280 (kualitas 92) tanpa mengubah ukuran kotak, thumbnail lokal pakai ?size=256, dan latar blur diproses 1x di canvas 96x96 tanpa live GPU blur."
+        ]
+    },
+    {
         "version": "5.2.1",
         "channel": "Beta",
         "date": "2026-12-27",

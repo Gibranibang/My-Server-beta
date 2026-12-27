@@ -1,4 +1,15 @@
 ===================================================
+[v5.2.2 - Beta] - 2026-12-27
+Catatan:
+- Hotfix performa & suhu Music Player (Backend v3.4.2 & Android v1.4.2).
+- Ambient background 24fps tidur antar-frame (no 120Hz spin), skip canvas 0x0, pause host saat Music Player buka, maks 1 canvas aktif (0 di Now Playing).
+- Memisahkan syncPlaybackProgressTick() dari syncNowPlaying() + cache SVG/lirik/MediaMetadata + scaleX mini-progress + wavy seekbar 30fps & stop saat hidden.
+- Layering aman is-music-overlay-settled & .is-p2-settled + jeda polling dashboard + hapus blur/will-change idle.
+- Radio WS solo gating, skip WifiLock untuk lagu lokal offline di luar room, dan suspend idle 15s EQ audioCtx.
+- Album art utama Now Playing HD size=1280 (kualitas 92) tanpa mengubah ukuran kotak + ?size=256 untuk thumbnail lokal + backdrop pre-blur 96x96 tanpa live GPU Gaussian blur.
+===================================================
+
+===================================================
 [v5.2.1 - Beta] - 2026-12-27
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.4.1 & Android v1.4.1.

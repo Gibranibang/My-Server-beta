@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v5.4.1 - Beta] - 2026-12-27
+- Hotfix animasi Music Player (sinkronisasi dengan Backend `v3.6.1` dan Android `v1.6.1`).
+- Swing (3) Now Playing exit: mengganti kurva keluar 2-keyframe ease-out ke 5-keyframe melengkung parabolik dengan easing gravitasi (`cubic-bezier(0.32, 0.04, 0.72, 0.62)`) serta mereset `transform-origin` setelah animasi selesai.
+- Stagger buka Music Player: menambahkan cache HTML + guard anti-restart `.mp-stagger-settled` agar render ulang cache/IDB di tengah `is-entering` tidak mengulang animasi dari `opacity: 0`, serta merapatkan delay awal sehingga judul, kartu, dan daftar langsung mengalir masuk tanpa jeda kosong.
+
 ## [v5.4.0 - Beta] - 2026-12-27
 - Sinkronisasi rilis dengan My-Server Backend `v3.6.0` dan Android `v1.6.0`.
 - Auto-Move Music Downloads (Watch Folder per Akun): memindahkan musik hasil download SSD (audio + cover + .lrc) secara aman ke HDD tiap akun dengan settle window 45 detik, atomic copy -> fsync -> verifikasi size/mtime -> os.replace, strict realpath jail (anti-symlink & root watch folder tidak pernah dihapus), cek ruang kosong HDD, fast-skip saat kosong, I/O pacing (20/40/80/Unlimited), batas paralel Admin (1..3), log aktivitas, dan notifikasi Notification Center.

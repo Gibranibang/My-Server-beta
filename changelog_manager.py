@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.4.1",
+        "channel": "Beta",
+        "date": "2026-12-27",
+        "highlights": [
+            "Hotfix animasi Music Player (sinkronisasi dengan Backend v3.6.1 dan Android v1.6.1).",
+            "Swing (3) Now Playing exit: mengganti kurva ease-out 2-keyframe ke 5-keyframe melengkung parabolik dengan easing gravitasi dan reset transform-origin setelah selesai.",
+            "Stagger buka Music Player: menambahkan cache HTML dan guard anti-restart .mp-stagger-settled serta merapatkan delay awal agar tidak terlihat muncul 2x atau jeda kosong."
+        ]
+    },
+    {
         "version": "5.4.0",
         "channel": "Beta",
         "date": "2026-12-27",

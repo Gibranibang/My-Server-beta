@@ -1,4 +1,12 @@
 ===================================================
+[v5.4.1 - Beta] - 2026-12-27
+Catatan:
+- Hotfix animasi Music Player (Backend v3.6.1 & Android v1.6.1).
+- Swing (3) Now Playing exit: 5-keyframe parabolik dengan easing gravitasi cubic-bezier(0.32, 0.04, 0.72, 0.62) & reset transform-origin setelah selesai.
+- Stagger buka Music Player: cache HTML + guard .mp-stagger-settled anti-restart saat render ulang di tengah is-entering & delay awal dirapatkan tanpa jeda kosong.
+===================================================
+
+===================================================
 [v5.4.0 - Beta] - 2026-12-27
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.6.0 & Android v1.6.0.

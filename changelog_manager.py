@@ -12,6 +12,18 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.2.0",
+        "channel": "Beta",
+        "date": "2026-12-26",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.4.0 dan Android v1.4.0.",
+            "Listen Together Volume & Mute: slider volume All Devices (Universal) dan per-device dengan 1 tombol dinamis Mute/Unmute untuk room sementara maupun Saved Rooms (persistensi SQLite).",
+            "Dukungan Apple (iOS/iPadOS Safari) melalui WebAudio GainNode / eqGainNode agar slider volume & mute berfungsi mulus tanpa bergantung pada HTMLMediaElement.volume.",
+            "Animasi reveal judul menu Music, What to play next, My Music, dan Browse across server and phone sesuai standar design system My-Server.",
+            "Lirik multi-provider + mode lirik bold full-stage di Now Playing + romanization ON/OFF, edit album art & auto-tag online (iTunes + MusicBrainz/Cover Art Archive), serta penyelarasan UI Track Actions & Settings."
+        ]
+    },
+    {
         "version": "5.1.2",
         "channel": "Beta",
         "date": "2026-12-26",

@@ -1,5 +1,12 @@
 # Changelog MyServer Desktop
 
+## [v5.2.0 - Beta] - 2026-12-26
+- Sinkronisasi rilis dengan My-Server Backend `v3.4.0` dan Android `v1.4.0`.
+- Listen Together Volume & Mute: menambahkan slider volume **All Devices (Universal)** dan **per-device** lengkap dengan 1 tombol dinamis Mute/Unmute (3 state ikon), berlaku untuk room sementara maupun **Saved Rooms** (persistensi SQLite + kontrol volume tersimpan).
+- Dukungan Apple (iOS/iPadOS Safari): seluruh kontrol volume & mute berjalan lewat WebAudio `GainNode` (serta `eqGainNode` untuk stream fallback CORS-safe), termasuk pemulihan volume lokal saat keluar dari room.
+- Music Player UI & Animasi: menambahkan reveal animasi judul (`Music`, `What to play next`, `My Music`, `Browse across server and phone`) selaras standar design system My-Server (`mpTextReveal` + `-webkit-clip-path` + stagger 50ms).
+- Lirik & Edit Metadata: menambahkan pencarian lirik multi-provider + mode lirik bold full-stage di Now Playing (menonaktifkan animasi Swing/fade album art saat aktif) + romanization ON/OFF, edit album art & pencarian tag/cover otomatis (iTunes + MusicBrainz/Cover Art Archive), serta penyelarasan UI Track Actions & Settings.
+
 ## [v5.1.2 - Beta] - 2026-12-26
 - Sinkronisasi rilis dengan My-Server Backend `v3.3.2` dan Android `v1.3.2`.
 - Fix kritis warna dinamis Now Playing: menggunakan canvas `24x24` bersih per sampel (memperbaiki taint permanen cross-origin yang mengunci aksen & latar pada hijau default), serta penerapan palet langsung saat track pertama dimuat dan `onload` backdrop tanpa tertahan `decode()`.

@@ -1,4 +1,14 @@
 ===================================================
+[v5.2.0 - Beta] - 2026-12-26
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.4.0 & Android v1.4.0.
+- Listen Together Volume & Mute: slider volume All Devices (Universal) dan per-device dengan 1 tombol dinamis Mute/Unmute untuk room sementara maupun Saved Rooms (persistensi SQLite).
+- Dukungan penuh Apple (iOS/iPadOS Safari) melalui WebAudio GainNode / eqGainNode dan pemulihan volume lokal saat keluar room.
+- Animasi judul menu Music, What to play next, My Music, dan Browse across server and phone mengikuti standar design system My-Server.
+- Fitur lirik multi-provider + mode lirik bold full-stage di Now Playing + romanization ON/OFF, edit album art & auto-tag online (iTunes + MusicBrainz/Cover Art Archive), serta penyelarasan UI Track Actions & Settings.
+===================================================
+
+===================================================
 [v5.1.2 - Beta] - 2026-12-26
 Catatan:
 - Sinkronisasi rilis dengan My-Server Backend v3.3.2 & Android v1.3.2.

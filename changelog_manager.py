@@ -12,6 +12,18 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.3.0",
+        "channel": "Beta",
+        "date": "2026-12-27",
+        "highlights": [
+            "Sinkronisasi rilis dengan My-Server Backend v3.5.0 dan Android v1.5.0.",
+            "Perbaikan Shuffle: urutan play queue acak tetap per scope hingga Shuffle dimatikan, deduplikasi penuh, berhenti bersih saat Repeat Off, dan urutan baru saat diaktifkan ulang.",
+            "Nomor urut lagu tabular pada daftar lagu dan Queue sheet yang tersinkronisasi dengan metadata trackNo/discNo pada Albums dan Folders (termasuk multi-disc & pembaruan langsung setelah Edit Metadata/Auto-Tag).",
+            "Direct Now Playing dari File Manager, Recent Files, dan Notification Center: hanya menampilkan Now Playing dengan antrean seluruh lagu di folder/path yang sama; Back atau swipe down kembali langsung ke My-Server.",
+            "Mencakup deduplikasi Albums, lirik inline ringkas & zero-flash swipe art, tombol Listen Together dinamis & Lyrics pill, auto playlist Liked Songs, Bulk Auto-Tag dengan snapshot Undo, serta Guest permission lock & sinkronisasi Queue/Repeat/Shuffle."
+        ]
+    },
+    {
         "version": "5.2.2",
         "channel": "Beta",
         "date": "2026-12-27",

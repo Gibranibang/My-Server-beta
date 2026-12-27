@@ -1,5 +1,12 @@
 # Changelog MyServer Desktop
 
+## [v5.3.0 - Beta] - 2026-12-27
+- Sinkronisasi rilis dengan My-Server Backend `v3.5.0` dan Android `v1.5.0`.
+- Music Player Shuffle & Play Queue: perbaikan algoritma shuffle agar mengacak urutan play queue secara tetap per scope (All Music, Album, Folder, Playlist, Liked, Recent) tanpa mengulang lagu, berhenti bersih saat `repeat` Off, mengembalikan urutan asli saat OFF, dan menghasilkan urutan baru saat dinyalakan ulang; serta deduplikasi antrean penuh.
+- Nomor Urut Lagu & Sinkronisasi Metadata: menampilkan nomor urut tabular pada daftar lagu dan Queue sheet, menyinkronkan urutan Album dan Folder dengan metadata `trackNo` / `discNo` (termasuk multi-disc), serta memperbarui urutan langsung setelah Edit Metadata atau Auto-Tag.
+- Direct Now Playing dari My-Server: membuka audio dari File Manager, Recent Files, dan Notification Center langsung menampilkan Now Playing saja dengan antrean seluruh lagu di folder/path yang sama; tombol Back atau swipe down langsung kembali ke menu My-Server sebelumnya.
+- Menggabungkan seluruh peningkatan sebelumnya: deduplikasi/pengelompokan Albums, perbaikan layout lirik inline & zero-flash swipe art, tombol dinamis Listen Together & `Lyrics` pill, auto playlist `Liked Songs`, Track Actions & Bulk Auto-Tag (`music_autotag.py`) dengan snapshot Undo, serta penguncian kontrol Guest dan sinkronisasi Queue/Repeat/Shuffle Listen Together.
+
 ## [v5.2.2 - Beta] - 2026-12-27
 - Hotfix performa & suhu Music Player (sinkronisasi dengan Backend `v3.4.2` dan Android `v1.4.2`).
 - Ambient Background (`myserver-ambient-bg.js`): mengganti spin `rAF` 60-120Hz ke penjadwalan tidur 24fps, melewati canvas `0x0`, mem-pause ambient host saat Music Player terbuka, serta membatasi maksimal 1 canvas aktif (0 saat Now Playing).

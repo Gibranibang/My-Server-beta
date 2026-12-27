@@ -1,4 +1,14 @@
 ===================================================
+[v5.3.0 - Beta] - 2026-12-27
+Catatan:
+- Sinkronisasi rilis dengan My-Server Backend v3.5.0 & Android v1.5.0.
+- Shuffle tetap per scope: mengacak play queue sekali dan menjaga urutan tetap sampai Shuffle dimatikan, tanpa duplikasi atau pengulangan lagu prematur, dan menghasilkan urutan baru saat diaktifkan ulang.
+- Nomor urut lagu tabular pada daftar lagu & Queue sheet, tersinkronisasi dengan metadata trackNo/discNo pada Albums dan Folders (termasuk multi-disc & live re-sort setelah Edit Metadata/Auto-Tag).
+- Direct Now Playing dari File Manager, Recent Files & Notification Center: hanya membuka Now Playing dengan antrean lagu satu folder/path; Back atau swipe down langsung kembali ke My-Server.
+- Mencakup deduplikasi Albums, lirik inline ringkas & zero-flash swipe art, tombol Listen Together dinamis, Liked Songs auto playlist, Bulk Auto-Tag + Undo snapshot, serta Guest lock & sinkronisasi Queue/Repeat/Shuffle.
+===================================================
+
+===================================================
 [v5.2.2 - Beta] - 2026-12-27
 Catatan:
 - Hotfix performa & suhu Music Player (Backend v3.4.2 & Android v1.4.2).

@@ -1,4 +1,13 @@
 ===================================================
+[v5.4.2 - Beta] - 2026-12-27
+Catatan:
+- Hotfix gesture Swing (3) Now Playing (Backend v3.6.2 & Android v1.6.2).
+- Awal swipe tanpa sentakan: deadzone 12px -> 7px, offset dx dinolkan dari 0px, cache metrik dimensi, tx 0.36 -> 0.56, ty 0.52 -> 0.34.
+- Snap-back batal proporsional 180-260ms dan cleanup penuh di semua jalur cancel/onfinish/touchcancel/dir===0; Prev > 4s tunda syncNowPlaying() hingga snap selesai.
+- Exit lebih cepat (520ms -> 360ms), fade lebih awal, dan z-index .p2-lower dinaikkan ke 10 (.p2-meta-stage 6) di atas .p2-media-zone.
+===================================================
+
+===================================================
 [v5.4.1 - Beta] - 2026-12-27
 Catatan:
 - Hotfix animasi Music Player (Backend v3.6.1 & Android v1.6.1).

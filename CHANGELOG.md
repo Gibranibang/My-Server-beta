@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.4.2 - Beta] - 2026-12-27
+- Hotfix animasi gesture Swing (3) Now Playing (sinkronisasi dengan Backend `v3.6.2` dan Android `v1.6.2`).
+- Awal swipe tanpa sentakan: deadzone horizontal diturunkan (`12px -> 7px`), offset awal `dx` dinolkan agar kartu selalu mulai mulus dari `0px`, metrik dimensi kartu di-cache sebelum sentuhan, rasio seret `tx` dinaikkan (`0.36 -> 0.56`), dan `ty` diperkecil (`0.52 -> 0.34`).
+- Hapus bug kartu ngegantung saat batal: snap-back proporsional (`180-260ms`, bukan flat `420ms`), pembersihan penuh `transform`, `transform-origin`, `underSlot.visibility`, dan `.p2-meta` di seluruh jalur `onfinish`, `oncancel`, `touchcancel`, dan `dir === 0`, serta penundaan `syncNowPlaying()` saat Prev > 4 detik.
+- Exit lebih cepat & judul selalu terbaca: `P2_SWING_EXIT_MS` `520ms -> 360ms`, fade dimulai lebih awal, dan `z-index` `.p2-lower` dinaikkan ke `10` (`.p2-meta-stage` ke `6`) di atas `.p2-media-zone`.
+
 ## [v5.4.1 - Beta] - 2026-12-27
 - Hotfix animasi Music Player (sinkronisasi dengan Backend `v3.6.1` dan Android `v1.6.1`).
 - Swing (3) Now Playing exit: mengganti kurva keluar 2-keyframe ease-out ke 5-keyframe melengkung parabolik dengan easing gravitasi (`cubic-bezier(0.32, 0.04, 0.72, 0.62)`) serta mereset `transform-origin` setelah animasi selesai.

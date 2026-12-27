@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.4.2",
+        "channel": "Beta",
+        "date": "2026-12-27",
+        "highlights": [
+            "Hotfix gesture Swing (3) Now Playing (sinkronisasi dengan Backend v3.6.2 dan Android v1.6.2).",
+            "Awal swipe tanpa sentakan: deadzone 12px ke 7px, offset awal dx dinolkan agar mulai mulus dari 0px, metrik dimensi kartu di-cache, tx dinaikkan 0.36 ke 0.56, ty dikurangi 0.52 ke 0.34.",
+            "Snap-back batal proporsional 180-260ms dan cleanup penuh di semua jalur onfinish, oncancel, touchcancel, dan dir === 0; Prev > 4 detik menunda syncNowPlaying() hingga snap selesai.",
+            "Exit lebih cepat (520ms ke 360ms), fade dimulai lebih awal, dan z-index .p2-lower dinaikkan ke 10 (.p2-meta-stage ke 6)."
+        ]
+    },
+    {
         "version": "5.4.1",
         "channel": "Beta",
         "date": "2026-12-27",

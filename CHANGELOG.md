@@ -1,5 +1,9 @@
 # Changelog MyServer Desktop
 
+## [v5.6.2 - Beta] - 2026-12-28
+- Hotfix pemutar video Webapp & Desktop (sinkronisasi dengan Backend `v3.8.2`).
+- Perbaikan `video-player.js` dan `video-player.css` untuk stabilitas pemutaran dan tampilan di Backend Web & Desktop Companion UI.
+
 ## [v5.6.1 - Beta] - 2026-12-28
 - Hotfix **Unified Video Player & Android Native Viewer** (sinkronisasi dengan Backend `v3.8.1` dan Android `v1.8.1`).
 - **Android Native Viewer**: perbaikan gesture swipe up/down liar ke koordinat layar `rawX`/`rawY`, penggunaan `TextureView` (`vp_texture_player_view.xml`) agar animasi video satu layer mulus tanpa efek 2 layer, serta penyembunyian `posterView` saat frame pertama video tampil.

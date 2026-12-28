@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.2",
+        "channel": "Beta",
+        "date": "2026-12-28",
+        "highlights": [
+            "Hotfix pemutar video Webapp & Desktop (sinkronisasi dengan Backend v3.8.2).",
+            "Perbaikan video-player.js dan video-player.css untuk stabilitas pemutaran dan tampilan di Backend Web & Desktop Companion UI."
+        ]
+    },
+    {
         "version": "5.6.1",
         "channel": "Beta",
         "date": "2026-12-28",

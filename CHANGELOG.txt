@@ -1,4 +1,12 @@
 ===================================================
+[v5.6.1 - Beta] - 2026-12-28
+Catatan:
+- Hotfix Unified Video Player & Android Native Viewer (Backend v3.8.1 & Android v1.8.1).
+- Android Native Viewer: swipe up/down memakai rawX/rawY (anti-osilasi), TextureView (vp_texture_player_view.xml) tanpa efek 2 layer, dan sembunyikan posterView setelah frame pertama.
+- Backend & Web/Desktop Video Player: perbaikan scope stream token target_path di video_player.py & video-player.js.
+===================================================
+
+===================================================
 [v5.6.0 - Beta] - 2026-12-28
 Catatan:
 - Rilis fitur Unified Video Player & Native Photo/Video Gallery Viewer (Backend v3.8.0 & Android v1.8.0).

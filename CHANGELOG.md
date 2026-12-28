@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v5.6.1 - Beta] - 2026-12-28
+- Hotfix **Unified Video Player & Android Native Viewer** (sinkronisasi dengan Backend `v3.8.1` dan Android `v1.8.1`).
+- **Android Native Viewer**: perbaikan gesture swipe up/down liar ke koordinat layar `rawX`/`rawY`, penggunaan `TextureView` (`vp_texture_player_view.xml`) agar animasi video satu layer mulus tanpa efek 2 layer, serta penyembunyian `posterView` saat frame pertama video tampil.
+- **Backend & Web/Desktop Video Player**: perbaikan otorisasi scope stream token (`target_path`) di `video_player.py` & sinkronisasi `video-player.js`.
+
 ## [v5.6.0 - Beta] - 2026-12-28
 - Rilis fitur **Unified Video Player & Native Photo/Video Gallery Viewer** (sinkronisasi dengan Backend `v3.8.0` dan Android `v1.8.0`).
 - **Backend Video Engine (`video_player.py`)**: hybrid *direct / remux / transcode* via `ffmpeg`/`ffprobe`, auto-discovery subtitle sidecar (`.srt`/`.vtt`), konversi SRT ke VTT, serta persistensi *resume progress* per akun di SQLite backend.

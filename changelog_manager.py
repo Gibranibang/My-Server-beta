@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.1",
+        "channel": "Beta",
+        "date": "2026-12-28",
+        "highlights": [
+            "Hotfix Unified Video Player & Android Native Viewer (sinkronisasi dengan Backend v3.8.1 dan Android v1.8.1).",
+            "Android Native Viewer: perbaikan swipe up/down liar menggunakan rawX/rawY, perpindahan ke TextureView (vp_texture_player_view.xml) agar animasi video satu layer tanpa ghost/2 layer, serta penutupan posterView setelah frame pertama video dirender.",
+            "Backend Video Player (video_player.py) & Web/Desktop (video-player.js): perbaikan otorisasi scope stream token (target_path) beserta unit test."
+        ]
+    },
+    {
         "version": "5.6.0",
         "channel": "Beta",
         "date": "2026-12-28",

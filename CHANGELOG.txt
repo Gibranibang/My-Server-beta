@@ -1,4 +1,13 @@
 ===================================================
+[v5.6.3 - Beta] - 2026-12-28
+Catatan:
+- Hotfix Thumbnail Lagu & Ikon APK di File Manager (Backend v3.8.3 & Android v1.8.2).
+- File Manager (Grid, List, Recent, & Dock Search) kini menampilkan cover/thumbnail lagu dan ikon launcher .apk dengan fallback ikon yang rapi.
+- Backend (storage.py): ekstraksi ikon APK murni via zipfile (standar & AAPT2/R8) dengan dukungan transparansi RGBA dan cache disk.
+- Android (MainActivity.kt): ekstraksi ikon APK lokal via PackageManager.getPackageArchiveInfo dengan output PNG transparan.
+===================================================
+
+===================================================
 [v5.6.2 - Beta] - 2026-12-28
 Catatan:
 - Hotfix pemutar video Webapp & Desktop (Backend v3.8.2).

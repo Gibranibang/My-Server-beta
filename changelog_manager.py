@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.3",
+        "channel": "Beta",
+        "date": "2026-12-28",
+        "highlights": [
+            "Hotfix Thumbnail Lagu & Ikon APK di File Manager (sinkronisasi dengan Backend v3.8.3 dan Android v1.8.2).",
+            "File Manager (Grid, List, Recent, & Dock Search): menampilkan cover/thumbnail lagu dan ikon launcher .apk secara otomatis dengan fallback ikon sesuai Design System My-Server.",
+            "Backend (storage.py) & Android (MainActivity.kt): ekstraksi ikon APK murni berbasis zipfile (standar & AAPT2/R8, transparansi RGBA) dan PackageManager.getPackageArchiveInfo."
+        ]
+    },
+    {
         "version": "5.6.2",
         "channel": "Beta",
         "date": "2026-12-28",

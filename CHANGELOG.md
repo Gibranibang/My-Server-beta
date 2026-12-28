@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v5.6.3 - Beta] - 2026-12-28
+- Hotfix **Thumbnail Lagu & Ikon APK di File Manager** (sinkronisasi dengan Backend `v3.8.3` dan Android `v1.8.2`).
+- **File Manager (Grid, List, Recent, & Dock Search)**: menampilkan cover/thumbnail lagu dan ikon launcher `.apk` secara otomatis dengan fallback ikon yang selaras Design System My-Server.
+- **Backend & Android**: ekstraksi ikon APK murni berbasis `zipfile` (mendukung APK standar & AAPT2/R8 ter-obfuscate, menjaga transparansi RGBA) di `storage.py`, serta ekstraksi ikon APK lokal via `PackageManager.getPackageArchiveInfo` di `MainActivity.kt`.
+
 ## [v5.6.2 - Beta] - 2026-12-28
 - Hotfix pemutar video Webapp & Desktop (sinkronisasi dengan Backend `v3.8.2`).
 - Perbaikan `video-player.js` dan `video-player.css` untuk stabilitas pemutaran dan tampilan di Backend Web & Desktop Companion UI.

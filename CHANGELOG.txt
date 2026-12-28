@@ -1,4 +1,12 @@
 ===================================================
+[v5.6.4 - Beta] - 2026-12-28
+Catatan:
+- Hotfix Romanisasi Lirik Multi-Aksara & Font Doto Video Player (Backend v3.8.4 & Android v1.8.3).
+- Lyrics Romanization: engine server-side multi-aksara (pykakasi, pypinyin, Hangul, Cyrillic RU/UK/SR, anyascii) + guard frontend anti-campuran Kanji + Romaji & refresh cache lokal otomatis.
+- Video Player: font Doto diterapkan pada pill counter (0 / 0) & timestamp video di Android Native, warna teks pill counter dikembalikan ke putih (#FFFFFF) di semua platform.
+===================================================
+
+===================================================
 [v5.6.3 - Beta] - 2026-12-28
 Catatan:
 - Hotfix Thumbnail Lagu & Ikon APK di File Manager (Backend v3.8.3 & Android v1.8.2).

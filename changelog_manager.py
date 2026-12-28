@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.4",
+        "channel": "Beta",
+        "date": "2026-12-28",
+        "highlights": [
+            "Hotfix Romanisasi Lirik Multi-Aksara & Font Doto Video Player (sinkronisasi dengan Backend v3.8.4 dan Android v1.8.3).",
+            "Lyrics Romanization: engine server-side multi-aksara (pykakasi untuk Jepang, pypinyin untuk Mandarin, Hangul, Cyrillic RU/UK/SR, anyascii untuk aksara lain) + auto-installer OTA + guard frontend anti-campuran Kanji dan Romaji.",
+            "Video Player: font Doto diterapkan pada pill counter (0 / 0) & timestamp video di Android Native, dan warna teks pill counter dikembalikan ke putih (#FFFFFF) di Android, Web, serta Desktop."
+        ]
+    },
+    {
         "version": "5.6.3",
         "channel": "Beta",
         "date": "2026-12-28",

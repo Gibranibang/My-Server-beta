@@ -1,5 +1,10 @@
 # Changelog MyServer Desktop
 
+## [v5.6.4 - Beta] - 2026-12-28
+- Hotfix **Romanisasi Lirik Multi-Aksara & Font Doto Video Player** (sinkronisasi dengan Backend `v3.8.4` dan Android `v1.8.3`).
+- **Lyrics Romanization**: konversi server-side untuk Jepang (Kanji+Kana via `pykakasi`), Mandarin (Hanzi via `pypinyin`), Korea (Hangul), Rusia/Ukraina/Serbia (Cyrillic), dan aksara lain (`anyascii`), ditambah guard frontend agar tidak pernah muncul teks campur aduk Kanji + Romaji.
+- **Video Player**: penerapan font **Doto** (`doto.ttf`) pada pill `0 / 0` dan timestamp video di Android Native, serta warna teks pill counter dikembalikan ke **putih** (`#FFFFFF`) di Android, Web, dan Desktop.
+
 ## [v5.6.3 - Beta] - 2026-12-28
 - Hotfix **Thumbnail Lagu & Ikon APK di File Manager** (sinkronisasi dengan Backend `v3.8.3` dan Android `v1.8.2`).
 - **File Manager (Grid, List, Recent, & Dock Search)**: menampilkan cover/thumbnail lagu dan ikon launcher `.apk` secara otomatis dengan fallback ikon yang selaras Design System My-Server.

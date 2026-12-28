@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.5.1",
+        "channel": "Beta",
+        "date": "2026-12-28",
+        "highlights": [
+            "Hotfix sinkronisasi dengan My-Server Backend v3.7.1 dan Android v1.7.1.",
+            "Music Player: perbaikan scan musik server (endpoint rekursif tunggal tanpa batas 240 folder, auto-refresh cache >10 menit, fallback Auto ke Downloads/Downtify) serta perbaikan glitch album art Guest di Listen Together saat Next/Prev dan room_state masuk.",
+            "Document Scanner OCR & Filter: auto-installer on-demand tesseract-ocr (ind+eng) dan pypdf untuk container ZimaOS lama hasil OTA (POST /api/v1/doc-scanner/ocr/install), perbaikan filter B&W (soft-threshold adaptif anti-bintik) dan Magic Color (white-balance hibrida kertas putih bersih tanpa geser hue).",
+            "Document Scanner UI & Deteksi Kertas: algoritma multi-cue deteksi batas dokumen (Convex Hull + capped Otsu + Fast Hough fallback, error <1.5%), perbaikan tombol (Open Server Folder, Rotate 90°, Live View, Share, Picker 404 fallback, live slider), modal konfirmasi Discard selaras Design System My-Server, dan pemindahan tombol Change Save Paths ke bawah ringkasan Save To."
+        ]
+    },
+    {
         "version": "5.5.0",
         "channel": "Beta",
         "date": "2026-12-28",

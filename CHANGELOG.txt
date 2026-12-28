@@ -1,4 +1,13 @@
 ===================================================
+[v5.5.1 - Beta] - 2026-12-28
+Catatan:
+- Hotfix sinkronisasi dengan My-Server Backend v3.7.1 & Android v1.7.1.
+- Music Player: scan musik server rekursif tunggal (tanpa batas 240 folder, auto-refresh >10 menit, Downloads/Downtify), dan perbaikan glitch album art Guest Listen Together saat Next/Prev + room_state.
+- Document Scanner OCR & Filter: auto-installer on-demand tesseract-ocr (ind+eng) + pypdf (POST /api/v1/doc-scanner/ocr/install), serta upgrade filter B&W adaptif bersih & Magic Color white-balance hibrida.
+- Document Scanner UI & Deteksi Kertas: deteksi batas dokumen multi-cue (<1.5% error), perbaikan tombol (Open Folder, Rotate 90°, Live View, Share, Picker 404, live slider), modal Discard selaras Design System, dan tombol Change Save Paths di bawah ringkasan Save To.
+===================================================
+
+===================================================
 [v5.5.0 - Beta] - 2026-12-28
 Catatan:
 - Sinkronisasi rilis besar dengan My-Server Backend v3.7.0 & Android v1.7.0.

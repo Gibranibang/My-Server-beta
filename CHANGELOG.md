@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.5.1 - Beta] - 2026-12-28
+- Hotfix sinkronisasi dengan My-Server Backend `v3.7.1` dan Android `v1.7.1`.
+- **Music Player**: endpoint scan rekursif tunggal server (tanpa batas 240 folder, auto-refresh cache `>10 menit`, fallback Auto ke `Downloads`/`Downtify`), serta perbaikan glitch album art **Guest Listen Together** saat Next/Prev & `room_state` masuk.
+- **Document Scanner OCR & Filter**: auto-installer on-demand `tesseract-ocr` (`ind+eng`) + `pypdf` pada container OTA lama (`POST /api/v1/doc-scanner/ocr/install`), serta upgrade filter **B&W** (soft-threshold adaptif bersih tanpa bintik) dan **Magic Color** (white-balance hibrida + white-clip kertas putih bersih).
+- **Document Scanner UI & Deteksi Kertas**: deteksi batas kertas multi-cue (Convex Hull + capped Otsu + Fast Hough, akurasi error `<1.5%`), perbaikan tombol (*Open Server Folder*, *Rotate 90°*, *Live View*, *Share*, *Picker 404 fallback*, live slider), modal konfirmasi *Discard* selaras Design System My-Server, dan pemindahan tombol **Change Save Paths** ke bawah ringkasan **Save To**.
+
 ## [v5.5.0 - Beta] - 2026-12-28
 - Sinkronisasi rilis besar dengan My-Server Backend `v3.7.0` dan Android `v1.7.0`.
 - **Document Scanner full-page (`#docScannerView`)** di menu **Tools**: Capture OS HDR, Live View dengan **real-time Sobel edge tracking**, multi-import Gallery & File Manager (maks 30 halaman), Studio Crop 4 sudut + Magnifier Loupe, 5 filter bebas halo (*Original*, *Magic Color*, *Document*, *Grayscale*, *B&W*) + slider tuning, grid tombol simetris `3x2`, ekspor PDF (`Auto Fit`/`A4`/`Letter`) / JPG / PNG, dan **toggle OCR server-side opsional** (default OFF, `ind+eng`).

@@ -1387,6 +1387,50 @@ async fn open_backend_window(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_backend_window_with_intent(
+    app: AppHandle,
+    intent: serde_json::Value,
+) -> Result<(), String> {
+    let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+    let _ = proxy.refresh_profiles_from_core().await;
+    open_or_focus_backend_window(&app, true)?;
+    backend_proxy::emit_backend_open_intent(&app, &intent);
+    Ok(())
+}
+
+fn start_backend_intent_worker(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            let res = match call_core_api(
+                "backend/pending_intents".to_string(),
+                serde_json::json!({}),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let Some(arr) = res.get("intents").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if arr.is_empty() {
+                continue;
+            }
+            let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
+            let _ = proxy.refresh_profiles_from_core().await;
+            for intent in arr {
+                let _ = open_or_focus_backend_window(&app, true);
+                let action = intent.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if action != "focus" {
+                    backend_proxy::emit_backend_open_intent(&app, intent);
+                }
+            }
+        }
+    });
+}
+
+#[tauri::command]
 fn hide_backend_window(app: AppHandle) -> Result<(), String> {
     if let Some(wv) = app.get_webview_window("backend-window") {
         snapshot_backend_window_bounds(&wv, true);
@@ -1973,6 +2017,7 @@ pub fn run() {
                 std::io::Error::other(e)
             })?;
             app.manage(proxy_state.clone());
+            start_backend_intent_worker(app.handle().clone());
 
             if let Some(action) = cli_explorer_action {
                 if !open_wizard {
@@ -1983,18 +2028,23 @@ pub fn run() {
                 }
             }
 
+            let open_dashboard_on_launch = cfg_opt
+                .as_ref()
+                .and_then(|val| val.get("open_dashboard_on_launch"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let preload_backend = cfg_opt
                 .as_ref()
                 .and_then(|val| val.get("backend_preload_on_startup"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if preload_backend && !open_wizard {
+            if (open_dashboard_on_launch || preload_backend) && !open_wizard {
                 let app_handle = app.handle().clone();
                 let proxy_clone = proxy_state.clone();
                 tauri::async_runtime::spawn(async move {
                     if wait_for_core_service_ready(15000).await {
                         let _ = proxy_clone.refresh_profiles_from_core().await;
-                        let _ = open_or_focus_backend_window(&app_handle, false);
+                        let _ = open_or_focus_backend_window(&app_handle, open_dashboard_on_launch);
                     }
                 });
             }
@@ -2113,6 +2163,7 @@ pub fn run() {
             get_transfer_window_state,
             open_backend_window,
             hide_backend_window,
+            open_backend_window_with_intent,
             get_backend_bootstrap,
             sync_backend_profiles,
             resolve_active_backend_route,

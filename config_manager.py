@@ -553,7 +553,7 @@ def get_default_config():
         "language": "en",
         "notifications_enabled": True,
         "popup_alerts_enabled": False,
-        "auto_update_enabled": False,
+        "auto_check_update": True,
         "auto_clean_cache": False,
         "open_dashboard_on_launch": False
     }

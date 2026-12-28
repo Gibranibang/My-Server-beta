@@ -136,6 +136,16 @@
       return invokeCmd('hide_backend_window', {});
     },
 
+    openWithIntent: function (intent) {
+      return invokeCmd('open_backend_window_with_intent', { intent: intent || {} });
+    },
+
+    consumePendingOpenIntent: function () {
+      var pending = window.__MYSERVER_PENDING_OPEN_INTENT__ || null;
+      window.__MYSERVER_PENDING_OPEN_INTENT__ = null;
+      return pending;
+    },
+
     getDefaultScanDir: function () {
       return invokeCmd('get_desktop_scan_default_dir', {});
     },

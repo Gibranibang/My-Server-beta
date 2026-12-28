@@ -7,14 +7,17 @@ and exponential SSE reconnect backoff.
 
 import ctypes
 import hashlib
+import ipaddress
 import json
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -78,8 +81,41 @@ def _ensure_session_scope(conn: dict) -> tuple:
     return scope
 
 
-def _get_device_id() -> str:
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _build_ssl_context(url: str):
+    """Allow self-signed TLS only on private/LAN/local HTTPS hosts; enforce strict TLS on public WAN."""
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        if parsed.scheme.lower() != "https":
+            return None
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not host:
+            return None
+        is_local = host == "localhost" or host.endswith(".local") or host.endswith(".lan")
+        if not is_local:
+            try:
+                ip = ipaddress.ip_address(host)
+                is_local = ip.is_private or ip.is_loopback or ip.is_link_local or (ip.version == 4 and ip in _CGNAT_NET)
+            except ValueError:
+                is_local = False
+        if not is_local:
+            return None
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    except Exception:
+        return None
+
+
+def _get_device_id(conn: dict = None) -> str:
     global _CACHED_DEVICE_ID
+    if isinstance(conn, dict):
+        conn_dev_id = str(conn.get("device_id") or "").strip()
+        if conn_dev_id:
+            return conn_dev_id[:64]
     if _CACHED_DEVICE_ID:
         return _CACHED_DEVICE_ID
     id_path = os.path.join(os.path.expanduser("~"), ".myserver_clipboard_device_id")
@@ -462,6 +498,7 @@ def _push_image_to_backend(
     image_bytes: bytes,
     filename: str = "",
     mime_type: str = "image/png",
+    device_id: str = "",
 ) -> bool:
     global _LAST_SENT_IMAGE_HASH
     if not image_bytes or len(image_bytes) > _MAX_IMAGE_BYTES:
@@ -473,10 +510,11 @@ def _push_image_to_backend(
         fname,
         device_name=_get_device_name(),
         mime_type=mime_type,
-        device_id=_get_device_id(),
+        device_id=device_id or _get_device_id(),
     )
+    push_url = f"{backend_url}/api/v1/clipboard/push"
     req = urllib.request.Request(
-        f"{backend_url}/api/v1/clipboard/push",
+        push_url,
         data=body,
         method="POST",
         headers={
@@ -485,7 +523,7 @@ def _push_image_to_backend(
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=20, context=_build_ssl_context(push_url)) as resp:
             return 200 <= getattr(resp, "status", 200) < 300
     except Exception:
         return False
@@ -514,7 +552,7 @@ def push_image_file_to_backend(get_connection_fn, file_path: str):
         if not raw or len(raw) > _MAX_IMAGE_BYTES:
             return False, "Image exceeds 15 MB limit."
         fname = os.path.basename(clean_path)
-        ok = _push_image_to_backend(backend_url, token, raw, filename=fname, mime_type=mime)
+        ok = _push_image_to_backend(backend_url, token, raw, filename=fname, mime_type=mime, device_id=_get_device_id(conn))
         return (True, fname) if ok else (False, "Failed to upload image to MyServer Backend.")
     except Exception as exc:
         return False, str(exc)
@@ -530,7 +568,7 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict
             return
         remote_dev_id = str(item.get("device_id") or "").strip()
         if remote_dev_id:
-            if remote_dev_id == _get_device_id():
+            if remote_dev_id == _get_device_id(conn):
                 return
         elif str(item.get("device_name") or "").strip().lower() == "desktop":
             return
@@ -566,7 +604,7 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict
                 full_url = f"{backend_url.rstrip('/')}{img_url}"
                 req = urllib.request.Request(full_url, headers={"Authorization": f"Bearer {token}"})
                 try:
-                    with urllib.request.urlopen(req, timeout=15) as resp:
+                    with urllib.request.urlopen(req, timeout=15, context=_build_ssl_context(full_url)) as resp:
                         raw = resp.read(_MAX_IMAGE_BYTES + 1)
                     if raw and len(raw) <= _MAX_IMAGE_BYTES:
                         _LAST_REMOTE_WRITE_TS = time.monotonic()
@@ -622,11 +660,12 @@ def _poll_latest_loop(get_connection_fn):
             token = str(conn.get("token") or "").strip()
             if not backend_url or not token:
                 continue
+            latest_url = f"{backend_url}/api/v1/clipboard/latest"
             req = urllib.request.Request(
-                f"{backend_url}/api/v1/clipboard/latest",
+                latest_url,
                 headers={"Authorization": f"Bearer {token}"},
             )
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with urllib.request.urlopen(req, timeout=6, context=_build_ssl_context(latest_url)) as resp:
                 data = json.loads(resp.read(262144).decode("utf-8", errors="replace"))
             if not _should_accept_clip_payload(data, conn):
                 continue
@@ -655,14 +694,15 @@ def _sse_loop(get_connection_fn):
                 _RECONNECT_WAKE.wait(5.0)
                 continue
 
+            sse_url = f"{backend_url}/api/v1/events/stream"
             req = urllib.request.Request(
-                f"{backend_url}/api/v1/events/stream",
+                sse_url,
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Accept": "text/event-stream",
                 },
             )
-            with urllib.request.urlopen(req, timeout=45) as resp:
+            with urllib.request.urlopen(req, timeout=45, context=_build_ssl_context(sse_url)) as resp:
                 with _ACTIVE_SSE_RESP_LOCK:
                     _ACTIVE_SSE_RESP = resp
                 _SSE_CONNECTED.set()
@@ -742,7 +782,7 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
                     h = hashlib.sha256(png_bytes).hexdigest()
                     if h != last_seen_img_hash and h != _LAST_WRITTEN_IMAGE_HASH:
                         last_seen_img_hash = h
-                        _push_image_to_backend(backend_url, token, png_bytes)
+                        _push_image_to_backend(backend_url, token, png_bytes, device_id=_get_device_id(conn))
             elif _clipboard_has_format(_CF_UNICODETEXT):
                 if not conn.get("send_text", True):
                     continue
@@ -757,12 +797,13 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
                         {
                             "kind": "text",
                             "text": cur[:100000],
-                            "device_id": _get_device_id(),
+                            "device_id": _get_device_id(conn),
                             "device_name": _get_device_name(),
                         }
                     ).encode("utf-8")
+                    push_url = f"{backend_url}/api/v1/clipboard/push"
                     req = urllib.request.Request(
-                        f"{backend_url}/api/v1/clipboard/push",
+                        push_url,
                         data=payload,
                         method="POST",
                         headers={
@@ -770,18 +811,45 @@ def _desktop_clipboard_watch_loop(get_connection_fn):
                             "Content-Type": "application/json",
                         },
                     )
-                    with urllib.request.urlopen(req, timeout=8):
+                    with urllib.request.urlopen(req, timeout=8, context=_build_ssl_context(push_url)):
                         pass
         except Exception:
             pass
 
 
-def start_clipboard_sync_worker(get_connection_fn) -> None:
+def set_external_sse_connected(connected: bool) -> None:
+    """Signal whether the host service's shared SSE stream is currently connected."""
+    if connected:
+        _SSE_CONNECTED.set()
+    else:
+        _SSE_CONNECTED.clear()
+
+
+def handle_external_sse_event(event_type: str, payload: dict, conn: dict) -> bool:
+    """Process a clipboard_updated event delivered by the host service's shared SSE stream."""
+    if event_type != "clipboard_updated" or not isinstance(payload, dict):
+        return False
+    cfg_conn = conn if isinstance(conn, dict) else {}
+    if not cfg_conn.get("receive_text", True) and not cfg_conn.get("receive_image", True):
+        return False
+    backend_url, token, _active_user = _ensure_session_scope(cfg_conn)
+    if not backend_url or not token:
+        return False
+    if not _should_accept_clip_payload(payload, cfg_conn):
+        return False
+    item = _extract_clip_item(payload)
+    if not item:
+        return False
+    _handle_clipboard_event(backend_url, token, item, cfg_conn)
+    return True
+
+
+def start_clipboard_sync_worker(get_connection_fn, use_external_sse: bool = False) -> None:
     global _WORKER_THREAD, _POLL_THREAD, _WATCHER_THREAD, _WORKER_START_TS
     with _START_LOCK:
         _STOP_EVENT.clear()
         _WORKER_START_TS = int(time.time())
-        if _WORKER_THREAD is None or not _WORKER_THREAD.is_alive():
+        if not use_external_sse and (_WORKER_THREAD is None or not _WORKER_THREAD.is_alive()):
             _WORKER_THREAD = threading.Thread(
                 target=_sse_loop,
                 args=(get_connection_fn,),

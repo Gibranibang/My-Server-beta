@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.6.0 - Beta] - 2026-12-28
+- Rilis fitur **Unified Video Player & Native Photo/Video Gallery Viewer** (sinkronisasi dengan Backend `v3.8.0` dan Android `v1.8.0`).
+- **Backend Video Engine (`video_player.py`)**: hybrid *direct / remux / transcode* via `ffmpeg`/`ffprobe`, auto-discovery subtitle sidecar (`.srt`/`.vtt`), konversi SRT ke VTT, serta persistensi *resume progress* per akun di SQLite backend.
+- **Unified Media Viewer Webapp & Desktop (`video-player.js/css`)**: mode inline terpadu foto & video, swipe gesture & FLIP animation, seekbar **Material Round**, swipe vertikal aktif hanya saat HUD tampil (terkunci saat HUD hidden), serta tombol hapus riwayat Document Scanner.
+- **Android Native Unified Viewer & Phone Backup Fixes**: komponen native `ZoomablePhotoView`, `MediaPhotoLoader`, `MediaViewerSessionStore`, dan `MaterialRoundSeekBar` pada `NativeVideoPlayerActivity.kt`, plus perbaikan Phone Backup (pemisahan `HTTP 401` vs `403`, fail-closed `check-hashes`, migrasi profil user-scoped, auto-select disk non-admin, dan fallback `backendOrigin`).
+
 ## [v5.5.1 - Beta] - 2026-12-28
 - Hotfix sinkronisasi dengan My-Server Backend `v3.7.1` dan Android `v1.7.1`.
 - **Music Player**: endpoint scan rekursif tunggal server (tanpa batas 240 folder, auto-refresh cache `>10 menit`, fallback Auto ke `Downloads`/`Downtify`), serta perbaikan glitch album art **Guest Listen Together** saat Next/Prev & `room_state` masuk.

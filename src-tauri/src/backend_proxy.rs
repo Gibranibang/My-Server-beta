@@ -235,6 +235,19 @@ pub fn emit_backend_route_changed(app: &AppHandle, payload: &serde_json::Value) 
     emit_backend_event(app, "myserver:backend-route-changed", payload);
 }
 
+pub fn emit_backend_open_intent(app: &AppHandle, payload: &serde_json::Value) {
+    let Ok(json_str) = serde_json::to_string(payload) else {
+        return;
+    };
+    let script = format!(
+        "(function(){{try{{var d={};window.__MYSERVER_PENDING_OPEN_INTENT__=d;window.dispatchEvent(new CustomEvent('myserver:open-intent',{{detail:d}}));}}catch(e){{}}}})();",
+        json_str
+    );
+    if let Some(wv) = app.get_webview_window("backend-window") {
+        let _ = wv.eval(&script);
+    }
+}
+
 fn spawn_route_refresh(state: &BackendProxyState, profile: &BackendProfile) {
     let profile_id = profile.id.clone();
     let prof_clone = profile.clone();

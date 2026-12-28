@@ -845,6 +845,29 @@
     } catch (_) {}
   }
 
+  function handleBackendOpenIntent(intent) {
+    if (!intent || typeof intent !== 'object') return;
+    var action = String(intent.action || '').trim().toLowerCase();
+    if (action === 'focus') return;
+    var relPath = String(intent.path || intent.relative_path || '').trim();
+    if (!relPath) return;
+    var startSec = Math.max(0, Math.floor(Number(intent.start_seconds || intent.t || 0)));
+    var isDir = Boolean(intent.is_dir || action === 'open_folder');
+    try {
+      if (isDir) {
+        window.location.hash = '#view=explorer&path=' + encodeURIComponent(relPath);
+        if (typeof navigateToPath === 'function') {
+          navigateToPath(relPath);
+        }
+      } else {
+        window.location.hash = '#view=explorer&open=' + encodeURIComponent(relPath) + (startSec > 0 ? '&t=' + startSec : '');
+        if (typeof window.consumePendingHashVideoOpen === 'function') {
+          window.consumePendingHashVideoOpen();
+        }
+      }
+    } catch (_) {}
+  }
+
   function bootstrapDesktopShell() {
     if (desktopState.bootstrapped) return;
     desktopState.bootstrapped = true;
@@ -878,8 +901,20 @@
       .catch(function () {})
       .then(function () {
         if (typeof checkAuthOnLoad === 'function') checkAuthOnLoad();
+        try {
+          if (window.MyServerDesktopBridge && typeof window.MyServerDesktopBridge.consumePendingOpenIntent === 'function') {
+            var pending = window.MyServerDesktopBridge.consumePendingOpenIntent();
+            if (pending) {
+              setTimeout(function () { handleBackendOpenIntent(pending); }, 120);
+            }
+          }
+        } catch (_) {}
       });
   }
+
+  window.addEventListener('myserver:open-intent', function (ev) {
+    handleBackendOpenIntent(ev && ev.detail ? ev.detail : null);
+  });
 
   window.addEventListener('myserver:backend-route-changed', function (ev) {
     applyRouteUpdateEvent(ev && ev.detail ? ev.detail : null);
@@ -914,6 +949,7 @@
     syncRouteFromHeader: syncRouteFromHeader,
     resolveActiveRouteAndSync: resolveActiveRouteAndSync,
     previewBackendUrl: previewBackendUrl,
+    handleBackendOpenIntent: handleBackendOpenIntent,
     getActiveServer: getActiveServer,
     getActiveServerId: function () { return desktopState.activeServerId || ''; }
   };

@@ -1421,6 +1421,10 @@ export function createRealApi(): CompanionApi {
         const api = await getPyApi()
         if (api && api.open_file_manager) {
           const res = await api.open_file_manager()
+          if (res && typeof res === "object" && (res as any).success !== false && (res as any).target === "backend" && (res as any).native_tauri && getTauriInvoke()) {
+            const nativeRes = await this.openBackendFileManager?.()
+            return normalizeExplorerOpenResult(nativeRes ?? { success: true })
+          }
           return normalizeExplorerOpenResult(res)
         }
         return { success: false, error: "Core API unavailable" }

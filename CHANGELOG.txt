@@ -1,4 +1,13 @@
 ===================================================
+[v5.6.0 - Beta] - 2026-12-28
+Catatan:
+- Rilis fitur Unified Video Player & Native Photo/Video Gallery Viewer (Backend v3.8.0 & Android v1.8.0).
+- Backend Video Engine (video_player.py): hybrid direct/remux/transcode ffmpeg/ffprobe, subtitle sidecar SRT/VTT, dan resume progress per akun di database backend.
+- Unified Media Viewer Webapp & Desktop (video-player.js/css): mode inline foto & video, gesture & FLIP, seekbar Material Round, swipe vertikal terkunci saat HUD hidden, serta hapus riwayat Document Scanner.
+- Android Native Unified Viewer & Phone Backup Fixes: ZoomablePhotoView, MediaPhotoLoader, MediaViewerSessionStore, MaterialRoundSeekBar, plus perbaikan Phone Backup (401 vs 403, fail-closed check-hashes, migrasi profil, auto-select disk non-admin, fallback backendOrigin).
+===================================================
+
+===================================================
 [v5.5.1 - Beta] - 2026-12-28
 Catatan:
 - Hotfix sinkronisasi dengan My-Server Backend v3.7.1 & Android v1.7.1.

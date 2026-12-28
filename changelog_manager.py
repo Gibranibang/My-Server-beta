@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.0",
+        "channel": "Beta",
+        "date": "2026-12-28",
+        "highlights": [
+            "Rilis fitur Unified Video Player & Native Photo/Video Gallery Viewer (sinkronisasi dengan Backend v3.8.0 dan Android v1.8.0).",
+            "Backend Video Engine (video_player.py): hybrid direct/remux/transcode via ffmpeg/ffprobe, auto-discovery subtitle sidecar (.srt/.vtt), konversi SRT->VTT, serta persistensi posisi lanjut putar (resume progress) per akun di database backend.",
+            "Unified Media Viewer Webapp & Desktop (video-player.js/css): mode inline terpadu antara foto & video, swipe gesture FLIP antar media, seekbar Material Round dari Music Player, kontrol swipe vertikal yang terkunci saat HUD disembunyikan, serta tombol hapus riwayat Document Scanner.",
+            "Android Native Unified Viewer & Phone Backup Fixes: integrasi native ZoomablePhotoView, MediaPhotoLoader, MediaViewerSessionStore, dan MaterialRoundSeekBar di NativeVideoPlayerActivity.kt, plus perbaikan Phone Backup (pemisahan HTTP 401 vs 403, fail-closed deduplikasi, migrasi profil, auto-select disk tujuan non-admin, dan fallback backendOrigin)."
+        ]
+    },
+    {
         "version": "5.5.1",
         "channel": "Beta",
         "date": "2026-12-28",

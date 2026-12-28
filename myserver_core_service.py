@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.5.1"
+APP_VERSION_NUMBER = "5.6.0"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2427,7 +2427,7 @@ def _build_load_settings_payload() -> dict:
         "openDashboard": bool(cfg.get("open_dashboard_on_launch", False)),
         "autoMountSmb": bool(cfg.get("auto_mount_smb", True)),
         "autoZeroTier": bool(cfg.get("auto_zerotier", True)),
-        "autoCleanOnExit": bool(cfg.get("auto_clean_cache", True)),
+        "autoCleanOnExit": bool(cfg.get("auto_clean_cache", False)),
         "autoCheckUpdate": bool(cfg.get("auto_check_update", True)),
         "useBetaUpdates": bool(cfg.get("use_beta_updates", False)),
         "clipboardSendText": bool(cfg.get("clipboard_send_text", True)),
@@ -21330,8 +21330,46 @@ def _remote_open_file_via_http(
             _REMOTE_OPEN_INFLIGHT.discard(inflight_key)
 
 
+_BACKEND_WINDOW_INTENT_LOCK = threading.Lock()
+_BACKEND_WINDOW_INTENT_QUEUE = []
+_BACKEND_WINDOW_INTENT_MAX = 16
+
+
+def enqueue_backend_window_intent(intent: dict) -> bool:
+    """Queue a native Tauri backend-window navigation/focus intent (FIFO, capped at 16)."""
+    if not isinstance(intent, dict):
+        return False
+    entry = dict(intent)
+    entry.setdefault("ts", int(time.time()))
+    with _BACKEND_WINDOW_INTENT_LOCK:
+        _BACKEND_WINDOW_INTENT_QUEUE.append(entry)
+        if len(_BACKEND_WINDOW_INTENT_QUEUE) > _BACKEND_WINDOW_INTENT_MAX:
+            del _BACKEND_WINDOW_INTENT_QUEUE[:-_BACKEND_WINDOW_INTENT_MAX]
+    return True
+
+
+def drain_backend_window_intents() -> list:
+    """Atomically drain queued intents for Tauri backend-window."""
+    with _BACKEND_WINDOW_INTENT_LOCK:
+        if not _BACKEND_WINDOW_INTENT_QUEUE:
+            return []
+        items = list(_BACKEND_WINDOW_INTENT_QUEUE)
+        _BACKEND_WINDOW_INTENT_QUEUE.clear()
+        return items
+
+
+def _is_tauri_hosted() -> bool:
+    try:
+        return int(_gui_exe_cache.get("parent_pid", 0) or 0) > 0 or os.environ.get("MYSERVER_TAURI_HOST") == "1"
+    except Exception:
+        return False
+
+
+_CLIPBOARD_CONN_FN = None
+
+
 def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -> bool:
-    """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, desktop_share_save, desktop_cross_open_request, device_revoked, acl_changed)."""
+    """Memproses event SSE Backend (desktop_clipboard_copy, desktop_open_explorer, desktop_share_save, desktop_cross_open_request, device_revoked, acl_changed, clipboard_updated)."""
     supported = (
         "desktop_clipboard_copy",
         "desktop_open_explorer",
@@ -21339,6 +21377,7 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         "desktop_cross_open_request",
         "device_revoked",
         "acl_changed",
+        "clipboard_updated",
     )
     if ev_name not in supported or not data_raw or not isinstance(srv_s, dict):
         return False
@@ -21348,6 +21387,15 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         return False
     if not isinstance(evt_data, dict):
         return False
+    if ev_name == "clipboard_updated":
+        try:
+            import clipboard_sync_manager
+            conn = _CLIPBOARD_CONN_FN() if callable(_CLIPBOARD_CONN_FN) else {}
+            if not conn:
+                conn = {}
+            return bool(clipboard_sync_manager.handle_external_sse_event("clipboard_updated", evt_data, conn))
+        except Exception:
+            return False
     inner = evt_data.get("data") if isinstance(evt_data.get("data"), dict) else evt_data
     event_user = str(inner.get("username") or "").strip().lower()
 
@@ -21572,6 +21620,35 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         except Exception:
             b_url = ""
 
+        # Path 0: Native Tauri backend-window handoff (full VideoPlayerUI + resume sync + scoped token)
+        video_open_mode = str((cfg_s or {}).get("desktop_video_open_mode") or "native_app").strip().lower()
+        if _is_tauri_hosted() and is_video_file and video_open_mode != "external_player":
+            enqueue_backend_window_intent({
+                "action": "open_media",
+                "path": rel_path,
+                "start_seconds": start_seconds,
+                "is_dir": False,
+            })
+            vid_name = os.path.basename(rel_path)
+            if start_seconds > 0:
+                _show_transfer_toast(
+                    "Melanjutkan Video di MyServer",
+                    f"{vid_name} di {_format_hms(start_seconds)}",
+                    "Resuming Video in MyServer",
+                    f"{vid_name} at {_format_hms(start_seconds)}",
+                    level="info",
+                )
+            else:
+                _show_transfer_toast(
+                    "Membuka Video di MyServer",
+                    vid_name,
+                    "Opening Video in MyServer",
+                    vid_name,
+                    level="info",
+                )
+            logger_manager.log_info(f"[SSE] Membuka video di backend-window native: {rel_path} (t={start_seconds}s)")
+            return True
+
         # Path 1: Instant open via mounted Windows SMB drive (editable in-place)
         local_smb = _resolve_mounted_smb_path_for_relative(rel_path)
         if local_smb:
@@ -21606,6 +21683,14 @@ def _process_backend_sse_event(ev_name: str, data_raw: str, srv_s, cfg_s=None) -
         auth_token = str((smb_cfg or {}).get("access_token") or "").strip()
 
         if is_dir:
+            if _is_tauri_hosted():
+                enqueue_backend_window_intent({
+                    "action": "open_folder",
+                    "path": rel_path,
+                    "is_dir": True,
+                })
+                logger_manager.log_info(f"[SSE] Membuka folder di backend-window native: {rel_path}")
+                return True
             if b_url and sys.platform == "win32":
                 folder_url = f"{b_url.rstrip('/')}/#view=explorer&path={urllib.parse.quote(rel_path)}"
                 try:
@@ -28901,6 +28986,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             self._send_json(_build_backend_profiles_snapshot())
             return
 
+        if path == "/api/backend/pending_intents":
+            self._send_json({"success": True, "intents": drain_backend_window_intents()})
+            return
+
         if path in ("/api/state", "/api/get_state"):
 
 
@@ -29498,6 +29587,17 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     backend_u = _get_active_server_backend_url(cfg, target_server_id=(srv.get("id") if srv else None))
                     if backend_u:
                         target_url = backend_u.rstrip("/") + "/"
+                        if _is_tauri_hosted() and path == "/api/open_dashboard":
+                            enqueue_backend_window_intent({"action": "focus"})
+                            self._send_json({
+                                "success": True,
+                                "message": "Opening native Backend window",
+                                "url": target_url,
+                                "title": win_title or (f"{srv.get('name', 'MyServer')} Backend Dashboard" if srv else "MyServer Backend"),
+                                "target": "backend",
+                                "native_tauri": True,
+                            })
+                            return
                         if not win_title and srv:
                             win_title = f"{srv.get('name', 'MyServer')} Backend Dashboard"
                 if not target_url or target_url == "server" or "127.0.0.1" in target_url:
@@ -31329,6 +31429,14 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     srv_name = srv.get("name", "MyServer") if srv else "MyServer"
 
                     fm_url = clean_burl + "/"
+
+                    if _is_tauri_hosted():
+
+                        enqueue_backend_window_intent({"action": "focus"})
+
+                        self._send_json({"success": True, "target": "backend", "url": fm_url, "native_tauri": True})
+
+                        return
 
                     spawn_app_window(fm_url, f"{srv_name} Backend Files")
 
@@ -35965,6 +36073,8 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                 path = "/api/open_backend_file_manager"
             elif ep in ("backend/profiles", "backend_profiles"):
                 path = "/api/backend/profiles"
+            elif ep in ("backend/pending_intents", "backend_pending_intents"):
+                path = "/api/backend/pending_intents"
             elif ep in ("backend/route_state", "backend_route_state"):
                 if isinstance(body.get("payload"), dict):
                     body = {**body, **body["payload"]}
@@ -36350,6 +36460,10 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/backend/profiles":
             self._send_json(_build_backend_profiles_snapshot())
+            return
+
+        if path == "/api/backend/pending_intents":
+            self._send_json({"success": True, "intents": drain_backend_window_intents()})
             return
 
         if path == "/api/backend/route_state":
@@ -40640,6 +40754,11 @@ def _backend_sse_listener_loop():
                 with _SSE_ACTIVE_RESP_LOCK:
                     _SSE_ACTIVE_RESP = resp
                     _SSE_CONNECTED_META = {"url": connected_url, "token": tok, "device_id": _sse_dev_id}
+                try:
+                    import clipboard_sync_manager
+                    clipboard_sync_manager.set_external_sse_connected(True)
+                except Exception:
+                    pass
                 current_ev_name = ""
                 for raw_line in resp:
                     cfg_now = config_manager.load_or_create_config() if config_manager else {}
@@ -40691,6 +40810,11 @@ def _backend_sse_listener_loop():
                 continue
             _SSE_CONFIG_RECONNECT_NEEDED.wait(30.0)
         finally:
+            try:
+                import clipboard_sync_manager
+                clipboard_sync_manager.set_external_sse_connected(False)
+            except Exception:
+                pass
             with _SSE_ACTIVE_RESP_LOCK:
                 _SSE_ACTIVE_RESP = None
                 _SSE_CONNECTED_META = {}
@@ -41740,10 +41864,12 @@ if __name__ == "__main__":
                 else:
                     creds = config_manager.get_server_credentials(srv) if (srv and hasattr(config_manager, "get_server_credentials")) else {}
                     uname = str((creds or {}).get("username") or "").strip().lower()
+                ident_clip = _get_desktop_device_identity()
                 return {
                     "backend_url": url,
                     "token": tok or "",
                     "username": uname,
+                    "device_id": str(ident_clip.get("device_id") or "").strip(),
                     "send_text": bool(cfg.get("clipboard_send_text", True)),
                     "receive_text": bool(cfg.get("clipboard_receive_text", True)),
                     "send_image": bool(cfg.get("clipboard_send_image", True)),
@@ -41751,7 +41877,30 @@ if __name__ == "__main__":
                 }
             except Exception:
                 return {}
-        clipboard_sync_manager.start_clipboard_sync_worker(_get_clip_conn)
+        _CLIPBOARD_CONN_FN = _get_clip_conn
+        clipboard_sync_manager.start_clipboard_sync_worker(_get_clip_conn, use_external_sse=True)
+    except Exception:
+        pass
+
+    try:
+        import atexit as _atexit
+
+        def _run_auto_clean_on_exit():
+            try:
+                cfg_exit = config_manager.load_or_create_config() if config_manager else {}
+                if bool((cfg_exit or {}).get("auto_clean_cache", False)):
+                    try:
+                        clean_webview_cache()
+                    except Exception:
+                        pass
+                    try:
+                        cleanup_temp_update_artifacts()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
+        _atexit.register(_run_auto_clean_on_exit)
     except Exception:
         pass
 

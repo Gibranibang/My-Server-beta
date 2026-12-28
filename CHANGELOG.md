@@ -1,5 +1,11 @@
 # Changelog MyServer Desktop
 
+## [v5.5.0 - Beta] - 2026-12-28
+- Sinkronisasi rilis besar dengan My-Server Backend `v3.7.0` dan Android `v1.7.0`.
+- **Document Scanner full-page (`#docScannerView`)** di menu **Tools**: Capture OS HDR, Live View dengan **real-time Sobel edge tracking**, multi-import Gallery & File Manager (maks 30 halaman), Studio Crop 4 sudut + Magnifier Loupe, 5 filter bebas halo (*Original*, *Magic Color*, *Document*, *Grayscale*, *B&W*) + slider tuning, grid tombol simetris `3x2`, ekspor PDF (`Auto Fit`/`A4`/`Letter`) / JPG / PNG, dan **toggle OCR server-side opsional** (default OFF, `ind+eng`).
+- **Penyimpanan & Path per akun/perangkat**: command Tauri Windows native (`get_desktop_scan_default_dir`, `pick_desktop_folder`, `save_desktop_base64_file` atomik anti-timpa, `open_desktop_folder`), native Android APK (`CAMERA` + `saveLocalBase64File`), serta fallback *Share / Download* di web/iPadOS.
+- **Music Player iPad/Android & Landscape**: optimasi ukuran cover HD & canvas blur untuk stabilitas iPad WebKit, bebas scrollbar saat swipe down Now Playing, layout 2-kolom landscape ringkas tanpa scroll (`324dp+`), serta guard error & `1x` silent retry audio server.
+
 ## [v5.4.2 - Beta] - 2026-12-27
 - Hotfix animasi gesture Swing (3) Now Playing (sinkronisasi dengan Backend `v3.6.2` dan Android `v1.6.2`).
 - Awal swipe tanpa sentakan: deadzone horizontal diturunkan (`12px -> 7px`), offset awal `dx` dinolkan agar kartu selalu mulai mulus dari `0px`, metrik dimensi kartu di-cache sebelum sentuhan, rasio seret `tx` dinaikkan (`0.36 -> 0.56`), dan `ty` diperkecil (`0.52 -> 0.34`).

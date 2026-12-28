@@ -136,6 +136,30 @@
       return invokeCmd('hide_backend_window', {});
     },
 
+    getDefaultScanDir: function () {
+      return invokeCmd('get_desktop_scan_default_dir', {});
+    },
+
+    pickLocalFolder: function (title) {
+      return invokeCmd('pick_desktop_folder', {
+        title: String(title || 'Choose Document Scanner Folder')
+      });
+    },
+
+    saveLocalBase64File: function (dirPath, fileName, base64Data) {
+      return invokeCmd('save_desktop_base64_file', {
+        dirPath: String(dirPath || ''),
+        fileName: String(fileName || ''),
+        base64Data: String(base64Data || '')
+      });
+    },
+
+    openLocalFolder: function (dirPath) {
+      return invokeCmd('open_desktop_folder', {
+        dirPath: String(dirPath || '')
+      });
+    },
+
     setDeviceIdentity: function (deviceId, deviceName) {
       cachedDeviceId = String(deviceId || '').trim();
       cachedDeviceName = String(deviceName || '').trim();

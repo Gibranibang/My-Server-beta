@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.5.0",
+        "channel": "Beta",
+        "date": "2026-12-28",
+        "highlights": [
+            "Sinkronisasi rilis besar dengan My-Server Backend v3.7.0 dan Android v1.7.0.",
+            "Document Scanner full-page (#docScannerView di menu Tools): Capture OS HDR, Live View dengan real-time Sobel edge tracking, multi-import Gallery & File Manager (maks 30 halaman), Studio Crop 4 sudut + Magnifier Loupe, 5 filter bebas halo (Original, Magic Color, Document, Grayscale, B&W) + slider tuning, grid tombol simetris 3x2, ekspor PDF/JPG/PNG, dan toggle OCR server-side opsional (default OFF, ind+eng).",
+            "Simpan lokal langsung & folder picker per akun/perangkat: command Tauri Windows native (get_desktop_scan_default_dir, pick_desktop_folder, save_desktop_base64_file atomik anti-timpa, open_desktop_folder), native Android APK (CAMERA + saveLocalBase64File), dan fallback Share/Download di web/iPadOS.",
+            "Music Player iPad/Android & Landscape: optimasi ukuran HD cover & canvas blur untuk stabilitas iPad WebKit, penghapusan scrollbar saat swipe down Now Playing, layout 2-kolom landscape ringkas tanpa scroll (324dp+), serta guard error & 1x silent retry audio server."
+        ]
+    },
+    {
         "version": "5.4.2",
         "channel": "Beta",
         "date": "2026-12-27",

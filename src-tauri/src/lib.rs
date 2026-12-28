@@ -1395,6 +1395,262 @@ fn hide_backend_window(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !matches!(b, b'\r' | b'\n' | b' ' | b'\t'))
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == cleaned.len() / 4;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        if (pad1 && !pad2) || ((pad1 || pad2) && !is_last) {
+            return Err("Invalid base64 padding".to_string());
+        }
+        let a = val(chunk[0]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        let b = val(chunk[1]).ok_or_else(|| "Invalid base64 character".to_string())?;
+        out.push((a << 2) | (b >> 4));
+        if !pad1 {
+            let c = val(chunk[2]).ok_or_else(|| "Invalid base64 character".to_string())?;
+            out.push((b << 4) | (c >> 2));
+            if !pad2 {
+                let d = val(chunk[3]).ok_or_else(|| "Invalid base64 character".to_string())?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_default_desktop_scan_dir() -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let trimmed = profile.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed)
+                    .join("Documents")
+                    .join("MyServer Scans");
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return std::path::PathBuf::from(trimmed)
+                    .join("Documents")
+                    .join("MyServer Scans");
+            }
+        }
+    }
+    std::env::temp_dir().join("MyServer Scans")
+}
+
+fn sanitize_desktop_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(|c| c == '/' || c == '\\')
+        .next()
+        .unwrap_or(raw);
+    let mut clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return "Scan.pdf".to_string();
+    }
+    if clean.chars().count() > 120 {
+        if let Some(dot_idx) = clean.rfind('.') {
+            let ext = &clean[dot_idx..];
+            if ext.len() > 1 && ext.len() <= 10 {
+                let stem_budget = 120usize.saturating_sub(ext.chars().count()).max(1);
+                let stem: String = clean[..dot_idx].chars().take(stem_budget).collect();
+                let stem = stem.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+                let stem_final = if stem.is_empty() { "Scan" } else { stem };
+                return format!("{}{}", stem_final, ext);
+            }
+        }
+        clean = clean.chars().take(120).collect();
+    }
+    clean
+}
+
+fn pick_non_colliding_path(dir: &std::path::Path, file_name: &str) -> std::path::PathBuf {
+    let safe_name = sanitize_desktop_filename(file_name);
+    let candidate = dir.join(&safe_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let (stem, ext) = match safe_name.rfind('.') {
+        Some(idx) if idx > 0 => (&safe_name[..idx], &safe_name[idx..]),
+        _ => (safe_name.as_str(), ""),
+    };
+    for i in 2..=9999 {
+        let next = dir.join(format!("{}_{}{}", stem, i, ext));
+        if !next.exists() {
+            return next;
+        }
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    dir.join(format!("{}_{}{}", stem, ts, ext))
+}
+
+fn validate_desktop_target_dir(dir_path: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = dir_path.trim();
+    if trimmed.is_empty() {
+        return Ok(resolve_default_desktop_scan_dir());
+    }
+    let pb = std::path::PathBuf::from(trimmed);
+    if !pb.is_absolute() {
+        return Err("Folder path must be absolute".to_string());
+    }
+    if pb.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("Folder path must not contain parent traversal".to_string());
+    }
+    Ok(pb)
+}
+
+#[tauri::command]
+fn get_desktop_scan_default_dir() -> Result<String, String> {
+    Ok(resolve_default_desktop_scan_dir().to_string_lossy().to_string())
+}
+
+#[tauri::command]
+async fn pick_desktop_folder(title: Option<String>) -> Result<serde_json::Value, String> {
+    let dlg_title = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Choose Scan Folder".to_string());
+    let resp = call_core_api_json("choose_folder", serde_json::json!({ "title": dlg_title })).await?;
+    let ok = resp.get("success").and_then(|v| v.as_bool()).unwrap_or(false);
+    let path = resp
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Ok(serde_json::json!({ "ok": ok && !path.is_empty(), "path": path }))
+}
+
+#[tauri::command]
+async fn save_desktop_base64_file(
+    dir_path: String,
+    file_name: String,
+    base64_data: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        use std::io::Write;
+        let target_dir = validate_desktop_target_dir(&dir_path)?;
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Failed to create destination folder: {}", e))?;
+        let bytes = decode_base64_bytes(&base64_data)?;
+        let final_path = pick_non_colliding_path(&target_dir, &file_name);
+        let final_name = final_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Scan.pdf")
+            .to_string();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = target_dir.join(format!(".myserver_scan_{}_{}.tmp", std::process::id(), nanos));
+        let write_res = (|| -> Result<(), String> {
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("Failed to create temp file: {}", e))?;
+            f.write_all(&bytes)
+                .map_err(|e| format!("Failed to write file: {}", e))?;
+            f.flush()
+                .map_err(|e| format!("Failed to flush file: {}", e))?;
+            drop(f);
+            std::fs::rename(&tmp_path, &final_path)
+                .map_err(|e| format!("Failed to finalize file: {}", e))?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "path": final_path.to_string_lossy().to_string(),
+            "name": final_name,
+            "size": bytes.len()
+        }))
+    })
+    .await
+    .map_err(|e| format!("Save worker failed: {}", e))?
+}
+
+#[tauri::command]
+fn open_desktop_folder(dir_path: String) -> Result<bool, String> {
+    let mut target = validate_desktop_target_dir(&dir_path)?;
+    if target.is_file() {
+        if let Some(parent) = target.parent() {
+            target = parent.to_path_buf();
+        }
+    }
+    if !target.exists() {
+        std::fs::create_dir_all(&target)
+            .map_err(|e| format!("Failed to prepare folder: {}", e))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("explorer")
+            .arg(&target)
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open Explorer: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Failed to open Finder: {}", e))?;
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {}", e))?;
+    }
+    Ok(true)
+}
+
 #[tauri::command]
 async fn get_backend_bootstrap(app: AppHandle) -> Result<serde_json::Value, String> {
     let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
@@ -1862,7 +2118,11 @@ pub fn run() {
             resolve_active_backend_route,
             set_backend_route_preference,
             update_backend_route_config,
-            set_explorer_hotkey_enabled
+            set_explorer_hotkey_enabled,
+            get_desktop_scan_default_dir,
+            pick_desktop_folder,
+            save_desktop_base64_file,
+            open_desktop_folder
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -2068,5 +2328,38 @@ mod tests {
             parse_explorer_cli_action(&[exe, "--explorer-paste=".into()]),
             None
         );
+    }
+
+    #[test]
+    fn decode_base64_bytes_handles_valid_whitespace_and_errors() {
+        assert_eq!(decode_base64_bytes("").unwrap(), Vec::<u8>::new());
+        assert_eq!(decode_base64_bytes("SGVs\r\nbG8=\n").unwrap(), b"Hello".to_vec());
+        assert_eq!(decode_base64_bytes("JQ==").unwrap(), b"%".to_vec());
+        assert!(decode_base64_bytes("abc").is_err());
+        assert!(decode_base64_bytes("ab=c").is_err());
+        assert!(decode_base64_bytes("****").is_err());
+    }
+
+    #[test]
+    fn sanitize_desktop_filename_strips_paths_and_bad_chars() {
+        assert_eq!(sanitize_desktop_filename("../../evil:name?.pdf"), "evil_name_.pdf");
+        assert_eq!(sanitize_desktop_filename("..."), "Scan.pdf");
+        let long_name = format!("{}.pdf", "a".repeat(160));
+        let san = sanitize_desktop_filename(&long_name);
+        assert!(san.ends_with(".pdf"));
+        assert!(san.chars().count() <= 120);
+    }
+
+    #[test]
+    fn pick_non_colliding_path_increments_suffix() {
+        let base = std::env::temp_dir().join(format!("myserver_scan_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let p1 = pick_non_colliding_path(&base, "doc.pdf");
+        assert_eq!(p1.file_name().unwrap().to_str().unwrap(), "doc.pdf");
+        std::fs::write(&p1, b"1").unwrap();
+        let p2 = pick_non_colliding_path(&base, "doc.pdf");
+        assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "doc_2.pdf");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

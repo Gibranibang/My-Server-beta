@@ -1,4 +1,13 @@
 ===================================================
+[v5.5.0 - Beta] - 2026-12-28
+Catatan:
+- Sinkronisasi rilis besar dengan My-Server Backend v3.7.0 & Android v1.7.0.
+- Document Scanner full-page (#docScannerView di menu Tools): Camera HDR, Live View real-time Sobel edge tracking, multi-import Gallery & File Manager (maks 30 hal), Studio Crop 4 sudut + Loupe, 5 filter bebas halo, grid tombol simetris 3x2, ekspor PDF/JPG/PNG, dan toggle OCR server-side opsional (default OFF, ind+eng).
+- Native save & folder picker per akun/perangkat: Tauri Windows (default dir, pick folder, atomic save anti-timpa, open folder), Android APK (CAMERA + saveLocalBase64File), serta fallback Share/Download di web/iPadOS.
+- Music Player: optimasi stabilitas iPad WebKit, bebas scrollbar swipe down Now Playing, layout 2-kolom landscape ringkas (324dp+), dan guard error + 1x silent retry audio server.
+===================================================
+
+===================================================
 [v5.4.2 - Beta] - 2026-12-27
 Catatan:
 - Hotfix gesture Swing (3) Now Playing (Backend v3.6.2 & Android v1.6.2).

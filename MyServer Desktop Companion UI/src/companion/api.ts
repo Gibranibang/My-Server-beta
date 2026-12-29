@@ -678,6 +678,10 @@ export interface UpdateInfo {
 
   body?: string
 
+  warning?: string
+
+  checkFailed?: boolean
+
   message?: string
 
 }

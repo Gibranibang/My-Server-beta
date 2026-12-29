@@ -317,7 +317,13 @@ export default function SettingsView() {
         upToDate: !isActuallyNewer ? true : Boolean(info.upToDate)
       }
       setUpdateInfo(effectiveInfo)
-      if (effectiveInfo.upToDate) {
+      if (effectiveInfo.checkFailed || (effectiveInfo.upToDate && effectiveInfo.warning)) {
+        notify(
+          effectiveInfo.warning ||
+            (isId ? "Gagal memeriksa pembaruan dari GitHub." : "Failed to check for updates from GitHub."),
+          "danger"
+        )
+      } else if (effectiveInfo.upToDate) {
         notify(
           isId
             ? `MyServer v${activeVersion} sudah menggunakan versi terbaru!`

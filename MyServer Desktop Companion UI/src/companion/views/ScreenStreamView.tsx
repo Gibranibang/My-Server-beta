@@ -247,7 +247,7 @@ export default function ScreenStreamView(_props: ViewProps) {
           )}
         >
           <Smartphone className="size-3.5" />
-          <span>{isId ? "Mirror HP" : "Mirror HP"}</span>
+          <span>{isId ? "Remote Phone" : "Remote Phone"}</span>
         </button>
       </div>
 
@@ -477,7 +477,7 @@ export default function ScreenStreamView(_props: ViewProps) {
                 className="flex-1"
                 onClick={() => void handleOpenViewer("android_host")}
               >
-                {isId ? "Mirror HP" : "Mirror HP"}
+                {isId ? "Remote Phone" : "Remote Phone"}
               </Button>
               <Button
                 size="sm"

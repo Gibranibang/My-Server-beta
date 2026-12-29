@@ -138,7 +138,7 @@ function getViewHeader(view: Exclude<ViewId, "home">, t: (k: string, f?: string)
     case "screen":
       return {
         title: t("view_screen_title", "Screen Stream"),
-        subtitle: t("view_screen_sub", "Remote PC & Mirror HP"),
+        subtitle: t("view_screen_sub", "Remote PC & Remote Phone"),
       }
   }
 }

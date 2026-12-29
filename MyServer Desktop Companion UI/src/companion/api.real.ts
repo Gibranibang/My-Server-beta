@@ -882,6 +882,18 @@ export function createRealApi(): CompanionApi {
 
         console.warn("[RealApi] Check for update error:", err)
 
+        return {
+
+          upToDate: true,
+
+          checkFailed: true,
+
+          version: APP_VERSION,
+
+          warning: String(err instanceof Error ? err.message : err),
+
+        }
+
       }
 
       return { upToDate: true, version: APP_VERSION }

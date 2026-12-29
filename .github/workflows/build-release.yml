@@ -482,6 +482,24 @@ jobs:
               throw "Authenticode signature verification failed for $t (Status=$($sig.Status))"
             }
           }
+          $setupFile = "dist\MyServer-v$ver-Beta-Setup.exe"
+          $zipFile = "dist\MyServer-v$ver-Beta.zip"
+          $setupHash = (Get-FileHash -Path $setupFile -Algorithm SHA256).Hash.ToLowerInvariant()
+          $tagName = if ("${{ steps.meta.outputs.tag }}" -ne "") { "${{ steps.meta.outputs.tag }}" } else { "v$ver-beta" }
+          $manifest = [ordered]@{
+            version    = $ver
+            tag        = $tagName
+            channel    = "beta"
+            repo_slug  = "${{ github.repository }}"
+            setup_name = "MyServer-v$ver-Beta-Setup.exe"
+            setup_url  = "https://github.com/${{ github.repository }}/releases/download/$tagName/MyServer-v$ver-Beta-Setup.exe"
+            zip_name   = "MyServer-v$ver-Beta.zip"
+            zip_url    = "https://github.com/${{ github.repository }}/releases/download/$tagName/MyServer-v$ver-Beta.zip"
+            sha256     = "sha256:$setupHash"
+            html_url   = "https://github.com/${{ github.repository }}/releases/tag/$tagName"
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist\desktop_manifest.json" -Encoding UTF8
+          Get-Content "dist\desktop_manifest.json"
           Get-Content "dist\SHA256SUMS.txt"
 
       - name: Clean up temporary PFX certificate
@@ -502,6 +520,7 @@ jobs:
             dist/MyServer-v*-Beta-Setup.exe
             dist/MyServer-Setup.exe
             dist/SHA256SUMS.txt
+            dist/desktop_manifest.json
             resources/backend_manifest.json
             resources/MyServer-Backend-ZimaOS.zip
             resources/MyServer-Backend-ZimaOS.tar.gz
@@ -519,6 +538,7 @@ jobs:
           $setupVerPath = "dist\MyServer-v$ver-Beta-Setup.exe"
           $setupGenericPath = "dist\MyServer-Setup.exe"
           $sumsPath = "dist\SHA256SUMS.txt"
+          $desktopManifestPath = "dist\desktop_manifest.json"
           $backendAssets = @(
             "resources\backend_manifest.json",
             "resources\MyServer-Backend-ZimaOS.zip",
@@ -542,5 +562,5 @@ jobs:
           }
 
           Write-Host "Uploading Windows desktop packages and ZimaOS backend assets to release $tag..."
-          gh release upload $tag $zipPath $setupVerPath $setupGenericPath $sumsPath @backendAssets --clobber
+          gh release upload $tag $zipPath $setupVerPath $setupGenericPath $sumsPath $desktopManifestPath @backendAssets --clobber
           if ($LASTEXITCODE -ne 0) { throw "Failed to upload assets to release $tag" }

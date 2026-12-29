@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.6.10"
+APP_VERSION_NUMBER = "5.6.11"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -28658,9 +28658,112 @@ def _is_beta_runtime_build() -> bool:
     return "beta" in str(CORE_VERSION or "").lower() or "beta" in str(APP_FULL_VERSION or "").lower()
 
 
-def check_github_update_core() -> dict:
-    """Fungsi terpusat untuk memeriksa rilis terbaru dari repositori GitHub."""
-    global _latest_github_update_cache
+_github_update_cache_ts = 0.0
+_GITHUB_UPDATE_CACHE_TTL_SEC = 900.0
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _parse_desktop_ver(v_str: str) -> tuple:
+    parts = re.findall(r"\d+", str(v_str or ""))
+    return tuple(map(int, parts)) if parts else (0, 0, 0)
+
+
+def _format_desktop_update_result(
+    tag: str,
+    channel: str,
+    repo_slug: str,
+    download_url: str = "",
+    html_url: str = "",
+    name: str = "",
+    body: str = "",
+    source: str = "manifest",
+) -> dict:
+    clean_tag = str(tag or "").lstrip("v").strip()
+    remote_ver = _parse_desktop_ver(clean_tag)
+    curr_ver = _parse_desktop_ver(APP_VERSION_NUMBER)
+    if remote_ver > curr_ver:
+        return {
+            "upToDate": False,
+            "version": clean_tag,
+            "currentVersion": APP_VERSION_NUMBER,
+            "channel": channel,
+            "repoSlug": repo_slug,
+            "htmlUrl": html_url or f"https://github.com/{repo_slug}/releases/tag/v{clean_tag}",
+            "downloadUrl": download_url or html_url or f"https://github.com/{repo_slug}/releases/tag/v{clean_tag}",
+            "name": name or f"MyServer v{clean_tag}",
+            "body": body or "",
+            "source": source,
+        }
+    return {
+        "upToDate": True,
+        "version": APP_VERSION_NUMBER,
+        "currentVersion": APP_VERSION_NUMBER,
+        "channel": channel,
+        "repoSlug": repo_slug,
+        "source": source,
+        "message": "Aplikasi sudah menggunakan versi terbaru.",
+    }
+
+
+def _fetch_desktop_manifest(repo_slug: str, headers: dict):
+    """Priority 1: CDN-backed desktop_manifest.json (zero api.github.com quota)."""
+    manifest_url = f"https://github.com/{repo_slug}/releases/latest/download/desktop_manifest.json"
+    req = urllib.request.Request(manifest_url, headers={"User-Agent": headers["User-Agent"], "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict):
+            return None
+        tag = str(data.get("version") or data.get("tag") or "").lstrip("v").strip()
+        if not tag:
+            return None
+        return {
+            "tag": tag,
+            "download_url": str(data.get("setup_url") or data.get("zip_url") or data.get("html_url") or ""),
+            "html_url": str(data.get("html_url") or f"https://github.com/{repo_slug}/releases/tag/v{tag}"),
+            "name": str(data.get("name") or f"MyServer v{tag}"),
+            "body": str(data.get("body") or ""),
+            "source": "manifest",
+        }
+
+
+def _fetch_latest_release_via_redirect(repo_slug: str, headers: dict):
+    """Priority 2: Follow GitHub HTML /releases/latest 302 Location (zero api.github.com quota)."""
+    latest_url = f"https://github.com/{repo_slug}/releases/latest"
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    req = urllib.request.Request(latest_url, headers={"User-Agent": headers["User-Agent"]}, method="HEAD")
+    loc = ""
+    try:
+        with opener.open(req, timeout=6) as resp:
+            loc = resp.headers.get("Location", "") or resp.geturl()
+    except urllib.error.HTTPError as he:
+        if he.code in (301, 302, 303, 307, 308):
+            loc = he.headers.get("Location", "")
+        else:
+            raise
+    if "/releases/tag/" not in str(loc):
+        return None
+    raw_tag = loc.split("/releases/tag/", 1)[1].split("?", 1)[0].split("#", 1)[0].strip()
+    clean_tag = raw_tag.lstrip("v").strip()
+    if not clean_tag or not re.search(r"\d", clean_tag):
+        return None
+    setup_guess = f"https://github.com/{repo_slug}/releases/download/{raw_tag}/MyServer-Setup.exe"
+    return {
+        "tag": clean_tag,
+        "download_url": setup_guess,
+        "html_url": f"https://github.com/{repo_slug}/releases/tag/{raw_tag}",
+        "name": f"MyServer v{clean_tag}",
+        "body": "",
+        "source": "redirect",
+    }
+
+
+def check_github_update_core(force: bool = False) -> dict:
+    """Rate-limit-safe updater: desktop_manifest.json -> /releases/latest redirect -> api.github.com fallback."""
+    global _latest_github_update_cache, _github_update_cache_ts
     cfg = config_manager.load_or_create_config()
     beta_repo = getattr(config_manager, "DEFAULT_DESKTOP_BETA_REPO", "Gibranibang/My-Server-beta")
     stable_repo = getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
@@ -28669,66 +28772,79 @@ def check_github_update_core() -> dict:
     repo_slug, _ = _resolve_desktop_update_repo_slug(cfg)
     if not repo_slug:
         repo_slug = beta_repo if use_beta else stable_repo
-    url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
+
+    now_ts = time.time()
+    if (
+        not force
+        and isinstance(_latest_github_update_cache, dict)
+        and _latest_github_update_cache.get("repoSlug") == repo_slug
+        and not _latest_github_update_cache.get("checkFailed")
+        and (now_ts - _github_update_cache_ts) < _GITHUB_UPDATE_CACHE_TTL_SEC
+    ):
+        return _latest_github_update_cache
+
     headers = {
         "User-Agent": f"MyServer-Companion/{APP_VERSION_NUMBER}",
         "Accept": "application/vnd.github.v3+json"
     }
-    try:
-        rel_data = None
+    candidate_repos = [(repo_slug, channel)]
+    if not use_beta and _is_beta_runtime_build() and repo_slug.lower() == stable_repo.lower():
+        candidate_repos.append((beta_repo, "beta"))
+
+    errors = []
+
+    for slug, ch in candidate_repos:
+        # 1) CDN desktop_manifest.json (zero API quota)
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=6) as resp:
-                rel_data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as he:
-            if he.code == 404 and not use_beta and _is_beta_runtime_build() and repo_slug.lower() == stable_repo.lower():
-                # Legacy beta config defaulted to Stable repo (which may have no releases yet); fall back to Beta repo.
-                repo_slug = beta_repo
-                channel = "beta"
-                use_beta = True
-                fb_latest = f"https://api.github.com/repos/{repo_slug}/releases/latest"
-                try:
-                    req_fb0 = urllib.request.Request(fb_latest, headers=headers)
-                    with urllib.request.urlopen(req_fb0, timeout=6) as resp_fb0:
-                        rel_data = json.loads(resp_fb0.read().decode("utf-8"))
-                except urllib.error.HTTPError as he2:
-                    if he2.code == 404:
-                        fallback_url = f"https://api.github.com/repos/{repo_slug}/releases?per_page=1"
-                        req_fb = urllib.request.Request(fallback_url, headers=headers)
-                        with urllib.request.urlopen(req_fb, timeout=6) as resp_fb:
-                            rel_list = json.loads(resp_fb.read().decode("utf-8"))
-                            if isinstance(rel_list, list) and rel_list:
-                                rel_data = rel_list[0]
-                            else:
-                                raise he2
-                    else:
-                        raise
-            elif he.code == 404 and use_beta:
-                fallback_url = f"https://api.github.com/repos/{repo_slug}/releases?per_page=1"
-                req_fb = urllib.request.Request(fallback_url, headers=headers)
-                with urllib.request.urlopen(req_fb, timeout=6) as resp_fb:
-                    rel_list = json.loads(resp_fb.read().decode("utf-8"))
-                    if isinstance(rel_list, list) and rel_list:
-                        rel_data = rel_list[0]
-                    else:
-                        raise he
-            else:
-                raise
+            mf = _fetch_desktop_manifest(slug, headers)
+            if mf:
+                res = _format_desktop_update_result(
+                    mf["tag"], ch, slug, mf["download_url"], mf["html_url"], mf["name"], mf["body"], mf["source"]
+                )
+                _latest_github_update_cache = res
+                _github_update_cache_ts = now_ts
+                return res
+        except Exception as ex_mf:
+            errors.append(f"manifest:{ex_mf}")
 
-        tag = (rel_data or {}).get("tag_name", "").lstrip("v").strip()
+        # 2) /releases/latest 302 Location redirect (zero API quota)
+        try:
+            rd = _fetch_latest_release_via_redirect(slug, headers)
+            if rd:
+                res = _format_desktop_update_result(
+                    rd["tag"], ch, slug, rd["download_url"], rd["html_url"], rd["name"], rd["body"], rd["source"]
+                )
+                _latest_github_update_cache = res
+                _github_update_cache_ts = now_ts
+                return res
+        except Exception as ex_rd:
+            errors.append(f"redirect:{ex_rd}")
 
-        def _parse_ver(v_str):
-            import re
-            parts = re.findall(r"\d+", v_str)
-            return tuple(map(int, parts)) if parts else (0, 0, 0)
+        # 3) Legacy api.github.com fallback
+        try:
+            url = f"https://api.github.com/repos/{slug}/releases/latest"
+            rel_data = None
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    rel_data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as he:
+                if he.code == 404 and ch == "beta":
+                    fallback_url = f"https://api.github.com/repos/{slug}/releases?per_page=1"
+                    req_fb = urllib.request.Request(fallback_url, headers=headers)
+                    with urllib.request.urlopen(req_fb, timeout=6) as resp_fb:
+                        rel_list = json.loads(resp_fb.read().decode("utf-8"))
+                        if isinstance(rel_list, list) and rel_list:
+                            rel_data = rel_list[0]
+                        else:
+                            raise
+                else:
+                    raise
 
-        remote_ver = _parse_ver(tag)
-        curr_ver = _parse_ver(APP_VERSION_NUMBER)
-
-        if remote_ver > curr_ver:
-            download_url = rel_data.get("html_url", "")
+            tag = (rel_data or {}).get("tag_name", "").lstrip("v").strip()
+            download_url = (rel_data or {}).get("html_url", "")
             setup_asset = None
-            for asset in rel_data.get("assets", []):
+            for asset in (rel_data or {}).get("assets", []):
                 aname = asset.get("name", "").lower()
                 if "setup" in aname and aname.endswith(".exe"):
                     setup_asset = asset.get("browser_download_url")
@@ -28739,55 +28855,37 @@ def check_github_update_core() -> dict:
                     setup_asset = asset.get("browser_download_url")
             if setup_asset:
                 download_url = setup_asset
-            res = {
-                "upToDate": False,
-                "version": tag,
-                "currentVersion": APP_VERSION_NUMBER,
-                "channel": channel,
-                "repoSlug": repo_slug,
-                "htmlUrl": rel_data.get("html_url", ""),
-                "downloadUrl": download_url,
-                "name": rel_data.get("name", f"MyServer v{tag}"),
-                "body": rel_data.get("body", "")
-            }
+            res = _format_desktop_update_result(
+                tag,
+                ch,
+                slug,
+                download_url,
+                (rel_data or {}).get("html_url", ""),
+                (rel_data or {}).get("name", f"MyServer v{tag}"),
+                (rel_data or {}).get("body", ""),
+                "api",
+            )
             _latest_github_update_cache = res
+            _github_update_cache_ts = now_ts
             return res
-        else:
-            res = {
-                "upToDate": True,
-                "version": APP_VERSION_NUMBER,
-                "currentVersion": APP_VERSION_NUMBER,
-                "channel": channel,
-                "repoSlug": repo_slug,
-                "message": "Aplikasi sudah menggunakan versi terbaru."
-            }
-            _latest_github_update_cache = res
-            return res
-    except urllib.error.HTTPError as he:
-        if he.code == 404:
-            return {
-                "upToDate": True,
-                "version": APP_VERSION_NUMBER,
-                "currentVersion": APP_VERSION_NUMBER,
-                "channel": channel,
-                "repoSlug": repo_slug,
-                "message": "Aplikasi sudah menggunakan versi terbaru (Belum ada rilis baru di GitHub)."
-            }
-        return {
-            "upToDate": True,
-            "version": APP_VERSION_NUMBER,
-            "channel": channel,
-            "repoSlug": repo_slug,
-            "warning": f"HTTP {he.code}: {he.reason}"
-        }
-    except Exception as ex:
-        return {
-            "upToDate": True,
-            "version": APP_VERSION_NUMBER,
-            "channel": channel,
-            "repoSlug": repo_slug,
-            "warning": f"Gagal menghubungi GitHub: {str(ex)}"
-        }
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                errors.append(f"api:404:{slug}")
+            else:
+                errors.append(f"api:HTTP {he.code} {he.reason}")
+        except Exception as ex_api:
+            errors.append(f"api:{ex_api}")
+
+    warn_msg = "; ".join(errors[-2:]) if errors else "Gagal menghubungi GitHub."
+    return {
+        "upToDate": True,
+        "checkFailed": True,
+        "version": APP_VERSION_NUMBER,
+        "currentVersion": APP_VERSION_NUMBER,
+        "channel": channel,
+        "repoSlug": repo_slug,
+        "warning": f"Gagal memeriksa pembaruan ({warn_msg})",
+    }
 
 
 def auto_update_checker_loop():

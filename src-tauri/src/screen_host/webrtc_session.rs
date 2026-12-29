@@ -654,6 +654,7 @@ impl ActiveWebRtcSession {
     /// Drains every pending output from `str0m` until `Output::Timeout`, upholding the
     /// single-mutation invariant.
     async fn drain_rtc_outputs(&mut self, cfg: &WebRtcSessionConfig) -> Result<(), String> {
+        let _ = self.rtc.handle_input(Input::Timeout(Instant::now()));
         loop {
             match self.rtc.poll_output() {
                 Ok(Output::Timeout(deadline)) => {
@@ -1504,7 +1505,7 @@ pub async fn run_webrtc_host_loop(
                     // Enforce 300ms dead-man switch even when no input packets arrive.
                     let _ = sess.injector.poll_dead_man(now_ms);
 
-                    if sess.rtc.handle_input(Input::Timeout(now)).is_ok() {
+                    if sess.rtc.handle_input(Input::Timeout(Instant::now())).is_ok() {
                         let _ = sess.drain_rtc_outputs(&cfg).await;
                     }
 
@@ -1524,7 +1525,7 @@ pub async fn run_webrtc_host_loop(
                                         if let (Some(mid), Some(pt)) = (sess.video_mid, sess.video_pt) {
                                             if let Some(writer) = sess.rtc.writer(mid) {
                                                 let media_time = MediaTime::new(au.pts_90khz, Frequency::NINETY_KHZ);
-                                                let _ = writer.write(pt, now, media_time, au.data);
+                                                let _ = writer.write(pt, Instant::now(), media_time, au.data);
                                             }
                                             let _ = sess.drain_rtc_outputs(&cfg).await;
                                         }
@@ -1549,7 +1550,7 @@ pub async fn run_webrtc_host_loop(
                                                 if let (Some(mid), Some(pt)) = (sess.video_mid, sess.video_pt) {
                                                     if let Some(writer) = sess.rtc.writer(mid) {
                                                         let media_time = MediaTime::new(au.pts_90khz, Frequency::NINETY_KHZ);
-                                                        let _ = writer.write(pt, now, media_time, au.data);
+                                                        let _ = writer.write(pt, Instant::now(), media_time, au.data);
                                                     }
                                                     let _ = sess.drain_rtc_outputs(&cfg).await;
                                                 }
@@ -1584,7 +1585,7 @@ pub async fn run_webrtc_host_loop(
                                     for pkt in pkts {
                                         if let Some(writer) = sess.rtc.writer(mid) {
                                             let media_time = MediaTime::new(pkt.pts_48khz, Frequency::FORTY_EIGHT_KHZ);
-                                            let _ = writer.write(pt, now, media_time, pkt.data);
+                                            let _ = writer.write(pt, Instant::now(), media_time, pkt.data);
                                         }
                                     }
                                     let _ = sess.drain_rtc_outputs(&cfg).await;
@@ -1610,7 +1611,7 @@ pub async fn run_webrtc_host_loop(
                     let dst = pick_matching_local_addr(&sess.local_candidate_addrs, src.ip());
                     sess.route_tier = classify_route_tier(dst.ip(), src.ip(), false);
                     if let Ok(receive) = Receive::new(Protocol::Udp, src, dst, &udp_buf[..n]) {
-                        let _ = sess.rtc.handle_input(Input::Receive(now, receive));
+                        let _ = sess.rtc.handle_input(Input::Receive(Instant::now(), receive));
                         let _ = sess.drain_rtc_outputs(&cfg).await;
                     }
                 }

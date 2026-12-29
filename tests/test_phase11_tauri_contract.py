@@ -647,6 +647,23 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
                         bad_eps.append((fn, ep))
         self.assertEqual(bad_eps, [])
 
+    def test_12_installer_postinstall_handles_runasadmin_without_code_740(self):
+        iss_path = os.path.join(REPO_ROOT, "installer.iss")
+        with open(iss_path, "r", encoding="utf-8") as fh:
+            iss = fh.read()
+        run_lines = [
+            ln.strip()
+            for ln in iss.splitlines()
+            if ln.strip().startswith('Filename: "{app}\\{#MyAppExeName}"')
+        ]
+        self.assertGreaterEqual(len(run_lines), 2)
+        for ln in run_lines:
+            self.assertIn("shellexec", ln, f"Missing shellexec flag (risks WinError 740): {ln}")
+        self.assertTrue(any("runasoriginaluser" in ln and "not IsAppRunAsAdminSet" in ln for ln in run_lines))
+        self.assertTrue(any("runascurrentuser" in ln and "IsAppRunAsAdminSet" in ln for ln in run_lines))
+        self.assertIn("function IsAppRunAsAdminSet(): Boolean;", iss)
+        self.assertIn("AppCompatFlags\\Layers", iss)
+
 
 if __name__ == "__main__":
     unittest.main()

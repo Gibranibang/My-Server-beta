@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.6.7"
+APP_VERSION_NUMBER = "5.6.8"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -14247,7 +14247,13 @@ def execute_restore_dialog(target_file="", skip_confirm=False):
                 if getattr(sys, "frozen", False):
                     gui_exe = get_gui_executable_path()
                     if gui_exe and os.path.isfile(gui_exe):
-                        subprocess.Popen([gui_exe], cwd=os.path.dirname(gui_exe), creationflags=creationflags)
+                        try:
+                            subprocess.Popen([gui_exe], cwd=os.path.dirname(gui_exe), creationflags=creationflags)
+                        except OSError as popen_err:
+                            if sys.platform == "win32" and getattr(popen_err, "winerror", None) == 740:
+                                ctypes.windll.shell32.ShellExecuteW(None, "runas", gui_exe, None, os.path.dirname(gui_exe), 1)
+                            else:
+                                raise
                     else:
                         logger_manager.log_error("[Restore] GUI executable tidak ditemukan; membatalkan restart headless.")
                 else:

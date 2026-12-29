@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.8",
+        "channel": "Beta",
+        "date": "2026-12-29",
+        "highlights": [
+            "Perbaikan error Inno Setup CreateProcess failed; code 740 saat peluncuran pasca-instalasi ketika Mode Administrator (RUNASADMIN) aktif.",
+            "Menambahkan flag shellexec dan deteksi AppCompatFlags\\Layers RUNASADMIN di installer.iss agar peluncuran pasca-setup memakai hak elevated yang sesuai tanpa error 740.",
+            "Menambahkan fallback ShellExecuteW('runas') saat WinError 740 pada restart aplikasi pasca-restore backup di myserver_core_service.py."
+        ]
+    },
+    {
         "version": "5.6.7",
         "channel": "Beta",
         "date": "2026-12-29",

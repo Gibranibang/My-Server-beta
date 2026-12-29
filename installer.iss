@@ -3,7 +3,7 @@
 ; Industry Standard Windows Setup Engine
 
 #define MyAppName "My-Server by algitha BETA"
-#define MyAppVersion "5.6.7"
+#define MyAppVersion "5.6.8"
 #define MyAppPublisher "Algitha Project"
 #define MyAppURL "https://github.com/Gibranibang/My-Server-beta"
 #define MyAppExeName "MyServer-Beta.exe"
@@ -21,7 +21,7 @@ DefaultDirName={code:GetInstallDir}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=dist
-OutputBaseFilename=MyServer-v5.6.7-Beta-Setup
+OutputBaseFilename=MyServer-v5.6.8-Beta-Setup
 SetupIconFile=app_icon.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -116,7 +116,8 @@ Filename: "{sys}\sc.exe"; Parameters: "config ZeroTierOneService start= auto"; F
 Filename: "{sys}\sc.exe"; Parameters: "start ZeroTierOneService"; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Desktop Core UDP"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MyServer Desktop Core UDP"" dir=in action=allow program=""{app}\myserver-core.exe"" enable=yes profile=any protocol=UDP"; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent shellexec runasoriginaluser; Check: not IsAppRunAsAdminSet
+Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent shellexec runascurrentuser; Check: IsAppRunAsAdminSet
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Desktop Core UDP"""; Flags: runhidden waituntilterminated
@@ -166,6 +167,28 @@ begin
     Result := S
   else if RegQueryStringValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{5D8C7A3B-8C4E-4B1C-9A5F-2D3E6F7A8B9C}_is1', 'InstallLocation', S) and (S <> '') then
     Result := S;
+end;
+
+function IsAppRunAsAdminSet(): Boolean;
+var
+  ExePath: String;
+  LayersVal: String;
+begin
+  Result := False;
+  ExePath := ExpandConstant('{app}\{#MyAppExeName}');
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers', ExePath, LayersVal) then
+  begin
+    if Pos('RUNASADMIN', Uppercase(LayersVal)) > 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  if RegQueryStringValue(HKLM, 'Software\Microsoft\Windows NT\CurrentVersion\AppCompatFlags\Layers', ExePath, LayersVal) then
+  begin
+    if Pos('RUNASADMIN', Uppercase(LayersVal)) > 0 then
+      Result := True;
+  end;
 end;
 
 function GetInstallDir(Param: String): String;

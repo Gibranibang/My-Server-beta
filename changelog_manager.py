@@ -12,6 +12,17 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.5",
+        "channel": "Beta",
+        "date": "2026-12-29",
+        "highlights": [
+            "Dekopel total arsitektur loading skeleton: Telemetri Monitoring (TrayDock) vs Menu Utama (HomeView) berjalan mandiri & paralel berbasis Data-Ready Trigger nyata.",
+            "Perbaikan hilangnya animated skeleton pada cold-start (TrayDock scanning wave aktif sejak milidetik pertama).",
+            "Penyelarasan tipografi font chip rute (WAN) dengan chip akun (Marcom) secara konsisten.",
+            "Sinkronisasi nomor versi tunggal (Single Source of Truth) di seluruh lapisan sistem MyServer."
+        ]
+    },
+    {
         "version": "5.6.4",
         "channel": "Beta",
         "date": "2026-12-28",
@@ -1893,7 +1904,7 @@ def generate_changelog_text():
         lines.append("===================================================")
         lines.append(f"[v{entry['version']} - {entry['channel']}] - {entry['date']}")
         lines.append("Catatan:")
-        for idx, note in enumerate(entry.get("notes", entry.get("features", [])), 1):
+        for idx, note in enumerate(entry.get("highlights") or entry.get("notes") or entry.get("features") or [], 1):
             lines.append(f"{idx}. {note}")
         lines.append("===================================================\n")
     return "\n".join(lines).strip() + "\n"
@@ -1904,7 +1915,7 @@ def generate_changelog_markdown():
     lines = ["# Changelog MyServer Desktop\n"]
     for entry in CHANGELOG_HISTORY:
         lines.append(f"## [v{entry['version']} - {entry['channel']}] - {entry['date']}\n")
-        for note in entry.get("notes", entry.get("features", [])):
+        for note in entry.get("highlights") or entry.get("notes") or entry.get("features") or []:
             lines.append(f"- {note}")
         lines.append("")
     return "\n".join(lines).strip() + "\n"

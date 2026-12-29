@@ -119,36 +119,85 @@ fn core_token_file_path() -> Option<std::path::PathBuf> {
     }
 }
 
+fn read_orphan_core_token_file() -> Option<String> {
+    let path = core_token_file_path()?;
+    let contents = std::fs::read_to_string(path).ok()?;
+    let trimmed = contents.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn resolve_core_api_token() -> String {
     if CORE_SPAWNED_BY_TAURI.load(Ordering::SeqCst) {
         return get_or_init_core_token().to_string();
     }
-    if let Some(path) = core_token_file_path() {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            let trimmed = contents.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
+    if let Some(tok) = read_orphan_core_token_file() {
+        return tok;
     }
     get_or_init_core_token().to_string()
 }
 
-fn trace_log(msg: &str) {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let log_file = dir.join("trace_lib.log");
-            let line = format!("[{}] PID {}: {}\n", chrono_now(), std::process::id(), msg);
-            let _ = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(log_file)
-                .and_then(|mut f| {
-                    use std::io::Write;
-                    f.write_all(line.as_bytes())
-                });
+const TRACE_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+static TRACE_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn trace_log_path() -> Option<std::path::PathBuf> {
+    if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_appdata.trim();
+        if !trimmed.is_empty() {
+            return Some(
+                std::path::PathBuf::from(trimmed)
+                    .join("MyServer")
+                    .join("logs")
+                    .join("trace_lib.log"),
+            );
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            let trimmed = home.trim();
+            if !trimmed.is_empty() {
+                return Some(
+                    std::path::PathBuf::from(trimmed)
+                        .join(".local")
+                        .join("share")
+                        .join("MyServer")
+                        .join("logs")
+                        .join("trace_lib.log"),
+                );
+            }
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("trace_lib.log")))
+}
+
+fn trace_log(msg: &str) {
+    let Some(log_file) = trace_log_path() else {
+        return;
+    };
+    let _guard = TRACE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0) >= TRACE_LOG_MAX_BYTES {
+        let rotated = log_file.with_extension("log.1");
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&log_file, &rotated);
+    }
+    let line = format!("[{}] PID {}: {}\n", chrono_now(), std::process::id(), msg);
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_file)
+        .and_then(|mut f| {
+            use std::io::Write;
+            f.write_all(line.as_bytes())
+        });
 }
 
 fn chrono_now() -> String {
@@ -402,7 +451,11 @@ fn show_window(window: WebviewWindow, state: tauri::State<'_, wizard_state::Wiza
 }
 
 #[tauri::command]
-fn exit_app(app_handle: AppHandle) {
+fn exit_app(window: WebviewWindow, app_handle: AppHandle) {
+    if matches!(window.label(), "backend-window") {
+        trace_log("cmd: exit_app blocked for backend-window");
+        return;
+    }
     trace_log("cmd: exit_app");
     explorer_hook::stop_explorer_hook();
     ALLOW_EXIT.store(true, Ordering::SeqCst);
@@ -595,21 +648,56 @@ async fn open_in_browser(url: String) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_core_api_endpoint(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw.contains("..")
+        || raw.contains('\r')
+        || raw.contains('\n')
+        || raw.contains(' ')
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'-'))
+    {
+        return Err("Endpoint Core API tidak valid".to_string());
+    }
+    let normalized = raw.trim_start_matches('/');
+    if normalized.is_empty() || normalized.contains("//") {
+        return Err("Endpoint Core API tidak valid".to_string());
+    }
+    Ok(normalized.to_string())
+}
+
+fn format_core_http_error(status_code: u16, json_str: &str) -> String {
+    let trimmed = json_str.trim();
+    if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(msg) = json_val
+            .get("message")
+            .or_else(|| json_val.get("error"))
+            .or_else(|| json_val.get("detail"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("HTTP {}: {}", status_code, msg);
+        }
+    }
+    if trimmed.is_empty() {
+        format!("HTTP {}", status_code)
+    } else {
+        format!("HTTP {}: {}", status_code, trimmed)
+    }
+}
+
 #[tauri::command]
 async fn call_core_api(endpoint: String, payload: serde_json::Value) -> Result<serde_json::Value, String> {
+    let validated_endpoint = validate_core_api_endpoint(&endpoint)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         use std::io::{Read, Write};
         use std::net::{SocketAddr, TcpStream};
         use std::time::Duration;
 
         let addr = SocketAddr::from(([127, 0, 0, 1], 48123));
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2000))
-            .map_err(|e| format!("Gagal terhubung ke Core Service (127.0.0.1:48123): {}", e))?;
-        let ep = endpoint
-            .split('?')
-            .next()
-            .unwrap_or(&endpoint)
-            .trim_start_matches('/');
+        let ep = validated_endpoint.as_str();
         let read_timeout_ms = if ep.starts_with("server/backend_action")
             || ep.starts_with("server_backend_action")
         {
@@ -656,50 +744,65 @@ async fn call_core_api(endpoint: String, payload: serde_json::Value) -> Result<s
         } else {
             60000
         };
-        stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms))).ok();
-        stream.set_write_timeout(Some(Duration::from_millis(15000))).ok();
 
         let body = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
-        let core_token = resolve_core_api_token();
-        let req = format!(
-            "POST /api/{} HTTP/1.1\r\nHost: 127.0.0.1:48123\r\nContent-Type: application/json\r\nX-MyServer-Core-Token: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            endpoint,
-            core_token,
-            body.len(),
-            body
-        );
+        let mut core_token = resolve_core_api_token();
 
-        stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+        for attempt in 0..2 {
+            let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(2000))
+                .map_err(|e| format!("Gagal terhubung ke Core Service (127.0.0.1:48123): {}", e))?;
+            stream.set_read_timeout(Some(Duration::from_millis(read_timeout_ms))).ok();
+            stream.set_write_timeout(Some(Duration::from_millis(15000))).ok();
 
-        let mut response_bytes = Vec::new();
-        stream.read_to_end(&mut response_bytes).map_err(|e| e.to_string())?;
+            let req = format!(
+                "POST /api/{} HTTP/1.1\r\nHost: 127.0.0.1:48123\r\nContent-Type: application/json\r\nX-MyServer-Core-Token: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ep,
+                core_token,
+                body.len(),
+                body
+            );
 
-        let response_str = String::from_utf8_lossy(&response_bytes);
-        if let Some(pos) = response_str.find("\r\n\r\n") {
-            let headers_str = &response_str[..pos];
-            let json_str = &response_str[pos + 4..];
-            let status_code = headers_str
-                .lines()
-                .next()
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|c| c.parse::<u16>().ok())
-                .unwrap_or(200);
+            stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
 
-            if status_code >= 400 {
-                if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(json_str) {
-                    if json_val.is_object() {
-                        return Ok(json_val);
+            let mut response_bytes = Vec::new();
+            stream.read_to_end(&mut response_bytes).map_err(|e| e.to_string())?;
+
+            let response_str = String::from_utf8_lossy(&response_bytes);
+            if let Some(pos) = response_str.find("\r\n\r\n") {
+                let headers_str = &response_str[..pos];
+                let json_str = &response_str[pos + 4..];
+                let status_code = headers_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|c| c.parse::<u16>().ok())
+                    .unwrap_or(200);
+
+                if status_code == 401
+                    && attempt == 0
+                    && !CORE_SPAWNED_BY_TAURI.load(Ordering::SeqCst)
+                {
+                    if let Some(fresh_token) = read_orphan_core_token_file() {
+                        if fresh_token != core_token {
+                            trace_log("call_core_api: orphan 401, retrying with refreshed core.token");
+                            core_token = fresh_token;
+                            continue;
+                        }
                     }
                 }
-                return Err(format!("HTTP {}: {}", status_code, json_str.trim()));
-            }
 
-            let json_val: serde_json::Value = serde_json::from_str(json_str)
-                .map_err(|e| format!("Gagal mem-parsing JSON: {} (Konten: {})", e, json_str))?;
-            Ok(json_val)
-        } else {
-            Err("Format respons HTTP dari Core Service tidak valid".to_string())
+                if status_code >= 400 {
+                    return Err(format_core_http_error(status_code, json_str));
+                }
+
+                let json_val: serde_json::Value = serde_json::from_str(json_str)
+                    .map_err(|e| format!("Gagal mem-parsing JSON: {} (Konten: {})", e, json_str))?;
+                return Ok(json_val);
+            } else {
+                return Err("Format respons HTTP dari Core Service tidak valid".to_string());
+            }
         }
+        Err("Gagal memanggil Core Service".to_string())
     })
     .await
     .map_err(|e| format!("Core API task gagal dijalankan: {}", e))?
@@ -1386,6 +1489,33 @@ async fn open_backend_window(app: AppHandle) -> Result<(), String> {
     open_or_focus_backend_window(&app, true)
 }
 
+#[derive(Default)]
+pub struct BackendPendingIntentState(std::sync::Mutex<Option<serde_json::Value>>);
+
+#[derive(Default)]
+pub struct AllowedScanDirsState(std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>);
+
+fn store_backend_pending_intent(app: &AppHandle, intent: &serde_json::Value) {
+    let action = intent
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if action == "focus" {
+        return;
+    }
+    let state = app.state::<BackendPendingIntentState>();
+    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(intent.clone());
+}
+
+#[tauri::command]
+fn take_backend_open_intent(app: AppHandle) -> Option<serde_json::Value> {
+    let state = app.state::<BackendPendingIntentState>();
+    let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+    guard.take()
+}
+
 #[tauri::command]
 async fn open_backend_window_with_intent(
     app: AppHandle,
@@ -1393,6 +1523,7 @@ async fn open_backend_window_with_intent(
 ) -> Result<(), String> {
     let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
     let _ = proxy.refresh_profiles_from_core().await;
+    store_backend_pending_intent(&app, &intent);
     open_or_focus_backend_window(&app, true)?;
     backend_proxy::emit_backend_open_intent(&app, &intent);
     Ok(())
@@ -1400,8 +1531,9 @@ async fn open_backend_window_with_intent(
 
 fn start_backend_intent_worker(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
+        let mut delay_ms: u64 = 800;
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             let res = match call_core_api(
                 "backend/pending_intents".to_string(),
                 serde_json::json!({}),
@@ -1409,19 +1541,28 @@ fn start_backend_intent_worker(app: AppHandle) {
             .await
             {
                 Ok(v) => v,
-                Err(_) => continue,
+                Err(_) => {
+                    delay_ms = delay_ms.saturating_mul(2).min(10000);
+                    continue;
+                }
             };
             let Some(arr) = res.get("intents").and_then(|v| v.as_array()) else {
+                delay_ms = (delay_ms.saturating_mul(3) / 2).min(5000);
                 continue;
             };
             if arr.is_empty() {
+                delay_ms = (delay_ms.saturating_mul(3) / 2).min(5000);
                 continue;
             }
+            delay_ms = 800;
             let proxy = app.state::<backend_proxy::BackendProxyState>().inner().clone();
             let _ = proxy.refresh_profiles_from_core().await;
             for intent in arr {
-                let _ = open_or_focus_backend_window(&app, true);
                 let action = intent.get("action").and_then(|v| v.as_str()).unwrap_or("");
+                if action != "focus" {
+                    store_backend_pending_intent(&app, intent);
+                }
+                let _ = open_or_focus_backend_window(&app, true);
                 if action != "focus" {
                     backend_proxy::emit_backend_open_intent(&app, intent);
                 }
@@ -1584,13 +1725,81 @@ fn validate_desktop_target_dir(dir_path: &str) -> Result<std::path::PathBuf, Str
     Ok(pb)
 }
 
+fn normalize_or_canonicalize_dir(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(name) = cur.file_name().map(|n| n.to_os_string()) {
+        if let Some(parent) = cur.parent() {
+            tail.push(name);
+            cur = parent.to_path_buf();
+            if let Ok(mut canon_parent) = std::fs::canonicalize(&cur) {
+                for part in tail.into_iter().rev() {
+                    canon_parent.push(part);
+                }
+                return canon_parent;
+            }
+        } else {
+            break;
+        }
+    }
+    path.to_path_buf()
+}
+
+fn path_matches_base(candidate: &std::path::Path, base: &std::path::Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let cand_parts: Vec<String> = candidate
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        let base_parts: Vec<String> = base
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+            .collect();
+        cand_parts.len() >= base_parts.len() && cand_parts[..base_parts.len()] == base_parts[..]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        candidate == base || candidate.starts_with(base)
+    }
+}
+
+fn is_scan_dir_allowed(
+    candidate: &std::path::Path,
+    default_dir: &std::path::Path,
+    allowed_picked: &[std::path::PathBuf],
+) -> bool {
+    if path_matches_base(candidate, default_dir) {
+        return true;
+    }
+    allowed_picked.iter().any(|dir| path_matches_base(candidate, dir))
+}
+
+fn validate_allowed_scan_extension(file_name: &str) -> Result<(), String> {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "pdf" | "png" | "jpg" | "jpeg" | "webp" => Ok(()),
+        _ => Err("Disallowed file extension. Allowed: .pdf, .png, .jpg, .jpeg, .webp".to_string()),
+    }
+}
+
 #[tauri::command]
 fn get_desktop_scan_default_dir() -> Result<String, String> {
     Ok(resolve_default_desktop_scan_dir().to_string_lossy().to_string())
 }
 
 #[tauri::command]
-async fn pick_desktop_folder(title: Option<String>) -> Result<serde_json::Value, String> {
+async fn pick_desktop_folder(
+    app: AppHandle,
+    title: Option<String>,
+) -> Result<serde_json::Value, String> {
     let dlg_title = title
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1603,22 +1812,47 @@ async fn pick_desktop_folder(title: Option<String>) -> Result<serde_json::Value,
         .unwrap_or("")
         .trim()
         .to_string();
+    if ok && !path.is_empty() {
+        if let Ok(validated) = validate_desktop_target_dir(&path) {
+            let canon = normalize_or_canonicalize_dir(&validated);
+            let state = app.state::<AllowedScanDirsState>();
+            let mut guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(canon);
+        }
+    }
     Ok(serde_json::json!({ "ok": ok && !path.is_empty(), "path": path }))
 }
 
 #[tauri::command]
 async fn save_desktop_base64_file(
+    app: AppHandle,
     dir_path: String,
     file_name: String,
     base64_data: String,
 ) -> Result<serde_json::Value, String> {
+    let allowed_dirs: Vec<std::path::PathBuf> = {
+        let state = app.state::<AllowedScanDirsState>();
+        let guard = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().cloned().collect()
+    };
     tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         use std::io::Write;
+        let safe_name = sanitize_desktop_filename(&file_name);
+        validate_allowed_scan_extension(&safe_name)?;
         let target_dir = validate_desktop_target_dir(&dir_path)?;
+        let canon_default = normalize_or_canonicalize_dir(&resolve_default_desktop_scan_dir());
+        let canon_target = normalize_or_canonicalize_dir(&target_dir);
+        if !is_scan_dir_allowed(&canon_target, &canon_default, &allowed_dirs) {
+            return Err("Destination folder is not allowed. Choose a folder first.".to_string());
+        }
         std::fs::create_dir_all(&target_dir)
             .map_err(|e| format!("Failed to create destination folder: {}", e))?;
+        let canon_after = normalize_or_canonicalize_dir(&target_dir);
+        if !is_scan_dir_allowed(&canon_after, &canon_default, &allowed_dirs) {
+            return Err("Destination folder resolved outside allowed directories.".to_string());
+        }
         let bytes = decode_base64_bytes(&base64_data)?;
-        let final_path = pick_non_colliding_path(&target_dir, &file_name);
+        let final_path = pick_non_colliding_path(&target_dir, &safe_name);
         let final_name = final_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1833,6 +2067,8 @@ pub fn run() {
         .manage(ShareWindowState::default())
         .manage(TransferWindowState::default())
         .manage(BackendWindowBoundsState::default())
+        .manage(BackendPendingIntentState::default())
+        .manage(AllowedScanDirsState::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             trace_log("single_instance callback triggered!");
             if let Some(action) = parse_share_cli_action(&args) {
@@ -1911,6 +2147,7 @@ pub fn run() {
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => {
                         trace_log("tray menu: quit");
+                        explorer_hook::stop_explorer_hook();
                         ALLOW_EXIT.store(true, Ordering::SeqCst);
                         app.exit(0);
                     }
@@ -2164,6 +2401,7 @@ pub fn run() {
             open_backend_window,
             hide_backend_window,
             open_backend_window_with_intent,
+            take_backend_open_intent,
             get_backend_bootstrap,
             sync_backend_profiles,
             resolve_active_backend_route,
@@ -2399,6 +2637,70 @@ mod tests {
         let san = sanitize_desktop_filename(&long_name);
         assert!(san.ends_with(".pdf"));
         assert!(san.chars().count() <= 120);
+    }
+
+    #[test]
+    fn validate_core_api_endpoint_accepts_safe_and_rejects_bad() {
+        assert_eq!(validate_core_api_endpoint("backend/profiles").unwrap(), "backend/profiles");
+        assert_eq!(validate_core_api_endpoint("/smb/source").unwrap(), "smb/source");
+        assert_eq!(validate_core_api_endpoint("wizard_verify-1").unwrap(), "wizard_verify-1");
+        for bad in [
+            "",
+            "/",
+            "///",
+            "../secret",
+            "a/../b",
+            "a//b",
+            "foo\r\nX-Inject: 1",
+            "foo\nbar",
+            "foo bar",
+            "foo?bar=1",
+            "foo\\bar",
+            "foo:bar",
+        ] {
+            assert!(validate_core_api_endpoint(bad).is_err(), "expected Err for {:?}", bad);
+        }
+    }
+
+    #[test]
+    fn format_core_http_error_extracts_message_consistently() {
+        assert_eq!(
+            format_core_http_error(401, r#"{"error":"Unauthorized"}"#),
+            "HTTP 401: Unauthorized"
+        );
+        assert_eq!(
+            format_core_http_error(403, r#"{"detail":"Forbidden"}"#),
+            "HTTP 403: Forbidden"
+        );
+        assert_eq!(
+            format_core_http_error(500, "plain error"),
+            "HTTP 500: plain error"
+        );
+    }
+
+    #[test]
+    fn scan_extension_and_dir_allowlist_enforce_boundaries() {
+        for ok in ["a.pdf", "b.PNG", "c.jpg", "d.jpeg", "e.webp"] {
+            assert!(validate_allowed_scan_extension(ok).is_ok(), "expected Ok for {}", ok);
+        }
+        for bad in ["a.exe", "b.bat", "c.pdf.ps1", "noext", "d.html", "e.js"] {
+            assert!(validate_allowed_scan_extension(bad).is_err(), "expected Err for {}", bad);
+        }
+        let default_dir = std::path::PathBuf::from("/tmp/myserver_scans_default");
+        let picked_dir = std::path::PathBuf::from("/tmp/myserver_scans_picked");
+        assert!(is_scan_dir_allowed(&default_dir, &default_dir, &[]));
+        assert!(is_scan_dir_allowed(&default_dir.join("sub"), &default_dir, &[]));
+        assert!(is_scan_dir_allowed(&picked_dir, &default_dir, std::slice::from_ref(&picked_dir)));
+        assert!(!is_scan_dir_allowed(
+            std::path::Path::new("/tmp/myserver_scans_default_evil"),
+            &default_dir,
+            &[]
+        ));
+        assert!(!is_scan_dir_allowed(
+            std::path::Path::new("/tmp/other"),
+            &default_dir,
+            std::slice::from_ref(&picked_dir)
+        ));
     }
 
     #[test]

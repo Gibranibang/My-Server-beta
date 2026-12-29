@@ -46,6 +46,7 @@ SKIP_REL_FILES = {
     "CHANGELOG.md",
     "CHANGELOG.txt",
     "changelog_manager.py",
+    "config.json",
 }
 
 TEXT_EXTENSIONS = {

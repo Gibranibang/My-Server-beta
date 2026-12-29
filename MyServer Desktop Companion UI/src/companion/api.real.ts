@@ -81,6 +81,12 @@ function extractErrorMessage(err: unknown, fallback: string): string {
   return fallback
 }
 
+function assertCoreSuccess(res: any, fallback: string): void {
+  if (res && typeof res === "object" && (res.success === false || res.status === "error")) {
+    throw new Error(extractErrorMessage(res, fallback))
+  }
+}
+
 type TauriInvokeFn = (cmd: string, args?: Record<string, unknown>) => Promise<any>
 
 function getTauriInvoke(): TauriInvokeFn | null {
@@ -349,6 +355,9 @@ export function createRealApi(): CompanionApi {
 
   const pollCycle = async () => {
     if (isPollInProgress) return
+    if (typeof document !== "undefined" && document.hidden === true) {
+      return
+    }
     isPollInProgress = true
     try {
       const api = await getPyApi()
@@ -406,9 +415,11 @@ export function createRealApi(): CompanionApi {
       } else {
         pendingImmediatePoll = false
         if (isPollingRunning && metricsListeners.size > 0) {
-          // Akselerasi interval saat waking/rebooting/offline (1000ms) agar respons online & metrik instan
-          const interval = (power === "waking" || power === "rebooting" || power === "offline") ? 1000 : 2000
-          pollTimeoutId = window.setTimeout(pollCycle, interval)
+          if (typeof document === "undefined" || document.hidden !== true) {
+            // Akselerasi interval saat waking/rebooting/offline (1000ms) agar respons online & metrik instan
+            const interval = (power === "waking" || power === "rebooting" || power === "offline") ? 1000 : 2000
+            pollTimeoutId = window.setTimeout(pollCycle, interval)
+          }
         } else if (metricsListeners.size === 0) {
           isPollingRunning = false
         }
@@ -508,6 +519,7 @@ export function createRealApi(): CompanionApi {
 
     async reboot() {
 
+      const prevPower = power
       rebootTimestamp = Date.now()
       rebootSawOffline = false
       setPower("rebooting")
@@ -519,11 +531,13 @@ export function createRealApi(): CompanionApi {
 
         if (api && api.reboot) {
 
-          await api.reboot()
+          const res = await api.reboot()
+          assertCoreSuccess(res, "Gagal memulai ulang server.")
 
         }
 
       } catch (err) {
+        if (power === "rebooting") setPower(prevPower)
         console.error("[RealApi] Reboot error:", err)
         throw new Error(extractErrorMessage(err, "Gagal memulai ulang server."))
       }
@@ -540,7 +554,8 @@ export function createRealApi(): CompanionApi {
 
         if (api && api.shutdown) {
 
-          await api.shutdown()
+          const res = await api.shutdown()
+          assertCoreSuccess(res, "Gagal mematikan server.")
 
         }
 
@@ -557,6 +572,7 @@ export function createRealApi(): CompanionApi {
 
     async wakeOnLan(mac: string) {
 
+      const prevPower = power
       wakeTimestamp = Date.now()
       setPower("waking")
       triggerPollNow()
@@ -567,11 +583,13 @@ export function createRealApi(): CompanionApi {
 
         if (api && api.wake_on_lan) {
 
-          await api.wake_on_lan(mac)
+          const res = await api.wake_on_lan(mac)
+          assertCoreSuccess(res, "Gagal mengirim paket Wake-on-LAN.")
 
         }
 
       } catch (err) {
+        if (power === "waking") setPower(prevPower)
         console.error("[RealApi] Wake-on-LAN error:", err)
         throw new Error(extractErrorMessage(err, "Gagal mengirim paket Wake-on-LAN."))
       }
@@ -653,6 +671,7 @@ export function createRealApi(): CompanionApi {
         if (api && api.set_all_mounted) {
 
           const drives = await api.set_all_mounted(mounted)
+          assertCoreSuccess(drives, "Gagal mengubah status partisi SMB.")
 
           if (Array.isArray(drives)) {
 
@@ -713,17 +732,18 @@ export function createRealApi(): CompanionApi {
 
     async saveSettings(settings: Settings) {
 
-      currentSettings = settings
-
       try {
 
         const api = await getPyApi()
 
         if (api && api.save_settings) {
 
-          await api.save_settings(settings)
+          const res = await api.save_settings(settings)
+          assertCoreSuccess(res, "Gagal menyimpan pengaturan.")
 
         }
+
+        currentSettings = settings
 
       } catch (err) {
 
@@ -747,6 +767,15 @@ export function createRealApi(): CompanionApi {
         return { success: false, error: extractErrorMessage(err, "Gagal membuka ulang sebagai Administrator.") }
       }
       return { success: false, error: "Layanan backend tidak tersedia." }
+    },
+
+    async quit_app() {
+      const api = await getPyApi()
+      if (api && typeof api.quit_app === "function") {
+        await api.quit_app()
+        return
+      }
+      await callCoreApi("quit_app", {})
     },
 
 
@@ -897,7 +926,8 @@ export function createRealApi(): CompanionApi {
 
         if (api && api.accept_sync_request) {
 
-          await api.accept_sync_request()
+          const res = await api.accept_sync_request()
+          assertCoreSuccess(res, "Gagal menerima permintaan sinkronisasi.")
 
         }
 
@@ -1826,7 +1856,11 @@ export function createRealApi(): CompanionApi {
     async saveRoute(data: { serverId?: string; id?: string; name: string; url: string }): Promise<any> {
       try {
         const api = await getPyApi()
-        if (api && api.save_route) return await api.save_route(data)
+        if (api && api.save_route) {
+          const res = await api.save_route(data)
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+          return res
+        }
         return { success: false, message: "API tidak tersedia" }
       } catch (err: any) {
         return { success: false, message: extractErrorMessage(err, "Operasi gagal") }
@@ -1836,7 +1870,11 @@ export function createRealApi(): CompanionApi {
     async removeRoute(data: { serverId?: string; id?: string; routeId?: string }): Promise<any> {
       try {
         const api = await getPyApi()
-        if (api && api.remove_route) return await api.remove_route(data)
+        if (api && api.remove_route) {
+          const res = await api.remove_route(data)
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+          return res
+        }
         return { success: false, message: "API tidak tersedia" }
       } catch (err: any) {
         return { success: false, message: extractErrorMessage(err, "Operasi gagal") }
@@ -1866,7 +1904,11 @@ export function createRealApi(): CompanionApi {
     async saveServer(data: { id?: string; name: string; url: string; username?: string; password?: string; zerotierNetworkId?: string; zerotierVirtualIp?: string }): Promise<any> {
       try {
         const api = await getPyApi()
-        if (api && api.save_server) return await api.save_server(data)
+        if (api && api.save_server) {
+          const res = await api.save_server(data)
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+          return res
+        }
         return { success: false, message: "API tidak tersedia" }
       } catch (err: any) {
         return { success: false, message: extractErrorMessage(err, "Operasi gagal") }
@@ -1878,7 +1920,7 @@ export function createRealApi(): CompanionApi {
         const api = await getPyApi()
         if (api && api.remove_server) {
           const res = await api.remove_server(data)
-          if (res && res.success !== false) notifyBackendProxyChanged(true)
+          if (res && res.success !== false && res.status !== "error") notifyBackendProxyChanged(true)
           return res
         }
         return { success: false, message: "API tidak tersedia" }
@@ -1913,7 +1955,10 @@ export function createRealApi(): CompanionApi {
 
         const api = await getPyApi()
 
-        if (api && api.add_server) await api.add_server()
+        if (api && api.add_server) {
+          const res = await api.add_server()
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+        }
 
       } catch (err) {
 
@@ -1931,7 +1976,10 @@ export function createRealApi(): CompanionApi {
 
         const api = await getPyApi()
 
-        if (api && api.edit_server) await api.edit_server(serverId)
+        if (api && api.edit_server) {
+          const res = await api.edit_server(serverId)
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+        }
 
       } catch (err) {
 
@@ -1950,8 +1998,8 @@ export function createRealApi(): CompanionApi {
         const api = await getPyApi()
 
         if (api && api.delete_server) {
-          await api.delete_server(serverId)
-          notifyBackendProxyChanged(true)
+          const res = await api.delete_server(serverId)
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
         }
 
       } catch (err) {
@@ -1970,7 +2018,10 @@ export function createRealApi(): CompanionApi {
 
         const api = await getPyApi()
 
-        if (api && api.add_route) await api.add_route()
+        if (api && api.add_route) {
+          const res = await api.add_route()
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+        }
 
       } catch (err) {
 
@@ -1988,7 +2039,10 @@ export function createRealApi(): CompanionApi {
 
         const api = await getPyApi()
 
-        if (api && api.edit_route) await api.edit_route(routeId)
+        if (api && api.edit_route) {
+          const res = await api.edit_route(routeId)
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+        }
 
       } catch (err) {
 
@@ -2006,7 +2060,10 @@ export function createRealApi(): CompanionApi {
 
         const api = await getPyApi()
 
-        if (api && api.delete_route) await api.delete_route(routeId)
+        if (api && api.delete_route) {
+          const res = await api.delete_route(routeId)
+          if (res?.success !== false && res?.status !== "error") notifyBackendProxyChanged(true)
+        }
 
       } catch (err) {
 

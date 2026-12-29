@@ -1135,14 +1135,20 @@ def fetch_shares_from_zimaos_api(base_url, auth_token, current_user=""):
     shares = []
     seen = set()
     current_user_clean = (current_user or "").strip().lower()
-    ctx = ssl._create_unverified_context()
+
+    def _ssl_ctx_for_url(target_url):
+        try:
+            import config_manager
+            return config_manager.build_ssl_context_for_url(target_url)
+        except Exception:
+            return None
 
     # 1. Coba kueri CasaOS file share endpoints
     for ep in endpoints:
         try:
             url = f"{clean_url}{ep}"
             req = urllib.request.Request(url, headers=req_headers)
-            with urllib.request.urlopen(req, timeout=3.5, context=ctx) as resp:
+            with urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx_for_url(url)) as resp:
                 if resp.status == 200:
                     body = json.loads(resp.read().decode("utf-8"))
                     data = body.get("data", body) if isinstance(body, dict) else body
@@ -1183,7 +1189,7 @@ def fetch_shares_from_zimaos_api(base_url, auth_token, current_user=""):
     try:
         url = f"{clean_url}/v2/users/samba/user"
         req = urllib.request.Request(url, headers=req_headers)
-        with urllib.request.urlopen(req, timeout=3.5, context=ctx) as resp:
+        with urllib.request.urlopen(req, timeout=3.5, context=_ssl_ctx_for_url(url)) as resp:
             if resp.status == 200:
                 body = json.loads(resp.read().decode("utf-8"))
                 s_data = body.get("data", body) if isinstance(body, dict) else body
@@ -1281,6 +1287,9 @@ def _normalize_backend_api_url(raw_url, fallback_host=""):
         scheme = "http"
         port = 8080
     elif port is None or port in (80, 443):
+        if scheme == "https" and port in (None, 443):
+            host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+            return f"https://{host_fmt}"
         scheme = "http"
         port = 8080
 
@@ -1314,9 +1323,21 @@ def fetch_shares_from_backend_api(
     clean_user = (username or "").strip()
     raw_pass = password if password is not None else ""
     use_https = clean_url.startswith("https://")
-    ssl_ctx = ssl._create_unverified_context() if use_https else None
+
+    def _ssl_ctx_for_url(target_url):
+        try:
+            import config_manager
+            return config_manager.build_ssl_context_for_url(target_url)
+        except Exception:
+            return None
+
+    ssl_ctx = _ssl_ctx_for_url(clean_url) if use_https else None
 
     def _open_url(req, timeout=4.0):
+        req_url = getattr(req, "full_url", "") or clean_url
+        req_ctx = _ssl_ctx_for_url(req_url) if req_url.startswith("https://") else None
+        if req_ctx is not None:
+            return urllib.request.urlopen(req, timeout=timeout, context=req_ctx)
         if use_https and ssl_ctx is not None:
             return urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx)
         return urllib.request.urlopen(req, timeout=timeout)

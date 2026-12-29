@@ -482,7 +482,7 @@ class TestSmbSourceConfigAndMountManager(unittest.TestCase):
             norm("https://nas.example.com", fallback_host="10.126.126.2"),
             "http://10.126.126.2:8080",
         )
-        self.assertEqual(norm("https://nas.example.com"), "http://nas.example.com:8080")
+        self.assertEqual(norm("https://nas.example.com"), "https://nas.example.com")
         self.assertEqual(norm("http://127.0.0.1:54321"), "http://127.0.0.1:54321")
         self.assertEqual(norm("http://[::1]:80"), "http://[::1]:8080")
         self.assertEqual(norm("", fallback_host="::1"), "http://[::1]:8080")

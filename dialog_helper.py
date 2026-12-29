@@ -114,6 +114,10 @@ function Show-TwoInputs {
     $t2.Size = New-Object System.Drawing.Size(375, 25)
     $t2.Text = $def2
     if ($isPass2 -eq $true -or $isPass2 -eq "true") {
+        if ($env:MYSERVER_DIALOG_SECRET_STDIN -eq "1" -and [string]::IsNullOrEmpty($def2)) {
+            try { $def2 = [Console]::In.ReadToEnd() } catch {}
+        }
+        $t2.Text = $def2
         $t2.UseSystemPasswordChar = $true
     }
     $form.Controls.Add($t2)
@@ -603,6 +607,9 @@ function Show-AccountSetup {
     $l3.Text = $lbl3
     $form.Controls.Add($l3)
 
+    if ($env:MYSERVER_DIALOG_SECRET_STDIN -eq "1" -and [string]::IsNullOrEmpty($def3)) {
+        try { $def3 = [Console]::In.ReadToEnd() } catch {}
+    }
     $t3 = New-Object System.Windows.Forms.TextBox
     $t3.Location = New-Object System.Drawing.Point(20, 168)
     $t3.Size = New-Object System.Drawing.Size(395, 25)
@@ -706,6 +713,9 @@ function Show-SetupWizard {
     $l4.Text = $lbl4
     $form.Controls.Add($l4)
 
+    if ($env:MYSERVER_DIALOG_SECRET_STDIN -eq "1" -and [string]::IsNullOrEmpty($def4)) {
+        try { $def4 = [Console]::In.ReadToEnd() } catch {}
+    }
     $t4 = New-Object System.Windows.Forms.TextBox
     $t4.Location = New-Object System.Drawing.Point(240, 161)
     $t4.Size = New-Object System.Drawing.Size(205, 23)
@@ -778,9 +788,39 @@ function Show-SetupWizard {
         $detectedMethod = ""
         $loginFailed = $false
 
+        $prevSecProto = [System.Net.ServicePointManager]::SecurityProtocol
+        $prevCertCb = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
         try {
-            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12 -bor [System.Net.SecurityProtocolType]::Tls11 -bor [System.Net.SecurityProtocolType]::Tls
-            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {$true}
+            $secProto = [System.Net.SecurityProtocolType]::Tls12
+            try { $secProto = $secProto -bor [System.Net.SecurityProtocolType]::Tls13 } catch {}
+            [System.Net.ServicePointManager]::SecurityProtocol = $secProto
+            $uriObj = $null
+            $allowSelfSigned = $false
+            if ([System.Uri]::TryCreate($u, [System.UriKind]::Absolute, [ref]$uriObj) -and $uriObj.Scheme -eq "https") {
+                $h = $uriObj.Host.ToLower().TrimEnd('.')
+                if ($h -eq "localhost" -or $h -eq "127.0.0.1" -or $h -eq "::1" -or $h.EndsWith(".local") -or $h.EndsWith(".lan")) {
+                    $allowSelfSigned = $true
+                } else {
+                    $ipObj = $null
+                    if ([System.Net.IPAddress]::TryParse($h, [ref]$ipObj)) {
+                        if ([System.Net.IPAddress]::IsLoopback($ipObj)) {
+                            $allowSelfSigned = $true
+                        } else {
+                            $ipBytes = $ipObj.GetAddressBytes()
+                            if ($ipBytes.Length -eq 4) {
+                                if ($ipBytes[0] -eq 10 -or ($ipBytes[0] -eq 172 -and $ipBytes[1] -ge 16 -and $ipBytes[1] -le 31) -or ($ipBytes[0] -eq 192 -and $ipBytes[1] -eq 168) -or ($ipBytes[0] -eq 169 -and $ipBytes[1] -eq 254) -or ($ipBytes[0] -eq 100 -and $ipBytes[1] -ge 64 -and $ipBytes[1] -le 127)) {
+                                    $allowSelfSigned = $true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if ($allowSelfSigned) {
+                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {$true}
+            } else {
+                [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
+            }
             
             $body = @{ username = $usr; name = $usr; password = $pwd } | ConvertTo-Json
             $loginRes = Invoke-RestMethod -Uri "$u/v1/users/login" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 6
@@ -837,6 +877,9 @@ function Show-SetupWizard {
                 $statusDetect.Text = "Gagal login: Username atau Password salah."
                 $statusDetect.ForeColor = [System.Drawing.Color]::Red
             }
+        } finally {
+            [System.Net.ServicePointManager]::SecurityProtocol = $prevSecProto
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $prevCertCb
         }
 
         # Fallback 1: Cek konfigurasi Zima Client lokal jika belum terdeteksi dan bukan salah password
@@ -1540,6 +1583,9 @@ elseif ($action -eq "my_device_id_dialog") { Show-MyDeviceIdDialog $args[1] $arg
 elseif ($action -eq "wake_on_lan_dialog") { Show-WakeOnLanConfigDialog $args[1] $args[2] $args[3] $args[4] $args[5] $args[6] }
 """
 
+_SIG_BLOCK_MARKER = "# SIG # Begin signature block"
+
+
 def ensure_powershell_dialog_script():
     base_dir = get_base_dir()
     ps1_path = os.path.join(base_dir, "dialogs.ps1")
@@ -1549,8 +1595,15 @@ def ensure_powershell_dialog_script():
         if os.path.exists(ps1_path):
             try:
                 with open(ps1_path, "r", encoding="utf-8-sig") as f:
-                    existing = f.read().strip()
-                if existing == expected and "Show-WakeOnLanConfigDialog" in existing:
+                    existing_raw = f.read()
+                has_sig = _SIG_BLOCK_MARKER in existing_raw
+                existing_body = (
+                    existing_raw.split(_SIG_BLOCK_MARKER, 1)[0].strip()
+                    if has_sig
+                    else existing_raw.strip()
+                )
+                # Jangan pernah menimpa dialogs.ps1 yang sudah bertanda tangan Authenticode (# SIG #)
+                if has_sig or (existing_body == expected and "Show-WakeOnLanConfigDialog" in existing_body):
                     needs_write = False
             except Exception:
                 needs_write = True
@@ -1569,6 +1622,24 @@ def ensure_powershell_dialog_script():
 
 def run_powershell_dialog(action, *args):
     ps1_path = ensure_powershell_dialog_script()
+    safe_args = [str(a) for a in args]
+    secret_stdin = None
+    if action == "two_inputs" and len(safe_args) >= 7 and safe_args[6].strip().lower() == "true" and safe_args[5]:
+        secret_stdin = safe_args[5]
+        safe_args[5] = ""
+    elif action == "account_setup" and len(safe_args) >= 8 and safe_args[7]:
+        secret_stdin = safe_args[7]
+        safe_args[7] = ""
+    elif action == "setup_wizard" and len(safe_args) >= 10 and safe_args[9]:
+        secret_stdin = safe_args[9]
+        safe_args[9] = ""
+
+    env = os.environ.copy()
+    if secret_stdin is not None:
+        env["MYSERVER_DIALOG_SECRET_STDIN"] = "1"
+    else:
+        env.pop("MYSERVER_DIALOG_SECRET_STDIN", None)
+
     cmd = [
         "powershell.exe",
         "-NoProfile",
@@ -1578,18 +1649,21 @@ def run_powershell_dialog(action, *args):
         "-File",
         ps1_path,
         action,
-        *[str(a) for a in args],
+        *safe_args,
     ]
     try:
         creationflags = 0x08000000 if sys.platform == "win32" else 0
-        res = subprocess.run(
-            cmd,
+        run_kwargs = dict(
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=env,
             creationflags=creationflags,
         )
+        if secret_stdin is not None:
+            run_kwargs["input"] = secret_stdin
+        res = subprocess.run(cmd, **run_kwargs)
         if res.stdout and res.stdout.strip():
             lines = res.stdout.strip().splitlines()
             for line in reversed(lines):
@@ -1629,20 +1703,7 @@ def prompt_choose_file(description="Select File"):
 
 
 def prompt_choose_zip(title="Select MyServer Backup File (.zip)"):
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        res_file = filedialog.askopenfilename(
-            title=title,
-            filetypes=[("ZIP Archive", "*.zip"), ("All files", "*.*")],
-        )
-        root.destroy()
-        return res_file or ""
-    except Exception:
-        pass
+    # Gunakan dialog PowerShell -STA terisolasi agar aman dipanggil dari worker thread HTTP (tanpa tk.Tk()).
     res = run_powershell_dialog("choose_zip", title)
     if res.get("status") == "ok":
         return res.get("file") or ""
@@ -1650,47 +1711,19 @@ def prompt_choose_zip(title="Select MyServer Backup File (.zip)"):
 
 
 def prompt_save_zip(title="Save Application Backup", default_name="MyServer_Backup.zip"):
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        res_file = filedialog.asksaveasfilename(
-            title=title,
-            defaultextension=".zip",
-            initialfile=default_name,
-            filetypes=[("ZIP Archive", "*.zip")],
-        )
-        root.destroy()
-        return res_file or ""
-    except Exception:
-        pass
+    # Gunakan dialog PowerShell -STA terisolasi agar aman dipanggil dari worker thread HTTP (tanpa tk.Tk()).
     res = run_powershell_dialog("save_zip", title, default_name)
     if res.get("status") == "ok":
         return res.get("file") or ""
     return ""
 
-def prompt_choose_folder(description="Select Folder"):
-    # 1. Coba dialog native Windows via Tkinter (TopMost, responsif, zero blocking)
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes('-topmost', True)
-        res_dir = filedialog.askdirectory(title=description)
-        root.destroy()
-        if res_dir:
-            return os.path.normpath(res_dir).replace("\\", "/")
-        return ""
-    except Exception:
-        pass
 
-    # 2. Fallback ke PowerShell Dialog
+def prompt_choose_folder(description="Select Folder"):
+    # Gunakan dialog PowerShell -STA terisolasi agar aman dipanggil dari worker thread HTTP (tanpa tk.Tk()).
     res = run_powershell_dialog("choose_folder", description)
     if res.get("status") == "ok":
-        return os.path.normpath(res.get("path", "")).replace("\\", "/")
+        p = res.get("path", "")
+        return os.path.normpath(p).replace("\\", "/") if p else ""
     return None
 
 def prompt_add_syncthing_device(server_name="", default_dev_id="", default_name=""):

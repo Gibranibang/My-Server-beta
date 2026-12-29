@@ -42,7 +42,6 @@ mod imp {
     const VK_V: u32 = 0x56;
     const VK_LWIN: i32 = 0x5B;
     const VK_RWIN: i32 = 0x5C;
-    const VK_LCONTROL: i32 = 0xA2;
     const VK_RCONTROL: i32 = 0xA3;
     const VK_RMENU: i32 = 0xA5;
     const LLKHF_ALTDOWN: u32 = 0x20;
@@ -177,10 +176,10 @@ mod imp {
                 let shift_up = unsafe { GetAsyncKeyState(VK_SHIFT) } >= 0;
                 let lwin_up = unsafe { GetAsyncKeyState(VK_LWIN) } >= 0;
                 let rwin_up = unsafe { GetAsyncKeyState(VK_RWIN) } >= 0;
-                let lctrl_down = unsafe { GetAsyncKeyState(VK_LCONTROL) } < 0;
                 let rctrl_down = unsafe { GetAsyncKeyState(VK_RCONTROL) } < 0;
-                let altgr_only =
-                    unsafe { GetAsyncKeyState(VK_RMENU) } < 0 && !lctrl_down && !rctrl_down;
+                let rmenu_down = unsafe { GetAsyncKeyState(VK_RMENU) } < 0;
+                // On Windows AltGr layouts, AltGr synthesizes VK_LCONTROL + VK_RMENU, so !lctrl_down is always false.
+                let altgr_only = rmenu_down && !rctrl_down;
 
                 if ctrl_down && alt_down && shift_up && lwin_up && rwin_up && !altgr_only {
                     let fg = unsafe { GetForegroundWindow() };

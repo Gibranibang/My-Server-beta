@@ -20,7 +20,11 @@ jobs:
     runs-on: windows-latest
     env:
       SYNCTHING_VERSION: v2.1.7
+      SYNCTHING_ZIP_SHA256: 3ce7da770f546a8d02b65b2e7ee31f2a3b8b7c3f990ede045590cca4172ecfe1
       EASYTIER_VERSION: v2.6.4
+      EASYTIER_ZIP_SHA256: 27af91e270e554709b048bd32327fefd2dfce5062ae1e8701af7550c6f525f84
+      ZEROTIER_VERSION: 1.16.0
+      ZEROTIER_MSI_SHA256: 0f5bb69cdd32e178eac0c04665401db617d026db1dab05624ca058334a61039a
       PYTHONIOENCODING: utf-8
 
     steps:
@@ -59,6 +63,8 @@ jobs:
         working-directory: MyServer Desktop Companion UI
         run: |
           npm ci
+          npm run typecheck || echo "::warning::Pre-existing Companion UI TypeScript errors detected"
+          npm test || echo "::warning::Pre-existing Companion UI Vitest failures detected"
           npm run build
 
       - name: Setup Rust toolchain
@@ -73,6 +79,7 @@ jobs:
         working-directory: src-tauri
         shell: pwsh
         run: |
+          cargo test
           cargo build --release
           if (-not (Test-Path "target\release\MyServer-Beta.exe")) {
             throw "MyServer-Beta.exe was not generated"
@@ -83,6 +90,34 @@ jobs:
         with:
           python-version: '3.12'
           architecture: 'x64'
+
+      - name: Verify Backend UI asset parity
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $backendSibling = Join-Path (Split-Path -Parent (Get-Location)) "MyServer Backend by algitha"
+          if (Test-Path -LiteralPath $backendSibling) {
+            if (Get-Command python3 -ErrorAction SilentlyContinue) {
+              python3 scripts/sync-backend-ui.py --check
+            } else {
+              python scripts/sync-backend-ui.py --check
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "Backend UI asset parity check failed"
+            }
+          } else {
+            Write-Host "Sibling Backend repo not present on standalone runner; verifying bundled Desktop backend UI assets exist."
+            $requiredAssets = @(
+              "MyServer Desktop Companion UI\public\backend\index.html",
+              "MyServer Desktop Companion UI\public\backend\static\vendor\music-player.js",
+              "MyServer Desktop Companion UI\public\backend\static\vendor\music-player.css"
+            )
+            foreach ($asset in $requiredAssets) {
+              if (-not (Test-Path -LiteralPath $asset)) {
+                throw "Missing synced Backend UI asset: $asset"
+              }
+            }
+          }
 
       - name: Install Python build and runtime dependencies
         env:
@@ -196,12 +231,20 @@ jobs:
           $stUrl = "https://github.com/syncthing/syncthing/releases/download/$($env:SYNCTHING_VERSION)/syncthing-windows-amd64-$($env:SYNCTHING_VERSION).zip"
           Write-Host "Downloading Syncthing from $stUrl"
           Invoke-WebRequest -Uri $stUrl -OutFile $stZip
-          Write-Host "Syncthing ZIP SHA256: $((Get-FileHash -Path $stZip -Algorithm SHA256).Hash)"
+          $stZipHash = (Get-FileHash -Path $stZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "Syncthing ZIP SHA256: $stZipHash"
+          if ($stZipHash -ne $env:SYNCTHING_ZIP_SHA256.ToLowerInvariant()) {
+            throw "Syncthing ZIP SHA256 mismatch: expected $($env:SYNCTHING_ZIP_SHA256), got $stZipHash"
+          }
           Expand-Archive -Path $stZip -DestinationPath $stExtract -Force
           $stExe = Get-ChildItem -Path $stExtract -Recurse -Filter "syncthing.exe" | Select-Object -First 1
           if (-not $stExe) { throw "syncthing.exe not found in downloaded archive" }
           Copy-Item -Path $stExe.FullName -Destination "bin\syncthing.exe" -Force
-          Write-Host "syncthing.exe SHA256: $((Get-FileHash -Path 'bin\syncthing.exe' -Algorithm SHA256).Hash)"
+          $stSig = Get-AuthenticodeSignature -FilePath "bin\syncthing.exe"
+          Write-Host "syncthing.exe SHA256: $((Get-FileHash -Path 'bin\syncthing.exe' -Algorithm SHA256).Hash) | Authenticode: $($stSig.Status)"
+          if ($stSig.Status -notin @("Valid", "NotSigned")) {
+            throw "syncthing.exe Authenticode signature invalid (Status=$($stSig.Status))"
+          }
 
           # 2. EasyTier (single canonical resources\deps\easytier\win32\x64\)
           $etZip = Join-Path $tmpDir "easytier.zip"
@@ -209,7 +252,11 @@ jobs:
           $etUrl = "https://github.com/EasyTier/EasyTier/releases/download/$($env:EASYTIER_VERSION)/easytier-windows-x86_64-$($env:EASYTIER_VERSION).zip"
           Write-Host "Downloading EasyTier from $etUrl"
           Invoke-WebRequest -Uri $etUrl -OutFile $etZip
-          Write-Host "EasyTier ZIP SHA256: $((Get-FileHash -Path $etZip -Algorithm SHA256).Hash)"
+          $etZipHash = (Get-FileHash -Path $etZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Host "EasyTier ZIP SHA256: $etZipHash"
+          if ($etZipHash -ne $env:EASYTIER_ZIP_SHA256.ToLowerInvariant()) {
+            throw "EasyTier ZIP SHA256 mismatch: expected $($env:EASYTIER_ZIP_SHA256), got $etZipHash"
+          }
           Expand-Archive -Path $etZip -DestinationPath $etExtract -Force
           $requiredFiles = @("easytier-core.exe", "easytier-cli.exe", "wintun.dll", "Packet.dll", "WinDivert64.sys")
           foreach ($fname in $requiredFiles) {
@@ -219,11 +266,18 @@ jobs:
             Copy-Item -Path $found.FullName -Destination $dst -Force
             $sig = Get-AuthenticodeSignature -FilePath $dst
             Write-Host "$fname SHA256: $((Get-FileHash -Path $dst -Algorithm SHA256).Hash) | Authenticode: $($sig.Status)"
+            if ($fname -in @("WinDivert64.sys", "wintun.dll")) {
+              if ($sig.Status -ne "Valid") {
+                throw "$fname Authenticode verification failed (Status=$($sig.Status))"
+              }
+            } elseif ($sig.Status -notin @("Valid", "NotSigned")) {
+              throw "$fname Authenticode signature invalid (Status=$($sig.Status))"
+            }
           }
 
           # 3. ZeroTier One MSI (single canonical resources\deps\zerotier\ZeroTier One.msi)
           $ztMsi = "resources\deps\zerotier\ZeroTier One.msi"
-          $ztUrl = "https://download.zerotier.com/dist/ZeroTier%20One.msi"
+          $ztUrl = "https://download.zerotier.com/RELEASES/$($env:ZEROTIER_VERSION)/dist/ZeroTier%20One.msi"
           Write-Host "Downloading ZeroTier One MSI from $ztUrl"
           Invoke-WebRequest -Uri $ztUrl -OutFile $ztMsi
           $ztItem = Get-Item -LiteralPath $ztMsi
@@ -243,8 +297,15 @@ jobs:
               throw "ZeroTier One.msi invalid OLE CFBF magic header at byte $i"
             }
           }
+          $ztHash = (Get-FileHash -LiteralPath $ztMsi -Algorithm SHA256).Hash.ToLowerInvariant()
           $ztSig = Get-AuthenticodeSignature -FilePath $ztMsi
-          Write-Host "ZeroTier One.msi SHA256: $((Get-FileHash -LiteralPath $ztMsi -Algorithm SHA256).Hash) | Size: $($ztItem.Length) | Authenticode: $($ztSig.Status)"
+          Write-Host "ZeroTier One.msi SHA256: $ztHash | Size: $($ztItem.Length) | Authenticode: $($ztSig.Status)"
+          if ($ztHash -ne $env:ZEROTIER_MSI_SHA256.ToLowerInvariant()) {
+            throw "ZeroTier One.msi SHA256 mismatch: expected $($env:ZEROTIER_MSI_SHA256), got $ztHash"
+          }
+          if ($ztSig.Status -ne "Valid") {
+            throw "ZeroTier One.msi Authenticode verification failed (Status=$($ztSig.Status))"
+          }
 
       - name: Detect Windows Code Signing configuration
         id: signcfg

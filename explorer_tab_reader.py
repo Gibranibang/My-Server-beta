@@ -231,15 +231,46 @@ def _run_pythonnet_sta_worker(
 
 
 _PS_LOCK = threading.Lock()
+_PS_QUERY_LOCK = threading.Lock()
 _ps_persistent_proc = None
 _ps_cold_started = False
 
 
+def _terminate_proc(proc) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.stdin:
+            proc.stdin.close()
+    except Exception:
+        pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def shutdown() -> None:
+    """Menghentikan proses PowerShell STA persisten secara bersih."""
+    global _ps_persistent_proc
+    with _PS_LOCK:
+        proc = _ps_persistent_proc
+        _ps_persistent_proc = None
+    _terminate_proc(proc)
+
+
 def _ensure_persistent_ps_proc():
-    """Start or return a persistent hidden PowerShell -STA process with precompiled COM helper."""
+    """Start or return a persistent hidden PowerShell -STA process with precompiled COM helper.
+    Caller must hold _PS_QUERY_LOCK (do not hold _PS_LOCK while waiting on READY).
+    """
     global _ps_persistent_proc, _ps_cold_started
-    if _ps_persistent_proc is not None and _ps_persistent_proc.poll() is None:
-        return _ps_persistent_proc
+    with _PS_LOCK:
+        if _ps_persistent_proc is not None and _ps_persistent_proc.poll() is None:
+            return _ps_persistent_proc
     ps_loop = f"""
 $ErrorActionPreference = 'SilentlyContinue'
 $cs = @'
@@ -285,24 +316,28 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {{
     [Console]::Out.Flush()
 }}
 """
-    _ps_persistent_proc = subprocess.Popen(
+    proc = subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-Command", ps_loop],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         creationflags=CREATE_NO_WINDOW,
     )
-    ready_line = _ps_persistent_proc.stdout.readline().strip() if _ps_persistent_proc.stdout else ""
+    with _PS_LOCK:
+        _ps_persistent_proc = proc
+    ready_line = proc.stdout.readline().strip() if proc.stdout else ""
     if ready_line != "READY":
+        with _PS_LOCK:
+            if _ps_persistent_proc is proc:
+                _ps_persistent_proc = None
         try:
-            _ps_persistent_proc.kill()
+            proc.kill()
         except Exception:
             pass
-        _ps_persistent_proc = None
         raise RuntimeError(f"POWERSHELL_DAEMON_NOT_READY:{ready_line}")
     _ps_cold_started = True
-    return _ps_persistent_proc
+    return proc
 
 
 def _run_powershell_sta_worker(
@@ -316,13 +351,17 @@ def _run_powershell_sta_worker(
     """Fallback PowerShell STA tersembunyi (CREATE_NO_WINDOW=0x08000000) bila pythonnet tidak tersedia."""
     def _ps_runner():
         global _ps_persistent_proc
+        proc = None
         try:
-            with _PS_LOCK:
+            with _PS_QUERY_LOCK:
                 proc = _ensure_persistent_ps_proc()
-                assert proc.stdin is not None and proc.stdout is not None
-                proc.stdin.write(f"{int(fg_hwnd or 0)},{int(top_tab_hwnd or 0)}\n")
-                proc.stdin.flush()
-                raw = proc.stdout.readline().strip()
+                with _PS_LOCK:
+                    if _ps_persistent_proc is not proc or proc.stdin is None or proc.stdout is None:
+                        raise RuntimeError("POWERSHELL_DAEMON_STOPPED")
+                    stdout_fh = proc.stdout
+                    proc.stdin.write(f"{int(fg_hwnd or 0)},{int(top_tab_hwnd or 0)}\n")
+                    proc.stdin.flush()
+                raw = stdout_fh.readline().strip()
             if raw:
                 parsed = json.loads(raw)
                 sel = parsed.get("selected_items")
@@ -348,13 +387,19 @@ def _run_powershell_sta_worker(
                     "error": "POWERSHELL_EMPTY_OUTPUT",
                 })
         except Exception as exc:
+            to_kill = None
             with _PS_LOCK:
-                if _ps_persistent_proc is not None:
-                    try:
-                        _ps_persistent_proc.kill()
-                    except Exception:
-                        pass
+                if proc is not None and _ps_persistent_proc is proc:
+                    to_kill = _ps_persistent_proc
                     _ps_persistent_proc = None
+                elif proc is None and _ps_persistent_proc is not None:
+                    to_kill = _ps_persistent_proc
+                    _ps_persistent_proc = None
+            if to_kill is not None:
+                try:
+                    to_kill.kill()
+                except Exception:
+                    pass
             result_box.update({
                 "ok": False,
                 "timed_out": False,
@@ -376,7 +421,7 @@ def warmup() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        with _PS_LOCK:
+        with _PS_QUERY_LOCK:
             _ensure_persistent_ps_proc()
         return True
     except Exception:
@@ -465,14 +510,15 @@ def read_active_explorer_tab(fg_hwnd: int, top_tab_hwnd: int = 0, timeout_ms: in
     if timeout_ms >= 500 and not _ps_cold_started:
         wait_sec = max(wait_sec, 6.0)
     if not done_event.wait(wait_sec):
+        global _ps_persistent_proc
         with _PS_LOCK:
-            global _ps_persistent_proc
-            if _ps_persistent_proc is not None:
-                try:
-                    _ps_persistent_proc.kill()
-                except Exception:
-                    pass
-                _ps_persistent_proc = None
+            proc_to_kill = _ps_persistent_proc
+            _ps_persistent_proc = None
+        if proc_to_kill is not None:
+            try:
+                proc_to_kill.kill()
+            except Exception:
+                pass
         return {
             "ok": False,
             "timed_out": True,

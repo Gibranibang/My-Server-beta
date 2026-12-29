@@ -189,9 +189,24 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertEqual(self.cap.get("identifier"), "default")
         self.assertEqual(
             self.cap.get("windows"),
-            ["main", "share-window", "transfer-window", "backend-window"],
+            ["main", "share-window", "transfer-window"],
         )
-        self.assertEqual(self.cap.get("permissions"), ["core:default"])
+        perms = self.cap.get("permissions", [])
+        self.assertIn("core:default", perms)
+        for required_perm in ("allow-call-core-api", "allow-exit-app", "allow-open-backend-window"):
+            self.assertIn(required_perm, perms)
+
+        backend_cap_path = os.path.join(REPO_ROOT, "src-tauri", "capabilities", "backend-window.json")
+        with open(backend_cap_path, "r", encoding="utf-8") as fh:
+            backend_cap = json.loads(fh.read())
+        self.assertEqual(backend_cap.get("windows"), ["backend-window"])
+        self.assertIs(backend_cap.get("local"), True)
+        backend_perms = backend_cap.get("permissions", [])
+        self.assertIn("core:default", backend_perms)
+        self.assertIn("deny-call-core-api", backend_perms)
+        self.assertIn("deny-exit-app", backend_perms)
+        self.assertNotIn("allow-call-core-api", backend_perms)
+        self.assertNotIn("allow-exit-app", backend_perms)
 
     def test_02_lib_rs_delimiters_and_syntax_sanity(self):
         ok, msg = _check_rust_delimiters(self.lib_rs)

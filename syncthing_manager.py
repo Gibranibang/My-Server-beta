@@ -31,6 +31,7 @@ import subprocess
 
 
 import sys
+import threading
 
 
 
@@ -79,15 +80,15 @@ except Exception:
 
 
 _CLIENT_SPEED_STATE = {}
+_CLIENT_SPEED_LOCK = threading.Lock()
 
 
-
-
-
-
-
-
-
+def _build_ssl_context(url):
+    try:
+        import config_manager
+        return config_manager.build_ssl_context_for_url(url)
+    except Exception:
+        return None
 
 
 def get_speed_state(host, port):
@@ -99,42 +100,16 @@ def get_speed_state(host, port):
 
 
     key = f"{host}:{port}"
-
-
-
-    if key not in _CLIENT_SPEED_STATE:
-
-
-
-        _CLIENT_SPEED_STATE[key] = {
-
-
-
-            "last_in": None,
-
-
-
-            "last_out": None,
-
-
-
-            "last_time": None,
-
-
-
-            "in_rate": 0.0,
-
-
-
-            "out_rate": 0.0,
-
-
-
-        }
-
-
-
-    return _CLIENT_SPEED_STATE[key]
+    with _CLIENT_SPEED_LOCK:
+        if key not in _CLIENT_SPEED_STATE:
+            _CLIENT_SPEED_STATE[key] = {
+                "last_in": None,
+                "last_out": None,
+                "last_time": None,
+                "in_rate": 0.0,
+                "out_rate": 0.0,
+            }
+        return _CLIENT_SPEED_STATE[key]
 
 
 
@@ -414,7 +389,7 @@ class SyncthingClient:
 
 
 
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=_build_ssl_context(url)) as resp:
 
 
 
@@ -2258,7 +2233,7 @@ class SyncthingClient:
 
 
 
-        endpoint = f"/rest/system/resume?device={device_id}" if device_id else "/rest/system/resume"
+        endpoint = f"/rest/system/resume?device={urllib.parse.quote(str(device_id), safe='')}" if device_id else "/rest/system/resume"
 
 
 
@@ -2278,7 +2253,7 @@ class SyncthingClient:
 
 
 
-        endpoint = f"/rest/system/pause?device={device_id}" if device_id else "/rest/system/pause"
+        endpoint = f"/rest/system/pause?device={urllib.parse.quote(str(device_id), safe='')}" if device_id else "/rest/system/pause"
 
 
 
@@ -2298,7 +2273,7 @@ class SyncthingClient:
 
 
 
-        endpoint = f"/rest/config/folders/{folder_id}"
+        endpoint = f"/rest/config/folders/{urllib.parse.quote(str(folder_id), safe='')}"
 
 
 
@@ -2607,8 +2582,9 @@ class LocalSyncthingDaemon:
         if self.is_running(custom_port):
             return True
 
+        sync_data_dir = os.path.expandvars(r"%LOCALAPPDATA%\MyServer\sync_data")
         try:
-            ensure_syncthing_identity()
+            sync_data_dir = ensure_syncthing_identity() or sync_data_dir
         except Exception:
             pass
 
@@ -2621,12 +2597,14 @@ class LocalSyncthingDaemon:
         cmd_v2 = [
             target_exe,
             "serve",
+            f"--home={sync_data_dir}",
             "--no-browser",
             "--no-restart",
             f"--gui-address=http://127.0.0.1:{custom_port}",
         ]
         cmd_v1 = [
             target_exe,
+            f"-home={sync_data_dir}",
             "-no-browser",
             "-no-restart",
             f"-gui-address=127.0.0.1:{custom_port}",
@@ -2674,12 +2652,16 @@ class LocalSyncthingDaemon:
         if not api_key:
             try:
                 import xml.etree.ElementTree as ET
-                xml_path = os.path.expandvars(r"%LOCALAPPDATA%\Syncthing\config.xml")
-                if os.path.exists(xml_path):
-                    tree = ET.parse(xml_path)
-                    elem = tree.find(".//apikey")
-                    if elem is not None and elem.text:
-                        api_key = elem.text.strip()
+                for xml_path in (
+                    os.path.expandvars(r"%LOCALAPPDATA%\MyServer\sync_data\config.xml"),
+                    os.path.expandvars(r"%LOCALAPPDATA%\Syncthing\config.xml"),
+                ):
+                    if os.path.exists(xml_path):
+                        tree = ET.parse(xml_path)
+                        elem = tree.find(".//apikey")
+                        if elem is not None and elem.text:
+                            api_key = elem.text.strip()
+                            break
             except Exception:
                 pass
         client = SyncthingClient(host="127.0.0.1", port=target_port, api_key=api_key or "")
@@ -2702,7 +2684,13 @@ class LocalSyncthingDaemon:
             self.process = None
         elif client.is_online():
             try:
-                subprocess.run(["taskkill", "/F", "/IM", "syncthing.exe"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(
+                    ["taskkill", "/F", "/IM", "syncthing.exe"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    creationflags=(0x08000000 if sys.platform == "win32" else 0),
+                )
             except Exception:
                 pass
         if logger_manager and hasattr(logger_manager, "log_info"):

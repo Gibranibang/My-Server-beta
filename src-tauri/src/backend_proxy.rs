@@ -29,6 +29,19 @@ use tower_http::cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer};
 
 const ROUTE_HEARTBEAT_INTERVAL_SECS: u64 = 25;
 
+fn token_sig_hash(tok: &str) -> u64 {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in trimmed.as_bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 #[derive(Clone)]
 pub struct BackendProxyState {
     pub app_handle: AppHandle,
@@ -80,6 +93,7 @@ impl BackendProxyState {
             next_auth.map(|a| a.source.clone()).unwrap_or_default(),
             next_auth.map(|a| a.username.to_ascii_lowercase()).unwrap_or_default(),
             next_auth.map(|a| !a.access_token.trim().is_empty()).unwrap_or(false),
+            next_auth.map(|a| token_sig_hash(&a.access_token)).unwrap_or(0),
         );
         let should_emit_profiles = {
             let mut snap = self.snapshot.write().await;
@@ -94,6 +108,7 @@ impl BackendProxyState {
                 prev_auth.map(|a| a.source.clone()).unwrap_or_default(),
                 prev_auth.map(|a| a.username.to_ascii_lowercase()).unwrap_or_default(),
                 prev_auth.map(|a| !a.access_token.trim().is_empty()).unwrap_or(false),
+                prev_auth.map(|a| token_sig_hash(&a.access_token)).unwrap_or(0),
             );
             let changed = !prev_sig.0.is_empty() && prev_sig != next_sig;
             *snap = parsed.clone();
@@ -609,6 +624,7 @@ pub async fn start_local_proxy(app_handle: AppHandle) -> Result<BackendProxyStat
         .connect_timeout(Duration::from_millis(4500))
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(false)
         .build()
         .map_err(|e| format!("Failed to create strict Backend proxy HTTP client: {}", e))?;
@@ -617,6 +633,7 @@ pub async fn start_local_proxy(app_handle: AppHandle) -> Result<BackendProxyStat
         .connect_timeout(Duration::from_millis(4500))
         .pool_max_idle_per_host(8)
         .tcp_nodelay(true)
+        .redirect(reqwest::redirect::Policy::none())
         .danger_accept_invalid_certs(true)
         .build()
         .map_err(|e| format!("Failed to create LAN Backend proxy HTTP client: {}", e))?;

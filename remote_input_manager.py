@@ -152,7 +152,13 @@ def _boost_current_thread_priority() -> None:
     if sys.platform != "win32":
         return
     try:
+        import ctypes.wintypes as wintypes
+
         k32 = ctypes.windll.kernel32
+        k32.GetCurrentThread.argtypes = []
+        k32.GetCurrentThread.restype = wintypes.HANDLE
+        k32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+        k32.SetThreadPriority.restype = wintypes.BOOL
         handle = k32.GetCurrentThread()
         # THREAD_PRIORITY_HIGHEST = 2
         k32.SetThreadPriority(handle, 2)
@@ -597,17 +603,18 @@ class _SimpleWsClient:
         return batch
 
     def close(self) -> None:
-        s = self.sock
-        self.sock = None
-        if s is not None:
-            try:
-                s.sendall(build_ws_frame(0x8, b"", masked=True))
-            except Exception:
-                pass
-            try:
-                s.close()
-            except Exception:
-                pass
+        with self._send_lock:
+            s = self.sock
+            self.sock = None
+            if s is not None:
+                try:
+                    s.sendall(build_ws_frame(0x8, b"", masked=True))
+                except Exception:
+                    pass
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
 
 class _Win32InputDriver:
@@ -638,6 +645,7 @@ class _Win32InputDriver:
         self._MOUSEINPUT = None
         self._KEYBDINPUT = None
         self._held_keys: set = set()
+        self._held_keys_lock = threading.Lock()
         self._uipi_blocked: bool = False
 
     def _ensure_init(self) -> bool:
@@ -746,8 +754,9 @@ class _Win32InputDriver:
         self._send_one(inp)
 
     def release_all_keys(self) -> None:
-        held = list(self._held_keys)
-        self._held_keys.clear()
+        with self._held_keys_lock:
+            held = list(self._held_keys)
+            self._held_keys.clear()
         for vk in held:
             self._emit_vk(vk, up=True)
 
@@ -763,20 +772,33 @@ class _Win32InputDriver:
         if sys.platform != "win32":
             return "", ""
         try:
+            import ctypes.wintypes as wintypes
+
             user32 = ctypes.windll.user32
             k32 = ctypes.windll.kernel32
-            user32.GetForegroundWindow.restype = ctypes.c_void_p
-            user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
-            user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-            k32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-            k32.OpenProcess.restype = ctypes.c_void_p
-            k32.CloseHandle.argtypes = [ctypes.c_void_p]
+            user32.GetForegroundWindow.argtypes = []
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.GetWindowTextW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+            user32.GetWindowTextW.restype = ctypes.c_int
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.QueryFullProcessImageNameW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.DWORD,
+                ctypes.c_wchar_p,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
             hwnd = user32.GetForegroundWindow()
             if not hwnd:
                 return "", ""
             title_buf = ctypes.create_unicode_buffer(512)
             user32.GetWindowTextW(hwnd, title_buf, 512)
-            pid = ctypes.c_ulong(0)
+            pid = wintypes.DWORD(0)
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             proc_name = ""
             if pid.value:
@@ -784,7 +806,7 @@ class _Win32InputDriver:
                 if handle:
                     try:
                         pbuf = ctypes.create_unicode_buffer(512)
-                        plen = ctypes.c_ulong(512)
+                        plen = wintypes.DWORD(512)
                         if k32.QueryFullProcessImageNameW(handle, 0, pbuf, ctypes.byref(plen)):
                             proc_name = os.path.basename(pbuf.value).lower()
                     finally:
@@ -885,10 +907,12 @@ class _Win32InputDriver:
             act = str(ev.get("action") or "press").lower()
             if act == "down":
                 self._emit_vk(vk, up=False)
-                self._held_keys.add(vk)
+                with self._held_keys_lock:
+                    self._held_keys.add(vk)
             elif act == "up":
                 self._emit_vk(vk, up=True)
-                self._held_keys.discard(vk)
+                with self._held_keys_lock:
+                    self._held_keys.discard(vk)
             else:
                 self._emit_vk(vk, up=False)
                 self._emit_vk(vk, up=True)
@@ -903,10 +927,12 @@ class _Win32InputDriver:
                 return False
             if act == "down":
                 self._emit_vk(vk, up=False)
-                self._held_keys.add(vk)
+                with self._held_keys_lock:
+                    self._held_keys.add(vk)
             elif act == "up":
                 self._emit_vk(vk, up=True)
-                self._held_keys.discard(vk)
+                with self._held_keys_lock:
+                    self._held_keys.discard(vk)
             else:
                 self._emit_vk(vk, up=False)
                 self._emit_vk(vk, up=True)
@@ -1408,6 +1434,47 @@ class _LaserOverlayManager:
             user32.SetWindowPos.restype = wintypes.BOOL
             user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
             user32.ShowWindow.restype = wintypes.BOOL
+            kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+            kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+            user32.CreateWindowExW.argtypes = [
+                wintypes.DWORD,
+                wintypes.LPCWSTR,
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                wintypes.HWND,
+                wintypes.HMENU,
+                wintypes.HINSTANCE,
+                wintypes.LPVOID,
+            ]
+            user32.CreateWindowExW.restype = wintypes.HWND
+            user32.DestroyWindow.argtypes = [wintypes.HWND]
+            user32.DestroyWindow.restype = wintypes.BOOL
+            user32.PostQuitMessage.argtypes = [ctypes.c_int]
+            user32.PostQuitMessage.restype = None
+            user32.GetDC.argtypes = [wintypes.HWND]
+            user32.GetDC.restype = wintypes.HDC
+            user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+            user32.ReleaseDC.restype = ctypes.c_int
+            user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+            user32.GetMessageW.restype = wintypes.BOOL
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.TranslateMessage.restype = wintypes.BOOL
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.restype = LRESULT
+            user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+            user32.UnregisterClassW.restype = wintypes.BOOL
+            gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+            gdi32.CreateCompatibleDC.restype = wintypes.HDC
+            gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+            gdi32.SelectObject.restype = wintypes.HGDIOBJ
+            gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+            gdi32.DeleteObject.restype = wintypes.BOOL
+            gdi32.DeleteDC.argtypes = [wintypes.HDC]
+            gdi32.DeleteDC.restype = wintypes.BOOL
 
             class WNDCLASSEXW(ctypes.Structure):
                 _fields_ = [
@@ -1507,6 +1574,7 @@ class _LaserOverlayManager:
             wc.hInstance = h_inst
             wc.lpszClassName = cls_name
             user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+            user32.RegisterClassExW.restype = wintypes.ATOM
             user32.RegisterClassExW(ctypes.byref(wc))
 
             ex_style = 0x00080000 | 0x00000020 | 0x00000008 | 0x00000080 | 0x08000000
@@ -1542,6 +1610,15 @@ class _LaserOverlayManager:
             bmi.bmiHeader.biBitCount = 32
             bmi.bmiHeader.biCompression = 0  # BI_RGB
             bits_ptr = ctypes.c_void_p()
+            gdi32.CreateDIBSection.argtypes = [
+                wintypes.HDC,
+                ctypes.POINTER(BITMAPINFO),
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_void_p),
+                wintypes.HANDLE,
+                wintypes.DWORD,
+            ]
+            gdi32.CreateDIBSection.restype = wintypes.HBITMAP
             h_bmp = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), 0, ctypes.byref(bits_ptr), None, 0)
             if h_bmp and bits_ptr.value:
                 ctypes.memmove(bits_ptr, self._bgra_bytes, len(self._bgra_bytes))
@@ -1561,6 +1638,7 @@ class _LaserOverlayManager:
                     ctypes.POINTER(BLENDFUNCTION),
                     wintypes.DWORD,
                 ]
+                user32.UpdateLayeredWindow.restype = wintypes.BOOL
                 user32.UpdateLayeredWindow(
                     hwnd,
                     hdc_screen,
@@ -1602,7 +1680,12 @@ class _LaserOverlayManager:
         hwnd = self._hwnd
         if hwnd:
             try:
-                ctypes.windll.user32.PostMessageW(ctypes.c_void_p(hwnd), self._sync_msg, 0, 0)
+                import ctypes.wintypes as wintypes
+
+                u32 = ctypes.windll.user32
+                u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                u32.PostMessageW.restype = wintypes.BOOL
+                u32.PostMessageW(ctypes.c_void_p(hwnd), self._sync_msg, 0, 0)
             except Exception:
                 pass
 
@@ -1666,7 +1749,12 @@ class _LaserOverlayManager:
             hwnd = self._hwnd
             if hwnd:
                 try:
-                    ctypes.windll.user32.PostMessageW(ctypes.c_void_p(hwnd), self._close_msg, 0, 0)
+                    import ctypes.wintypes as wintypes
+
+                    u32 = ctypes.windll.user32
+                    u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+                    u32.PostMessageW.restype = wintypes.BOOL
+                    u32.PostMessageW(ctypes.c_void_p(hwnd), self._close_msg, 0, 0)
                 except Exception:
                     pass
 
@@ -1980,9 +2068,11 @@ class _DirectUdpServer:
 
 def get_remote_input_status() -> Dict[str, Any]:
     """Return lightweight diagnostics for PC/gamepad input synthesis."""
+    with _DRIVER._held_keys_lock:
+        held_count = len(_DRIVER._held_keys)
     return {
         "uipi_blocked": bool(_DRIVER._uipi_blocked),
-        "held_keys": len(_DRIVER._held_keys),
+        "held_keys": held_count,
     }
 
 

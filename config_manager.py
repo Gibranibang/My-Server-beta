@@ -1062,6 +1062,62 @@ def is_domain_or_wan_host(host_str):
     """Memeriksa secara dinamis apakah host merupakan Domain FQDN publik atau IP WAN publik."""
     return not is_private_or_local_host(host_str)
 
+
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_EASYTIER_NETWORK = ipaddress.ip_network("10.126.126.0/24")
+
+
+def build_ssl_context_for_url(url):
+    """
+    Membuat SSLContext adaptif untuk URL HTTPS:
+    - Sertifikat self-signed HANYA diizinkan untuk loopback, RFC1918, link-local,
+      CGNAT (100.64.0.0/10), EasyTier (10.126.126.0/24), ZeroTier aktif, serta
+      hostname .local / .lan / localhost.
+    - Verifikasi CA & hostname ketat ditegakkan untuk seluruh domain/IP WAN publik.
+    - Mengembalikan None untuk URL non-HTTPS.
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return ssl.create_default_context()
+    if (parsed.scheme or "").lower() != "https":
+        return None
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return ssl.create_default_context()
+
+    allow_self_signed = (
+        host in ("localhost", "127.0.0.1", "::1")
+        or host.endswith(".local")
+        or host.endswith(".lan")
+    )
+    if not allow_self_signed:
+        try:
+            ip = ipaddress.ip_address(host)
+            allow_self_signed = bool(
+                ip.is_loopback
+                or ip.is_private
+                or ip.is_link_local
+                or (ip.version == 4 and (ip in _CGNAT_NETWORK or ip in _EASYTIER_NETWORK))
+            )
+            if not allow_self_signed and ip.version == 4:
+                try:
+                    import zerotier_manager
+                    allow_self_signed = bool(zerotier_manager.is_zerotier_ip(host))
+                except Exception:
+                    pass
+        except ValueError:
+            allow_self_signed = False
+
+    ctx = ssl.create_default_context()
+    if allow_self_signed:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
 def check_server_ping(url, timeout=1.5):
     """
     Hybrid Server Ping & Reachability Prober:
@@ -1102,17 +1158,13 @@ def check_server_ping(url, timeout=1.5):
             return False, 0
 
         # Lapis 2: HTTP(S) Application Check
-        ctx = ssl.create_default_context()
-        if is_private_or_local_host(host):
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-
         schemes_to_try = [parsed.scheme.lower()]
         if is_domain and parsed.scheme.lower() == "http":
             schemes_to_try.append("https")
 
         for scheme in schemes_to_try:
             target_test_url = urllib.parse.urlunparse(parsed._replace(scheme=scheme))
+            ctx = build_ssl_context_for_url(target_test_url)
             t_req = time.time()
             try:
                 req = urllib.request.Request(
@@ -1645,9 +1697,7 @@ def check_syncthing_ping(target_url, timeout=1.2):
     try:
         url_health = target_url.rstrip("/") + "/rest/noauth/health"
         req = urllib.request.Request(url_health, headers={"User-Agent": "MyServer-Desktop-App/3.6.7"})
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
+        ctx = build_ssl_context_for_url(url_health)
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                 lat_ms = max(1, int((time.time() - t0) * 1000))
@@ -1689,7 +1739,7 @@ def get_effective_backup_app_target(server, cfg=None, current_loaded_url=None, c
 
     srv_id = server.get("id", "srv_default")
     b_app = server.get("backup_app", {})
-    api_key = b_app.get("api_key", "").strip()
+    api_key = decrypt_credential(b_app.get("api_key", "")).strip()
     route_mode = str(b_app.get("route_mode", "auto")).strip().lower()
     lan_mode = str(b_app.get("lan_mode", "inherit")).strip().lower()
     lan_ip = str(b_app.get("lan_ip") or b_app.get("ip") or "").strip()

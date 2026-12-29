@@ -27,6 +27,27 @@ import urllib.parse
 import urllib.request
 
 
+def _build_ssl_context_for_url(url):
+    try:
+        import config_manager
+        return config_manager.build_ssl_context_for_url(url)
+    except Exception:
+        pass
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+        if (parsed.scheme or "").lower() != "https":
+            return None
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if host and not is_domain_or_wan_host(host):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            return ctx
+    except Exception:
+        pass
+    return ssl.create_default_context()
+
+
 DEFAULT_USER_AGENT = "MyServer-Desktop-App/3.10.13"
 
 
@@ -240,36 +261,45 @@ class ZimaMetricsClient:
         self._partitions_map_lock = threading.RLock()
         self._storage_bg_thread = None
         self._storage_bg_running = False
+        self._storage_bg_lock = threading.Lock()
         self._last_bg_storage_fetch = 0
         self._failed_dev_paths = set()
         self._last_storage_warn_ts = 0.0
 
         self.refresh_token = None
 
-        # Adaptive SSL Context: Strict untuk domain FQDN publik, Unverified untuk IP privat lokal
-        def _check_priv(h_str):
-            if not h_str: return True
-            h = h_str.strip().lower()
-            if h in ("localhost", "127.0.0.1", "::1") or h.endswith(".local") or h.endswith(".lan"): return True
-            try:
-                ip = ipaddress.ip_address(h)
-                if ip.is_private or ip.is_loopback:
-                    return True
-                import zerotier_manager
-                return zerotier_manager.is_zerotier_ip(h)
-            except (ValueError, Exception):
-                return False
-
-        if _check_priv(self.host):
-            self.ssl_context = ssl._create_unverified_context()
-        else:
-            self.ssl_context = ssl.create_default_context()
-
+        # Adaptive SSL Context per-URL: Strict untuk domain FQDN publik, Unverified untuk IP privat lokal
+        self.ssl_context = _build_ssl_context_for_url(self.base_url) or ssl.create_default_context()
         self.cookie_jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(
             urllib.request.HTTPSHandler(context=self.ssl_context),
             urllib.request.HTTPCookieProcessor(self.cookie_jar),
         )
+        self._openers_lock = threading.Lock()
+        self._openers_by_origin = {}
+        try:
+            init_p = urllib.parse.urlparse(self.base_url)
+            self._openers_by_origin[(init_p.scheme.lower(), (init_p.hostname or "").lower())] = self.opener
+        except Exception:
+            pass
+
+    def _get_opener_for_url(self, url):
+        try:
+            parsed = urllib.parse.urlparse(str(url or "").strip())
+            key = ((parsed.scheme or "").lower(), (parsed.hostname or "").lower())
+        except Exception:
+            return self.opener
+        with self._openers_lock:
+            existing = self._openers_by_origin.get(key)
+            if existing is not None:
+                return existing
+            ctx = _build_ssl_context_for_url(url) or ssl.create_default_context()
+            new_opener = urllib.request.build_opener(
+                urllib.request.HTTPSHandler(context=ctx),
+                urllib.request.HTTPCookieProcessor(self.cookie_jar),
+            )
+            self._openers_by_origin[key] = new_opener
+            return new_opener
 
     @property
     def connection_candidates(self):
@@ -324,7 +354,7 @@ class ZimaMetricsClient:
                         probe_u,
                         headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MyServer/3.10.19"}
                     )
-                    with urllib.request.urlopen(req, timeout=max(float(timeout), 2.5)) as resp:
+                    with urllib.request.urlopen(req, timeout=max(float(timeout), 2.5), context=_build_ssl_context_for_url(probe_u)) as resp:
                         return resp.status in (200, 204, 301, 302, 307, 308)
                 except urllib.error.HTTPError as he:
                     # Kode 520-530 adalah error CDN (tunnel origin mati / error 1033)
@@ -351,7 +381,7 @@ class ZimaMetricsClient:
                     probe_u,
                     headers={"User-Agent": "MyServer-Identity-Probe/3.10.21"}
                 )
-                ctx = ssl._create_unverified_context()
+                ctx = _build_ssl_context_for_url(probe_u)
                 with urllib.request.urlopen(req, timeout=max(float(timeout), 1.5), context=ctx) as resp:
                     body = resp.read(1500).decode("utf-8", errors="ignore").lower()
                     h_str = str(resp.headers).lower()
@@ -411,7 +441,7 @@ class ZimaMetricsClient:
         )
 
         try:
-            with self.opener.open(req, timeout=timeout) as resp:
+            with self._get_opener_for_url(url).open(req, timeout=timeout) as resp:
                 if resp.status in (200, 201):
                     res_body = resp.read().decode("utf-8")
                     try:
@@ -475,7 +505,7 @@ class ZimaMetricsClient:
                 # Timeout adaptif dinamis (10.0s Domain/WAN, 5.0s LAN fisik)
                 cand_h = urllib.parse.urlparse(cand_url).hostname or ""
                 login_timeout = 10.0 if is_domain_or_wan_host(cand_h) else 5.0
-                with self.opener.open(req, timeout=login_timeout) as resp:
+                with self._get_opener_for_url(url).open(req, timeout=login_timeout) as resp:
                     if resp.status in (200, 201):
                         res_body = resp.read().decode("utf-8")
                         try:
@@ -513,6 +543,8 @@ class ZimaMetricsClient:
                             if self.token:
                                 # Update base_url ke route kandidat yang berhasil
                                 self.base_url = cand_url
+                                self.ssl_context = _build_ssl_context_for_url(cand_url) or ssl.create_default_context()
+                                self.opener = self._get_opener_for_url(cand_url)
                                 try:
                                     p = urllib.parse.urlparse(cand_url)
                                     if p.hostname:
@@ -580,7 +612,7 @@ class ZimaMetricsClient:
                 },
                 method="POST",
             )
-            with self.opener.open(req, timeout=8.0) as resp:
+            with self._get_opener_for_url(url).open(req, timeout=8.0) as resp:
                 if resp.status in (200, 201):
                     res_body = resp.read().decode("utf-8")
                     data = json.loads(res_body).get("data", {})
@@ -829,27 +861,30 @@ class ZimaMetricsClient:
 
     def _start_bg_storage_fetch(self):
         """Menjalankan pembacaan storage ZimaOS di latar belakang jika diperlukan."""
-        if self._storage_bg_running:
-            return
-
         now = time.time()
-        # Jika baru saja fetch dalam 30 detik terakhir, lewati
-        if now - self._last_bg_storage_fetch < 30.0:
-            return
+        with self._storage_bg_lock:
+            if self._storage_bg_running:
+                return
+            if now - self._last_bg_storage_fetch < 30.0:
+                return
+            self._storage_bg_running = True
+            self._last_bg_storage_fetch = now
 
         def _bg_worker():
-            self._storage_bg_running = True
-            self._last_bg_storage_fetch = time.time()
             try:
                 self._fetch_storage_partitions_fast()
             except Exception:
                 pass
             finally:
-                self._storage_bg_running = False
+                with self._storage_bg_lock:
+                    self._storage_bg_running = False
 
-        self._last_bg_storage_fetch = now
-        self._storage_bg_thread = threading.Thread(target=_bg_worker, daemon=True)
-        self._storage_bg_thread.start()
+        try:
+            self._storage_bg_thread = threading.Thread(target=_bg_worker, daemon=True)
+            self._storage_bg_thread.start()
+        except Exception:
+            with self._storage_bg_lock:
+                self._storage_bg_running = False
 
     def _extract_disk_item(self, item, target_map):
         """Ekstraksi item partisi/disk dari respon API storage ZimaOS."""
@@ -1027,10 +1062,13 @@ class ZimaMetricsClient:
         self._last_identities_refresh = now
         return identities
 
-    def get_user_authorized_shares(self):
-        """Mengambil daftar share & path yang diizinkan untuk pengguna aktif via API Samba ZimaOS."""
+    def get_user_authorized_shares(self, username=None):
+        """Mengambil daftar share & path yang diizinkan untuk pengguna aktif (atau `username` tertentu) via API Samba ZimaOS."""
         allowed = set()
-        if self.is_admin:
+        self_uname = str(self.username or "").lower().strip()
+        target_uname = str(username).lower().strip() if username is not None else self_uname
+        is_self_lookup = (username is None) or (target_uname == self_uname)
+        if self.is_admin and is_self_lookup:
             return allowed
 
         smb_res = self._make_request("/v2/users/samba/user", timeout=3.5)
@@ -1044,8 +1082,8 @@ class ZimaMetricsClient:
                     continue
                 u_name = str(u.get("username", "")).lower().strip()
                 u_id = u.get("user_id")
-                if (self.username and u_name == str(self.username).lower().strip()) or (
-                    self.user_id and str(u_id) == str(self.user_id)
+                if (target_uname and u_name == target_uname) or (
+                    is_self_lookup and self.user_id and str(u_id) == str(self.user_id)
                 ):
                     target_user = u
                     break
@@ -2092,13 +2130,15 @@ class ZimaMetricsClient:
         return None
 
     def is_user_authorized_for_path(self, username, server_path):
-        """Memeriksa apakah pengguna memiliki hak akses ke server_path berdasarkan izin Samba ZimaOS."""
-        if not username or not server_path:
+        """Memeriksa apakah `username` memiliki hak akses ke server_path berdasarkan izin Samba ZimaOS."""
+        clean_user = str(username or "").strip().lower()
+        if not clean_user or not server_path:
             return False
-        if self.is_admin:
+        is_self = clean_user == str(self.username or "").strip().lower()
+        if self.is_admin and is_self:
             return True
         try:
-            allowed = self.get_user_authorized_shares()
+            allowed = self.get_user_authorized_shares(username=clean_user)
             norm_path = server_path.replace("\\", "/").rstrip("/").lower()
             clean = norm_path.replace("/media/", "").replace("/data/", "").strip("/")
             return (norm_path in allowed or clean in allowed or self._canonical_vol_key(clean) in allowed)

@@ -87,6 +87,12 @@ _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 def _build_ssl_context(url: str):
     """Allow self-signed TLS only on private/LAN/local HTTPS hosts; enforce strict TLS on public WAN."""
     try:
+        import config_manager
+        if hasattr(config_manager, "build_ssl_context_for_url"):
+            return config_manager.build_ssl_context_for_url(url)
+    except Exception:
+        pass
+    try:
         parsed = urllib.parse.urlparse(str(url or "").strip())
         if parsed.scheme.lower() != "https":
             return None
@@ -540,7 +546,7 @@ def push_image_file_to_backend(get_connection_fn, file_path: str):
         return False, "Only image files (PNG, JPG, WEBP, GIF, BMP) can be sent to Mobile."
     size = os.path.getsize(clean_path)
     if size <= 0 or size > _MAX_IMAGE_BYTES:
-        return False, "Image file is empty or exceeds 15 MB limit."
+        return False, "Image file is empty or exceeds 25 MB limit."
     conn = get_connection_fn() or {}
     backend_url = str(conn.get("backend_url") or "").strip().rstrip("/")
     token = str(conn.get("token") or "").strip()
@@ -550,7 +556,7 @@ def push_image_file_to_backend(get_connection_fn, file_path: str):
         with open(clean_path, "rb") as f:
             raw = f.read(_MAX_IMAGE_BYTES + 1)
         if not raw or len(raw) > _MAX_IMAGE_BYTES:
-            return False, "Image exceeds 15 MB limit."
+            return False, "Image exceeds 25 MB limit."
         fname = os.path.basename(clean_path)
         ok = _push_image_to_backend(backend_url, token, raw, filename=fname, mime_type=mime, device_id=_get_device_id(conn))
         return (True, fname) if ok else (False, "Failed to upload image to MyServer Backend.")
@@ -583,34 +589,40 @@ def _handle_clipboard_event(backend_url: str, token: str, item: dict, conn: dict
         cfg_conn = conn or {}
         kind = item.get("kind")
         remote_hash = str(item.get("content_hash") or "").strip()
-        if kind == "text":
-            if not cfg_conn.get("receive_text", True):
-                return
-            if remote_hash and remote_hash == _LAST_SENT_TEXT_HASH:
-                return
-            text = str(item.get("text") or "")
-            if text and not text.startswith("content://"):
+        last_sent_text_hash = _LAST_SENT_TEXT_HASH
+        last_sent_image_hash = _LAST_SENT_IMAGE_HASH
+
+    # Lakukan operasi clipboard / PowerShell / download 25 MB DI LUAR _EVENT_LOCK
+    if kind == "text":
+        if not cfg_conn.get("receive_text", True):
+            return
+        if remote_hash and remote_hash == last_sent_text_hash:
+            return
+        text = str(item.get("text") or "")
+        if text and not text.startswith("content://"):
+            with _EVENT_LOCK:
                 _LAST_WRITTEN_TEXT = text
                 _LAST_WRITTEN_TEXT_HASH = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 _LAST_REMOTE_WRITE_TS = time.monotonic()
-                _set_windows_clipboard_text(text)
-        elif kind == "image":
-            if not cfg_conn.get("receive_image", True):
-                return
-            if remote_hash and remote_hash == _LAST_SENT_IMAGE_HASH:
-                return
-            img_url = str(item.get("image_url") or "")
-            if img_url:
-                full_url = f"{backend_url.rstrip('/')}{img_url}"
-                req = urllib.request.Request(full_url, headers={"Authorization": f"Bearer {token}"})
-                try:
-                    with urllib.request.urlopen(req, timeout=15, context=_build_ssl_context(full_url)) as resp:
-                        raw = resp.read(_MAX_IMAGE_BYTES + 1)
-                    if raw and len(raw) <= _MAX_IMAGE_BYTES:
+            _set_windows_clipboard_text(text)
+    elif kind == "image":
+        if not cfg_conn.get("receive_image", True):
+            return
+        if remote_hash and remote_hash == last_sent_image_hash:
+            return
+        img_url = str(item.get("image_url") or "")
+        if img_url:
+            full_url = f"{backend_url.rstrip('/')}{img_url}"
+            req = urllib.request.Request(full_url, headers={"Authorization": f"Bearer {token}"})
+            try:
+                with urllib.request.urlopen(req, timeout=15, context=_build_ssl_context(full_url)) as resp:
+                    raw = resp.read(_MAX_IMAGE_BYTES + 1)
+                if raw and len(raw) <= _MAX_IMAGE_BYTES:
+                    with _EVENT_LOCK:
                         _LAST_REMOTE_WRITE_TS = time.monotonic()
-                        _set_windows_clipboard_image(raw)
-                except Exception:
-                    pass
+                    _set_windows_clipboard_image(raw)
+            except Exception:
+                pass
 
 
 def _extract_event_user(payload) -> str:

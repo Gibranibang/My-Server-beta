@@ -341,12 +341,9 @@ class EasyTierManager:
                         0  # SW_HIDE
                     )
                     if ret <= 32:
-                        logger.warning("ShellExecuteW RunAs dikembalikan kode <= 32 (%d). Mencoba fallback powershell...", ret)
-                        ps_cmd = f"Start-Process -FilePath '{core_exe}' -ArgumentList '{args_str}' -WorkingDirectory '{working_dir}' -Verb RunAs -WindowStyle Hidden"
-                        subprocess.run(
-                            ["powershell", "-NoProfile", "-Command", ps_cmd],
-                            capture_output=True,
-                            timeout=5
+                        logger.warning(
+                            "ShellExecuteW RunAs dibatalkan atau ditolak (kode=%d). Tidak memicu prompt UAC kedua.",
+                            ret,
                         )
 
                 self._start_time = time.time()
@@ -395,12 +392,12 @@ class EasyTierManager:
                 logger.error("Gagal meluncurkan EasyTier Core: %s", e)
                 return False, str(e)
 
-    def stop(self):
+    def stop(self, allow_uac=True):
         """Menghentikan daemon EasyTier dan membersihkan virtual interface."""
         with self._lock:
-            return self._stop_internal()
+            return self._stop_internal(allow_uac=allow_uac)
 
-    def _stop_internal(self):
+    def _stop_internal(self, allow_uac=True):
         if self._proc is not None:
             pid = self._proc.pid
             logger.info("Menghentikan EasyTier daemon child (PID: %d)...", pid)
@@ -426,10 +423,10 @@ class EasyTierManager:
         self._local_host_ips_cache = None
         self._local_host_ips_ts = 0.0
         self._peer_reach_cache = {}
-        self._kill_orphaned_daemon()
+        self._kill_orphaned_daemon(allow_uac=allow_uac)
         return True, "EasyTier daemon berhasil dihentikan."
 
-    def _kill_orphaned_daemon(self):
+    def _kill_orphaned_daemon(self, allow_uac=True):
         """Membunuh proses easytier-core.exe dari sesi sebelumnya jika ada."""
         if os.name == "nt":
             try:
@@ -441,7 +438,7 @@ class EasyTierManager:
                 )
             except Exception:
                 pass
-            if self._is_process_running("easytier-core"):
+            if allow_uac and self._is_process_running("easytier-core"):
                 try:
                     ctypes.windll.shell32.ShellExecuteW(None, "runas", "cmd.exe", "/c taskkill /F /IM easytier-core.exe", "", 0)
                 except Exception:
@@ -589,8 +586,9 @@ class EasyTierManager:
         """Membaca daftar IP adaptor lokal dengan TTL 30s (tanpa query DNS hostname berulang)."""
         host_fn_mocked = getattr(socket.gethostbyname_ex, "__module__", "socket") != "socket"
         now_m = time.monotonic()
-        if not host_fn_mocked and self._local_host_ips_cache is not None and (now_m - self._local_host_ips_ts) < 30.0:
-            return set(self._local_host_ips_cache)
+        with self._lock:
+            if not host_fn_mocked and self._local_host_ips_cache is not None and (now_m - self._local_host_ips_ts) < 30.0:
+                return set(self._local_host_ips_cache)
         ips = set()
         try:
             h_name = socket.gethostname()
@@ -599,8 +597,9 @@ class EasyTierManager:
         except Exception:
             pass
         if not host_fn_mocked:
-            self._local_host_ips_cache = set(ips)
-            self._local_host_ips_ts = now_m
+            with self._lock:
+                self._local_host_ips_cache = set(ips)
+                self._local_host_ips_ts = now_m
         return ips
 
     def get_peer_ip(self, target_ip=None, target_hostname=None):
@@ -664,8 +663,48 @@ class EasyTierManager:
                         return clean
         return None
 
-    def is_peer_reachable(self, target_ip=None, timeout=0.3):
-        """Memeriksa apakah peer server EasyTier benar-benar merespons web server (port 80)."""
+    def _resolve_probe_ports(self, target_ip, port=None):
+        """Menentukan port TCP uji keterjangkauan secara dinamis dari parameter atau konfigurasi aktif."""
+        if port is not None:
+            try:
+                p = int(port)
+                if 1 <= p <= 65535:
+                    return [p]
+            except (TypeError, ValueError):
+                pass
+        ports = []
+        try:
+            import urllib.parse as _up
+            import config_manager as _cm
+            cfg = _cm.load_or_create_config()
+            srv = _cm.get_active_server(cfg) if isinstance(cfg, dict) else None
+            if isinstance(srv, dict):
+                conns = srv.get("connections") or []
+                for c in conns:
+                    if not isinstance(c, dict):
+                        continue
+                    u = str(c.get("url") or "").strip()
+                    if not u:
+                        continue
+                    pu = _up.urlparse(u if "://" in u else f"http://{u}")
+                    if pu.hostname == target_ip:
+                        cp = pu.port or (443 if (pu.scheme or "").lower() == "https" else 80)
+                        if cp not in ports:
+                            ports.append(int(cp))
+                b_port = srv.get("backend_port")
+                if b_port:
+                    bp = int(b_port)
+                    if 1 <= bp <= 65535 and bp not in ports:
+                        ports.append(bp)
+        except Exception:
+            pass
+        for fb in (80, 8080, 443):
+            if fb not in ports:
+                ports.append(fb)
+        return ports
+
+    def is_peer_reachable(self, target_ip=None, timeout=0.3, port=None):
+        """Memeriksa apakah peer server EasyTier benar-benar merespons secara TCP (port dinamis)."""
         if not self.is_running():
             return False
         peer_ip = target_ip or self.get_peer_ip()
@@ -678,22 +717,27 @@ class EasyTierManager:
         if peer_ip == local_ip or peer_ip.startswith("127."):
             return False
 
+        probe_ports = self._resolve_probe_ports(peer_ip, port=port)
+        cache_key = (peer_ip, tuple(probe_ports))
         conn_mocked = getattr(socket.create_connection, "__module__", "socket") != "socket"
         now_m = time.monotonic()
         if not conn_mocked:
-            cached = self._peer_reach_cache.get(peer_ip)
-            if cached is not None and (now_m - cached[1]) < 2.5:
-                return bool(cached[0])
+            with self._lock:
+                cached = self._peer_reach_cache.get(cache_key)
+                if cached is not None and (now_m - cached[1]) < 2.5:
+                    return bool(cached[0])
 
-        # Uji koneksi TCP nyata ke port HTTP (80)
         ok_reach = False
-        try:
-            with socket.create_connection((peer_ip, 80), timeout=timeout):
-                ok_reach = True
-        except Exception:
-            ok_reach = False
+        for p_num in probe_ports:
+            try:
+                with socket.create_connection((peer_ip, p_num), timeout=timeout):
+                    ok_reach = True
+                    break
+            except Exception:
+                continue
         if not conn_mocked:
-            self._peer_reach_cache[peer_ip] = (ok_reach, now_m)
+            with self._lock:
+                self._peer_reach_cache[cache_key] = (ok_reach, now_m)
         return ok_reach
 
     def _extract_peer_ip_from_entries(self, entries, local_ip=""):
@@ -847,22 +891,23 @@ class EasyTierManager:
         Mencatat keberhasilan/kegagalan P2P. Setelah 3 kegagalan beruntun pada NAT simetris ketat,
         memicu mode fallback --disable-p2p (relay stabil).
         """
-        if reachable:
-            self._p2p_failure_streak = 0
-            return False
-        self._p2p_failure_streak += 1
-        if self._p2p_failure_streak >= 3 and not self._disable_p2p:
-            logger.warning("[EasyTier] Kegagalan P2P beruntun (%d kali); mengaktifkan fallback --disable-p2p...", self._p2p_failure_streak)
-            if self._last_start_kwargs and self.is_running():
-                kw = dict(self._last_start_kwargs)
-                kw["disable_p2p"] = True
-                ok, _ = self.start(**kw)
-                if ok:
+        with self._lock:
+            if reachable:
+                self._p2p_failure_streak = 0
+                return False
+            self._p2p_failure_streak += 1
+            if self._p2p_failure_streak >= 3 and not self._disable_p2p:
+                logger.warning("[EasyTier] Kegagalan P2P beruntun (%d kali); mengaktifkan fallback --disable-p2p...", self._p2p_failure_streak)
+                if self._last_start_kwargs and self.is_running():
+                    kw = dict(self._last_start_kwargs)
+                    kw["disable_p2p"] = True
+                    ok, _ = self.start(**kw)
+                    if ok:
+                        self._disable_p2p = True
+                else:
                     self._disable_p2p = True
-            else:
-                self._disable_p2p = True
-            return True
-        return False
+                return True
+            return False
 
     def start_easytier(self, network_name=None, network_secret=None, ipv4=None, peers=None, use_no_tun=False, external_node=None, rpc_port=DEFAULT_RPC_PORT, remote_id=None, lazy_p2p=False, disable_p2p=False):
         """Alias untuk start() dengan parameter fleksibel."""
@@ -879,9 +924,9 @@ class EasyTierManager:
             disable_p2p=disable_p2p,
         )
 
-    def stop_easytier(self):
+    def stop_easytier(self, allow_uac=True):
         """Alias untuk stop() demi kompatibilitas penuh."""
-        return self.stop()
+        return self.stop(allow_uac=allow_uac)
 
     def get_full_status(self, force_refresh=False):
         """Alias untuk get_summary() demi kompatibilitas penuh."""
@@ -898,7 +943,7 @@ def get_easytier_manager():
     with _easytier_instance_lock:
         if _easytier_instance is None:
             _easytier_instance = EasyTierManager()
-            atexit.register(_easytier_instance.stop)
+            atexit.register(lambda: _easytier_instance.stop(allow_uac=False))
         return _easytier_instance
 
 

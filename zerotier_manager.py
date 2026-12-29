@@ -199,16 +199,25 @@ class ZeroTierClient:
 
         # Jika server_virtual_ip diberikan, cocokkan dari assigned route
         if server_virtual_ip:
-            # Periksa network status
-            nets = self.get_joined_networks()
-            for net in nets:
-                routes = net.get("routes", [])
-                for r in routes:
-                    if r.get("target") and server_virtual_ip in r.get("target", ""):
-                        # Ditemukan route, cari peer role LEAF
-                        for p in peers:
-                            if p.get("role") == "LEAF" and len(p.get("paths", [])) > 0:
-                                return True, p.get("latency", 0), p.get("paths", [])
+            try:
+                vip_obj = ipaddress.ip_address(str(server_virtual_ip).strip())
+            except ValueError:
+                vip_obj = None
+            if vip_obj is not None:
+                nets = self.get_joined_networks()
+                for net in nets:
+                    routes = net.get("routes", [])
+                    for r in routes:
+                        target = str(r.get("target") or "").strip()
+                        if not target:
+                            continue
+                        try:
+                            if vip_obj in ipaddress.ip_network(target, strict=False):
+                                for p in peers:
+                                    if p.get("role") == "LEAF" and len(p.get("paths", [])) > 0:
+                                        return True, p.get("latency", 0), p.get("paths", [])
+                        except ValueError:
+                            continue
 
         return False, -1, []
 
@@ -399,13 +408,22 @@ def install_zerotier_silently(msi_url="https://download.zerotier.com/dist/ZeroTi
         status_callback("Memasang layanan ZeroTier One secara senyap (Konfirmasi UAC)...")
 
     # Jalankan msiexec secara senyap dengan hak administrator via PowerShell Start-Process -Verb RunAs
-    ps_cmd = f"Start-Process -FilePath 'msiexec.exe' -ArgumentList '/i \"{target_msi}\" /qn /norestart' -Verb RunAs -Wait"
+    if not target_msi or any(ch in target_msi for ch in ('"', "\r", "\n", "\x00")):
+        return False, "Jalur installer ZeroTier tidak valid."
+    env = os.environ.copy()
+    env["MYSERVER_ZT_MSI"] = target_msi
+    ps_cmd = (
+        "$msiPath = $env:MYSERVER_ZT_MSI; "
+        "if (-not $msiPath) { exit 2 }; "
+        "Start-Process -FilePath 'msiexec.exe' -ArgumentList ('/i \"' + $msiPath + '\" /qn /norestart') -Verb RunAs -Wait"
+    )
     creationflags = 0x08000000 if sys.platform == "win32" else 0
     try:
         res = subprocess.run(
             ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
             capture_output=True,
             text=True,
+            env=env,
             creationflags=creationflags,
             timeout=120.0
         )
@@ -421,6 +439,9 @@ def install_zerotier_silently(msi_url="https://download.zerotier.com/dist/ZeroTi
     client = ZeroTierClient()
     for _ in range(20):
         time.sleep(1.0)
+        fresh_tok = get_zerotier_auth_token()
+        if fresh_tok:
+            client.token = fresh_tok
         running, _ = client.is_service_running()
         if running:
             if cleanup_temp_msi:

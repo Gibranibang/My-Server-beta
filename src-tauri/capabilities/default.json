@@ -1,14 +1,43 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "enables the default permissions",
+  "description": "Default capability for Companion main, share, and transfer windows",
   "windows": [
     "main",
     "share-window",
-    "transfer-window",
-    "backend-window"
+    "transfer-window"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-log-frontend",
+    "allow-minimize-window",
+    "allow-hide-window",
+    "allow-show-window",
+    "allow-exit-app",
+    "allow-start-drag",
+    "allow-position-above-taskbar",
+    "allow-set-wizard-mode",
+    "allow-open-app-window",
+    "allow-open-in-browser",
+    "allow-call-core-api",
+    "allow-open-share-window",
+    "allow-close-share-window",
+    "allow-get-share-window-target",
+    "allow-open-transfer-window",
+    "allow-close-transfer-window",
+    "allow-get-transfer-window-state",
+    "allow-open-backend-window",
+    "allow-hide-backend-window",
+    "allow-open-backend-window-with-intent",
+    "allow-get-backend-bootstrap",
+    "allow-sync-backend-profiles",
+    "allow-resolve-active-backend-route",
+    "allow-set-backend-route-preference",
+    "allow-update-backend-route-config",
+    "allow-set-explorer-hotkey-enabled",
+    "allow-get-desktop-scan-default-dir",
+    "allow-pick-desktop-folder",
+    "allow-save-desktop-base64-file",
+    "allow-open-desktop-folder"
   ]
 }

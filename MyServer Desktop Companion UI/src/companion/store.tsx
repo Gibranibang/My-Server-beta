@@ -467,9 +467,13 @@ export function CompanionStoreProvider({ children }: { children: ReactNode }) {
       } catch {}
     }
 
-    const milestoneInterval = setInterval(checkMilestonesAndRoutes, 4000)
+    const milestoneInterval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden === true) return
+      void checkMilestonesAndRoutes()
+    }, 4000)
     void api.getPendingSyncRequests().then(setSyncRequests)
     const appsInterval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden === true) return
       void refreshWebApps()
     }, 10000)
     const drivesInterval = setInterval(() => {
@@ -477,6 +481,15 @@ export function CompanionStoreProvider({ children }: { children: ReactNode }) {
       void api.listDrives().then(setDrives).catch(() => undefined)
     }, 15000)
     let effectDisposed = false
+    const onPollVisibilityChange = () => {
+      if (effectDisposed) return
+      if (typeof document !== "undefined" && document.hidden === false) {
+        void checkMilestonesAndRoutes()
+        void refreshWebApps()
+        void api.listDrives().then(setDrives).catch(() => undefined)
+      }
+    }
+    document.addEventListener("visibilitychange", onPollVisibilityChange)
     let coldStartTimer: ReturnType<typeof setTimeout> | null = null
     const syncDetailsAndMac = (details: any) => {
       if (effectDisposed) return
@@ -644,6 +657,7 @@ export function CompanionStoreProvider({ children }: { children: ReactNode }) {
       clearInterval(autoUpdateInterval)
       window.removeEventListener("online", onAutoUpdateOnline)
       document.removeEventListener("visibilitychange", onAutoUpdateVisibility)
+      document.removeEventListener("visibilitychange", onPollVisibilityChange)
       window.removeEventListener("myserver:refresh", onStoreRefresh)
     }
   }, [api, refreshWebApps, telemetrySuspended])

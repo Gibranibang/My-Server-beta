@@ -149,7 +149,22 @@ class TestExplorerHookAndTauriTransferContract(unittest.TestCase):
             self.cap.get("windows"),
             ["main", "share-window", "transfer-window"],
         )
-        self.assertEqual(self.cap.get("permissions"), ["core:default"])
+        perms = self.cap.get("permissions", [])
+        self.assertIn("core:default", perms)
+        for required_perm in ("allow-call-core-api", "allow-exit-app", "allow-open-backend-window"):
+            self.assertIn(required_perm, perms)
+
+        backend_cap_path = os.path.join(REPO_ROOT, "src-tauri", "capabilities", "backend-window.json")
+        with open(backend_cap_path, "r", encoding="utf-8") as fh:
+            backend_cap = json.loads(fh.read())
+        self.assertEqual(backend_cap.get("windows"), ["backend-window"])
+        self.assertIs(backend_cap.get("local"), True)
+        backend_perms = backend_cap.get("permissions", [])
+        self.assertIn("core:default", backend_perms)
+        self.assertIn("deny-call-core-api", backend_perms)
+        self.assertIn("deny-exit-app", backend_perms)
+        self.assertNotIn("allow-call-core-api", backend_perms)
+        self.assertNotIn("allow-exit-app", backend_perms)
 
         deps_section = self.cargo_toml.split("[dependencies]", 1)[1]
         dep_names = sorted(
@@ -160,12 +175,17 @@ class TestExplorerHookAndTauriTransferContract(unittest.TestCase):
         self.assertEqual(
             dep_names,
             [
+                "axum",
                 "log",
+                "reqwest",
                 "serde",
                 "serde_json",
                 "tauri",
                 "tauri-plugin-log",
                 "tauri-plugin-single-instance",
+                "tokio",
+                "tower-http",
+                "url",
             ],
         )
 
@@ -196,7 +216,7 @@ class TestPhase13RegistryAndTabReaderContract(unittest.TestCase):
         import myserver_core_service as core
 
         targets = {row[0]: row for row in core._EXPLORER_CTX_SHELL_TARGETS}
-        self.assertEqual(len(targets), 9)
+        self.assertEqual(len(targets), 10)
         bg_key = r"Software\Classes\Directory\Background\shell\MyServerHttpPaste"
         self.assertIn(bg_key, targets)
         self.assertEqual(targets[bg_key], (bg_key, "Paste via MyServer", "--explorer-paste", "%V"))

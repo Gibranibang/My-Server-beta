@@ -250,11 +250,11 @@ export default function BackupView({ go }: ViewProps) {
     if (!newPath.trim()) return
     setCreating(true)
     try {
-      const res = await api.createSyncthingTask({
-        path: newPath.trim(),
-        label: newLabel.trim() || newPath.trim().split("/").pop() || "Sync Folder",
+      const res = await api.createSyncTask({
+        folder_path: newPath.trim(),
+        task_label: newLabel.trim() || newPath.trim().split("/").pop() || "Sync Folder",
         server_path: newServerPath.trim(),
-        type: newMode,
+        sync_mode: newMode,
       })
       if (res?.success) {
         notify(isId ? "Folder sinkronisasi ditambahkan." : "Sync folder added.", "success")
@@ -312,7 +312,7 @@ export default function BackupView({ go }: ViewProps) {
   const handleRescanAll = async () => {
     setGlobalBusy(true)
     try {
-      await api.forceRescanAll()
+      await api.rescanTask()
       notify(isId ? "Memindai ulang semua folder." : "Rescanning all folders.", "info")
     } catch (err) {
       notify(errorText(err, settings?.language), "danger")
@@ -321,13 +321,39 @@ export default function BackupView({ go }: ViewProps) {
     }
   }
 
+  const pauseAllSync = async () => {
+    const folderIds = Array.from(
+      new Set(
+        [...(locNode?.folders || []), ...(srvNode?.folders || [])]
+          .map((f) => f.id)
+          .filter(Boolean),
+      ),
+    )
+    for (const folderId of folderIds) {
+      await api.setTaskPaused(folderId, true)
+    }
+  }
+
+  const resumeAllSync = async () => {
+    const folderIds = Array.from(
+      new Set(
+        [...(locNode?.folders || []), ...(srvNode?.folders || [])]
+          .map((f) => f.id)
+          .filter(Boolean),
+      ),
+    )
+    for (const folderId of folderIds) {
+      await api.setTaskPaused(folderId, false)
+    }
+  }
+
   const handlePauseAll = async (pause: boolean) => {
     setGlobalBusy(true)
     try {
       if (pause) {
-        await api.pauseAllSync()
+        await pauseAllSync()
       } else {
-        await api.resumeAllSync()
+        await resumeAllSync()
       }
       notify(
         pause
@@ -664,12 +690,12 @@ export default function BackupView({ go }: ViewProps) {
                     busy={rescanBusyId === folder.id}
                     onOpenFolder={
                       nodeTab === "local" && folder.path
-                        ? () => void api.openSyncFolder(folder.path || "").catch((e) => notify(errorText(e), "danger"))
+                        ? () => void api.openTaskFolder(folder.path || "").catch((e) => notify(errorText(e), "danger"))
                         : undefined
                     }
                     onRescan={() => {
                       setRescanBusyId(folder.id)
-                      void api.rescanSyncthingTask(folder.id)
+                      void api.rescanTask(folder.id)
                         .then(() => notify(isId ? "Memindai ulang folder." : "Rescanning folder.", "info"))
                         .catch((e) => notify(errorText(e, settings?.language), "danger"))
                         .finally(() => setRescanBusyId(null))
@@ -703,7 +729,7 @@ export default function BackupView({ go }: ViewProps) {
                         confirmLabel: isId ? "Hapus" : "Remove",
                         onConfirm: () => {
                           setConfirmState(null)
-                          void api.deleteSyncthingTask(folder.id, nodeTab)
+                          void api.deleteSyncTask(folder.id)
                             .then(() => {
                               notify(isId ? "Folder dihapus dari Syncthing." : "Folder removed from Syncthing.", "neutral")
                               return refreshStatus()

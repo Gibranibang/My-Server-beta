@@ -134,8 +134,11 @@ export default function SyncthingSettingsView({ go }: ViewProps) {
         }
       }
       if (keys) {
-        if (keys.local_api_key) setLocalApiKey(String(keys.local_api_key))
-        if (keys.server_api_key) setServerApiKey(String(keys.server_api_key))
+        const rawKeys = keys as typeof keys & { local_api_key?: string; server_api_key?: string }
+        const localKey = rawKeys?.local?.api_key ?? rawKeys?.local_api_key
+        const serverKey = rawKeys?.server?.api_key ?? rawKeys?.server_api_key
+        if (localKey) setLocalApiKey(String(localKey))
+        if (serverKey) setServerApiKey(String(serverKey))
       }
     } finally {
       setLoading(false)
@@ -515,7 +518,7 @@ export default function SyncthingSettingsView({ go }: ViewProps) {
                         setServerLanIp(e.target.value)
                         setServerLanMode(e.target.value.trim() ? "custom" : "inherit")
                       }}
-                      placeholder={extractHost(serverDetails?.activeHost || "") || "192.168.1.50"}
+                      placeholder={extractHost(serverDetails?.activeHost || "") || "nas.local"}
                       className="w-full rounded-control border border-line bg-surface-sunken px-2.5 py-1.5 font-mono text-micro text-ink focus-visible:outline-2 focus-visible:outline-brand"
                     />
                   </div>

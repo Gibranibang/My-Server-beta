@@ -10,6 +10,7 @@ import concurrent.futures
 import copy
 import http.client
 import json
+import math
 import os
 import posixpath
 import threading
@@ -22,6 +23,16 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import smb_mount_manager
+try:
+    import config_manager
+except Exception:
+    config_manager = None
+
+
+def _build_ssl_context(url: str):
+    if config_manager is not None and hasattr(config_manager, "build_ssl_context_for_url"):
+        return config_manager.build_ssl_context_for_url(url)
+    return None
 
 DEFAULT_MAX_WORKERS = 3
 DEFAULT_CHUNK_SIZE = 262144  # 256 KB
@@ -347,8 +358,15 @@ class HttpTransferManager:
             return self.backend_json_request_fn(method, url, req_headers, body_bytes, timeout)
 
         parsed = urllib.parse.urlsplit(url)
-        conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(parsed.hostname, parsed.port, timeout=timeout)
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                parsed.hostname,
+                parsed.port,
+                timeout=timeout,
+                context=_build_ssl_context(url),
+            )
+        else:
+            conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
         path_q = parsed.path or "/"
         if parsed.query:
             path_q = f"{path_q}?{parsed.query}"
@@ -600,7 +618,6 @@ class HttpTransferManager:
         with self._jobs_lock:
             part_paths = list(job.active_part_paths)
             job.active_part_paths.clear()
-            dest_root = job.local_dest_dir
         for p in part_paths:
             try:
                 if os.path.exists(p):
@@ -608,15 +625,6 @@ class HttpTransferManager:
                     removed += 1
             except OSError:
                 pass
-        if dest_root and os.path.isdir(dest_root):
-            for r_dir, _, files in os.walk(dest_root):
-                for fn in files:
-                    if ".myserver-part." in fn:
-                        try:
-                            os.remove(os.path.join(r_dir, fn))
-                            removed += 1
-                        except OSError:
-                            pass
         return removed
 
     def cancel_job(self, job_id: Optional[str] = None) -> Dict[str, Any]:
@@ -641,6 +649,7 @@ class HttpTransferManager:
             ]
             for jid in to_del:
                 self._jobs.pop(jid, None)
+                self._job_threads.pop(jid, None)
             if self._latest_job_id in to_del:
                 self._latest_job_id = next(reversed(self._jobs), "")
         return {"success": True, "cleared": len(to_del)}
@@ -756,7 +765,12 @@ class HttpTransferManager:
         item_state: Optional[Dict[str, Any]] = None,
     ) -> None:
         file_size = os.path.getsize(local_path)
-        total_chunks = max(1, (file_size + self.chunk_size - 1) // self.chunk_size)
+        max_chunk_cap = 16 * 1024 * 1024  # 16 MB cap agar file >2.44 GiB tetap <= 10000 chunk
+        needed_chunk = math.ceil(file_size / 9500) if file_size > 0 else self.chunk_size
+        eff_chunk_size = max(self.chunk_size, needed_chunk)
+        if eff_chunk_size > self.chunk_size:
+            eff_chunk_size = min(eff_chunk_size, max_chunk_cap)
+        total_chunks = max(1, (file_size + eff_chunk_size - 1) // eff_chunk_size)
         upload_id = uuid.uuid4().hex[:16]
 
         with open(local_path, "rb") as f:
@@ -764,7 +778,7 @@ class HttpTransferManager:
                 job.pause_gate.wait()
                 if job.cancel_event.is_set():
                     raise InterruptedError("CANCELLED")
-                chunk_bytes = f.read(self.chunk_size)
+                chunk_bytes = f.read(eff_chunk_size)
                 payload, ctype = _build_multipart_payload(
                     {
                         "upload_id": upload_id,
@@ -989,13 +1003,14 @@ class HttpTransferManager:
             job.active_part_paths.add(part_path)
 
         q = urllib.parse.urlencode({"path": srv_rel})
+        download_url = f"{base_url}/api/v1/storage/download?{q}"
         req = urllib.request.Request(
-            f"{base_url}/api/v1/storage/download?{q}",
+            download_url,
             method="GET",
             headers={"Authorization": f"Bearer {token}"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=30.0) as resp, open(part_path, "wb") as f_out:
+            with urllib.request.urlopen(req, timeout=30.0, context=_build_ssl_context(download_url)) as resp, open(part_path, "wb") as f_out:
                 if item_state is not None and int(item_state.get("bytes_total") or 0) <= 0:
                     try:
                         cl = int(resp.headers.get("Content-Length") or 0)

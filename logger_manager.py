@@ -156,21 +156,14 @@ def set_configured_log_dir(new_dir):
     if not clean_dir or not os.path.exists(clean_dir):
         return {"success": False, "error": f"Direktori '{clean_dir}' tidak ditemukan"}
 
-    data_dir = _get_writable_data_dir()
-    cfg_path = os.path.join(data_dir, "config.json")
     try:
-        os.makedirs(data_dir, exist_ok=True)
-        cfg = {}
-        if os.path.exists(cfg_path):
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-        cfg["log_directory"] = clean_dir
-        tmp_cfg = cfg_path + ".tmp"
-        with open(tmp_cfg, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2, ensure_ascii=False)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_cfg, cfg_path)
+        import config_manager
+        with config_manager._config_lock:
+            cfg = config_manager.load_or_create_config()
+            if not isinstance(cfg, dict):
+                cfg = {}
+            cfg["log_directory"] = clean_dir
+            config_manager.save_config(cfg)
     except Exception as e:
         return {"success": False, "error": f"Gagal menyimpan config: {e}"}
 
@@ -192,19 +185,13 @@ def set_configured_log_dir(new_dir):
 
 def reset_log_dir_to_default():
     """Mengembalikan folder penyimpanan log ke bawaan (<data_dir>/logs)."""
-    data_dir = _get_writable_data_dir()
-    cfg_path = os.path.join(data_dir, "config.json")
     try:
-        if os.path.exists(cfg_path):
-            with open(cfg_path, "r", encoding="utf-8") as f:
-                cfg = json.load(f)
-            cfg.pop("log_directory", None)
-            tmp_cfg = cfg_path + ".tmp"
-            with open(tmp_cfg, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2, ensure_ascii=False)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_cfg, cfg_path)
+        import config_manager
+        with config_manager._config_lock:
+            cfg = config_manager.load_or_create_config()
+            if isinstance(cfg, dict) and "log_directory" in cfg:
+                cfg.pop("log_directory", None)
+                config_manager.save_config(cfg)
     except Exception as e:
         return {"success": False, "error": f"Gagal menyimpan config: {e}"}
 

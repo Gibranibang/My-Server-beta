@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.6.4"
+APP_VERSION_NUMBER = "5.6.5"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -611,6 +611,86 @@ _state_lock = threading.Lock()
 
 
 _drives_cache_lock = threading.Lock()
+_active_metrics_client_lock = threading.Lock()
+_backend_url_cache_lock = threading.Lock()
+_cached_backend_info_lock = threading.Lock()
+_deleted_vms_tombstone_lock = threading.Lock()
+_recent_vm_mutations_lock = threading.Lock()
+_vm_daemon_state_lock = threading.Lock()
+_auto_clean_on_exit_lock = threading.Lock()
+_auto_clean_on_exit_done = False
+
+
+def _enc_api_secret(val):
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if config_manager is not None and hasattr(config_manager, "encrypt_credential"):
+        return config_manager.encrypt_credential(s)
+    return s
+
+
+def _dec_api_secret(val):
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if config_manager is not None and hasattr(config_manager, "decrypt_credential"):
+        return config_manager.decrypt_credential(s).strip()
+    return s
+
+
+def _save_config_with_encrypted_secrets(cfg):
+    """Persist config.json with DPAPI-encrypted API keys without mutating caller's plaintext dict."""
+    if not config_manager:
+        return False
+    if not isinstance(cfg, dict):
+        return config_manager.save_config(cfg)
+    save_cfg = dict(cfg)
+    if isinstance(cfg.get("local_syncthing"), dict):
+        loc_copy = dict(cfg["local_syncthing"])
+        if loc_copy.get("api_key"):
+            loc_copy["api_key"] = _enc_api_secret(loc_copy["api_key"])
+        save_cfg["local_syncthing"] = loc_copy
+    if isinstance(cfg.get("servers"), list):
+        srvs_copy = []
+        for s in cfg["servers"]:
+            if isinstance(s, dict) and isinstance(s.get("backup_app"), dict) and s["backup_app"].get("api_key"):
+                s_copy = dict(s)
+                ba_copy = dict(s["backup_app"])
+                ba_copy["api_key"] = _enc_api_secret(ba_copy["api_key"])
+                s_copy["backup_app"] = ba_copy
+                srvs_copy.append(s_copy)
+            else:
+                srvs_copy.append(s)
+        save_cfg["servers"] = srvs_copy
+    for list_key in ("vms", "instabox_vms"):
+        if isinstance(cfg.get(list_key), list):
+            new_list = []
+            for v in cfg[list_key]:
+                if isinstance(v, dict) and v.get("apiKey"):
+                    v_copy = dict(v)
+                    v_copy["apiKey"] = _enc_api_secret(v_copy["apiKey"])
+                    new_list.append(v_copy)
+                else:
+                    new_list.append(v)
+            save_cfg[list_key] = new_list
+    return config_manager.save_config(save_cfg)
+
+
+def _build_backend_ssl_context(url):
+    if config_manager is not None and hasattr(config_manager, "build_ssl_context_for_url"):
+        try:
+            return config_manager.build_ssl_context_for_url(url)
+        except Exception:
+            pass
+    return None
+
+
+def _urlopen_with_backend_tls(req, url, timeout):
+    ctx = _build_backend_ssl_context(url)
+    if ctx is not None:
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 
 
@@ -850,9 +930,10 @@ def _bump_metrics_switch_epoch(reset_client=False):
         _metrics_switch_epoch += 1
         epoch_val = _metrics_switch_epoch
     if reset_client:
-        _active_metrics_client = None
-        _active_metrics_client_key = None
-        _active_metrics_client_srv_id = None
+        with _active_metrics_client_lock:
+            _active_metrics_client = None
+            _active_metrics_client_key = None
+            _active_metrics_client_srv_id = None
     return epoch_val
 
 
@@ -4035,17 +4116,18 @@ def _record_recent_vm_mutation(vm_id, patch, ttl=12.0):
     if not vm_id or not isinstance(patch, dict):
         return
     now = time.time()
-    existing = _recent_vm_mutations.get(vm_id)
-    merged_patch = {}
-    if existing and now < existing.get("expires_at", 0) and isinstance(existing.get("patch"), dict):
-        merged_patch.update(existing["patch"])
-    for k, v in patch.items():
-        if v is not None:
-            merged_patch[k] = v
-    _recent_vm_mutations[vm_id] = {
-        "expires_at": now + ttl,
-        "patch": merged_patch,
-    }
+    with _recent_vm_mutations_lock:
+        existing = _recent_vm_mutations.get(vm_id)
+        merged_patch = {}
+        if existing and now < existing.get("expires_at", 0) and isinstance(existing.get("patch"), dict):
+            merged_patch.update(existing["patch"])
+        for k, v in patch.items():
+            if v is not None:
+                merged_patch[k] = v
+        _recent_vm_mutations[vm_id] = {
+            "expires_at": now + ttl,
+            "patch": merged_patch,
+        }
 
 
 def _apply_recent_vm_mutation(vm):
@@ -4055,13 +4137,14 @@ def _apply_recent_vm_mutation(vm):
     vid = vm.get("id")
     if not vid:
         return vm
-    entry = _recent_vm_mutations.get(vid)
-    if not entry:
-        return vm
-    if time.time() >= entry.get("expires_at", 0):
-        _recent_vm_mutations.pop(vid, None)
-        return vm
-    patch = entry.get("patch") or {}
+    with _recent_vm_mutations_lock:
+        entry = _recent_vm_mutations.get(vid)
+        if not entry:
+            return vm
+        if time.time() >= entry.get("expires_at", 0):
+            _recent_vm_mutations.pop(vid, None)
+            return vm
+        patch = dict(entry.get("patch") or {})
     for k, v in patch.items():
         if k in ("autoRestart", "autoOn") and isinstance(v, dict) and isinstance(vm.get(k), dict):
             vm[k] = {**vm[k], **v}
@@ -4407,7 +4490,11 @@ def _prepare_vm_payload_for_backend(vm):
     for camel_k, snake_k in alias_pairs:
         if camel_k in p:
             if p[camel_k] is not None or snake_k not in p:
-                p[snake_k] = p[camel_k]
+                p[snake_k] = _dec_api_secret(p[camel_k]) if camel_k == "apiKey" else p[camel_k]
+    if p.get("apiKey"):
+        p["apiKey"] = _dec_api_secret(p["apiKey"])
+    if p.get("api_key"):
+        p["api_key"] = _dec_api_secret(p["api_key"])
 
     # 2. Auto-Restart
     ar = p.get("autoRestart")
@@ -4503,7 +4590,9 @@ def _normalize_server_vm_entry(svm, srv):
     if "keep_alive_enabled" in svm and "keepAliveEnabled" not in svm:
         svm["keepAliveEnabled"] = bool(svm["keep_alive_enabled"])
     if "api_key" in svm and "apiKey" not in svm:
-        svm["apiKey"] = svm["api_key"]
+        svm["apiKey"] = _dec_api_secret(svm["api_key"])
+    elif svm.get("apiKey"):
+        svm["apiKey"] = _dec_api_secret(svm["apiKey"])
     if "machine_id" in svm and "machineId" not in svm:
         svm["machineId"] = svm["machine_id"]
     if "runtime_minutes" in svm and "runtimeMinutes" not in svm:
@@ -4557,7 +4646,9 @@ def _fetch_server_vms_from_backend(cfg, now_ts=None):
                 for svm in (data.get("vms", []) or []):
                     if not isinstance(svm, dict):
                         continue
-                    if _deleted_vms_tombstone.get(svm.get("id"), 0) > ts:
+                    with _deleted_vms_tombstone_lock:
+                        is_tombstoned = _deleted_vms_tombstone.get(svm.get("id"), 0) > ts
+                    if is_tombstoned:
                         continue
                     server_vms.append(_normalize_server_vm_entry(svm, srv))
         except Exception as be:
@@ -4597,7 +4688,8 @@ def _execute_vm_update_operation(body):
 
     if is_server_scope:
         if not backend_url:
-            _recent_vm_mutations.pop(vm_id, None)
+            with _recent_vm_mutations_lock:
+                _recent_vm_mutations.pop(vm_id, None)
             return 503, {
                 "status": "error",
                 "success": False,
@@ -4614,7 +4706,9 @@ def _execute_vm_update_operation(body):
                 timeout=6.0,
                 retries=1,
             )
-            if not ok and code == 404 and _deleted_vms_tombstone.get(vm_id, 0) <= time.time() and merged_vm.get("name"):
+            with _deleted_vms_tombstone_lock:
+                _not_tomb = _deleted_vms_tombstone.get(vm_id, 0) <= time.time()
+            if not ok and code == 404 and _not_tomb and merged_vm.get("name"):
                 upsert_payload = _prepare_vm_payload_for_backend(merged_vm)
                 ok, data, code = _backend_http_request(
                     f"{backend_url}/api/v1/vms",
@@ -4635,7 +4729,8 @@ def _execute_vm_update_operation(body):
             logger_manager.log_error(f"[/api/vms/update] Gagal update VM {vm_id} di server ZimaOS: {ue}")
 
         if not backend_updated:
-            _recent_vm_mutations.pop(vm_id, None)
+            with _recent_vm_mutations_lock:
+                _recent_vm_mutations.pop(vm_id, None)
             return 502, {
                 "status": "error",
                 "success": False,
@@ -4649,7 +4744,7 @@ def _execute_vm_update_operation(body):
     if target_vm and updates:
         for k, val in updates.items():
             target_vm[k] = val
-        config_manager.save_config(cfg)
+        _save_config_with_encrypted_secrets(cfg)
 
     if updates:
         _record_recent_vm_mutation(vm_id, updates, ttl=12.0)
@@ -4657,7 +4752,7 @@ def _execute_vm_update_operation(body):
     if not is_server_scope and ("keepAliveEnabled" in updates or "keep_alive_enabled" in updates):
         ka_now = bool(merged_vm.get("keepAliveEnabled") if "keepAliveEnabled" in merged_vm else merged_vm.get("keep_alive_enabled"))
         if ka_now != prev_keep_alive and merged_vm.get("provider", "instabox") == "instabox":
-            ka_key = str(merged_vm.get("apiKey") or "").strip()
+            ka_key = _dec_api_secret(merged_vm.get("apiKey"))
             ka_mid = str(merged_vm.get("machineId") or "").strip()
             ka_status = str(merged_vm.get("status") or "").lower()
             if ka_key and ka_mid:
@@ -4751,8 +4846,10 @@ def _execute_vm_migrate_operation(body):
             }
 
         # Clear any local delete tombstone and prior local-migration mutation ONLY after server create succeeds
-        _deleted_vms_tombstone.pop(vm_id, None)
-        _recent_vm_mutations.pop(vm_id, None)
+        with _deleted_vms_tombstone_lock:
+            _deleted_vms_tombstone.pop(vm_id, None)
+        with _recent_vm_mutations_lock:
+            _recent_vm_mutations.pop(vm_id, None)
         _record_recent_vm_mutation(
             vm_id,
             {"scope": "server", "serverId": srv.get("id"), "serverName": srv.get("name")},
@@ -4778,7 +4875,7 @@ def _execute_vm_migrate_operation(body):
         if not replaced:
             updated_list.append(target_vm)
         cfg["vms"] = updated_list
-        config_manager.save_config(cfg)
+        _save_config_with_encrypted_secrets(cfg)
         return 200, {"status": "ok", "success": True, "vm": target_vm}
 
     # target_scope == "local"
@@ -4797,8 +4894,10 @@ def _execute_vm_migrate_operation(body):
     target_vm.pop("serverId", None)
     target_vm.pop("serverName", None)
 
-    _deleted_vms_tombstone.pop(vm_id, None)
-    _recent_vm_mutations.pop(vm_id, None)
+    with _deleted_vms_tombstone_lock:
+        _deleted_vms_tombstone.pop(vm_id, None)
+    with _recent_vm_mutations_lock:
+        _recent_vm_mutations.pop(vm_id, None)
     _record_recent_vm_mutation(
         vm_id,
         {"scope": "local", "serverId": None, "serverName": None},
@@ -4817,14 +4916,15 @@ def _execute_vm_migrate_operation(body):
     if not replaced:
         updated_list.append(target_vm)
     cfg["vms"] = updated_list
-    config_manager.save_config(cfg)
+    _save_config_with_encrypted_secrets(cfg)
 
     target_srv_id = (existing_local or {}).get("serverId") or (vm_data or {}).get("serverId")
     del_backend_url = _get_active_server_backend_url(cfg, target_server_id=target_srv_id) or _get_active_server_backend_url(cfg)
     if not del_backend_url:
         cfg["vms"] = local_vms
-        config_manager.save_config(cfg)
-        _recent_vm_mutations.pop(vm_id, None)
+        _save_config_with_encrypted_secrets(cfg)
+        with _recent_vm_mutations_lock:
+            _recent_vm_mutations.pop(vm_id, None)
         return 503, {
             "status": "error",
             "success": False,
@@ -4845,8 +4945,9 @@ def _execute_vm_migrate_operation(body):
 
     if not ok and code != 404:
         cfg["vms"] = local_vms
-        config_manager.save_config(cfg)
-        _recent_vm_mutations.pop(vm_id, None)
+        _save_config_with_encrypted_secrets(cfg)
+        with _recent_vm_mutations_lock:
+            _recent_vm_mutations.pop(vm_id, None)
         return 502, {
             "status": "error",
             "success": False,
@@ -5058,11 +5159,13 @@ def _get_live_backend_route_entry(srv_id, max_age=_BACKEND_LIVE_ROUTE_TTL_SEC):
 
 def _clear_backend_route_caches(srv_id=None):
     if srv_id:
-        _backend_url_cache.pop(srv_id, None)
+        with _backend_url_cache_lock:
+            _backend_url_cache.pop(srv_id, None)
         with _backend_live_route_lock:
             _backend_live_route_state.pop(srv_id, None)
     else:
-        _backend_url_cache.clear()
+        with _backend_url_cache_lock:
+            _backend_url_cache.clear()
         with _backend_live_route_lock:
             _backend_live_route_state.clear()
 
@@ -5243,7 +5346,8 @@ def _apply_reported_backend_route(server_id, active_route, active_base_url, late
             _backend_last_notified_route["server_id"] = srv_id
             _backend_last_notified_route["url"] = clean_url
 
-    _backend_url_cache[srv_id] = (clean_url, now + 35.0)
+    with _backend_url_cache_lock:
+        _backend_url_cache[srv_id] = (clean_url, now + 35.0)
     if should_notify:
         _clear_backend_http_pool()
         _notify_backend_realtime_workers()
@@ -5452,7 +5556,8 @@ def _get_active_server_backend_url(cfg, target_server_id=None):
             if pref == "auto" or live.get("active_route") == pref:
                 return str(live["active_base_url"])
 
-        cached = _backend_url_cache.get(srv_id)
+        with _backend_url_cache_lock:
+            cached = _backend_url_cache.get(srv_id)
         if cached and now < cached[1]:
             return cached[0]
 
@@ -5461,7 +5566,8 @@ def _get_active_server_backend_url(cfg, target_server_id=None):
             return None
 
         resolved_url = candidates[0]
-        _backend_url_cache[srv_id] = (resolved_url, now + 25.0)
+        with _backend_url_cache_lock:
+            _backend_url_cache[srv_id] = (resolved_url, now + 25.0)
         return resolved_url
     except Exception as e:
         logger_manager.log_debug(f"[_get_active_server_backend_url] Error: {e}")
@@ -5654,8 +5760,9 @@ def _backend_http_request(url, method="GET", json_body=None, headers=None, timeo
                     pass
 
         if conn is None:
+            ssl_ctx = _build_backend_ssl_context(url) if scheme == "https" else None
             conn = (
-                http.client.HTTPSConnection(host, port=port, timeout=timeout)
+                http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl_ctx)
                 if scheme == "https"
                 else http.client.HTTPConnection(host, port=port, timeout=timeout)
             )
@@ -5696,8 +5803,9 @@ def _backend_http_request(url, method="GET", json_body=None, headers=None, timeo
                 pass
             if reused:
                 # Reconnect once on stale keep-alive socket without consuming caller retry budget
+                ssl_ctx = _build_backend_ssl_context(url) if scheme == "https" else None
                 fresh_conn = (
-                    http.client.HTTPSConnection(host, port=port, timeout=timeout)
+                    http.client.HTTPSConnection(host, port=port, timeout=timeout, context=ssl_ctx)
                     if scheme == "https"
                     else http.client.HTTPConnection(host, port=port, timeout=timeout)
                 )
@@ -5705,8 +5813,21 @@ def _backend_http_request(url, method="GET", json_body=None, headers=None, timeo
                 resp = fresh_conn.getresponse()
                 raw = resp.read()
                 status_code = int(resp.status)
-                with _BACKEND_HTTP_POOL_LOCK:
-                    _BACKEND_HTTP_POOL[pool_key] = {"conn": fresh_conn, "ts": time.monotonic()}
+                conn_hdr = str(resp.getheader("Connection") or "").lower()
+                if "close" in conn_hdr:
+                    try:
+                        fresh_conn.close()
+                    except Exception:
+                        pass
+                else:
+                    with _BACKEND_HTTP_POOL_LOCK:
+                        old = _BACKEND_HTTP_POOL.get(pool_key)
+                        if old and old.get("conn") is not None and old.get("conn") is not fresh_conn:
+                            try:
+                                old["conn"].close()
+                            except Exception:
+                                pass
+                        _BACKEND_HTTP_POOL[pool_key] = {"conn": fresh_conn, "ts": time.monotonic()}
                 if 200 <= status_code < 400:
                     parsed_json = json.loads(raw.decode("utf-8")) if raw else {}
                     return True, parsed_json, status_code
@@ -5734,7 +5855,7 @@ def _backend_http_request(url, method="GET", json_body=None, headers=None, timeo
             urllib_headers = dict(req_headers)
             urllib_headers["Connection"] = "close"
             req = urllib.request.Request(url, data=data, headers=urllib_headers, method=method)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen_with_backend_tls(req, url, timeout) as resp:
                 raw = resp.read()
                 parsed = json.loads(raw.decode("utf-8")) if raw else {}
                 return True, parsed, resp.status
@@ -5746,7 +5867,7 @@ def _backend_http_request(url, method="GET", json_body=None, headers=None, timeo
                     req_headers["Authorization"] = f"Bearer {new_tok}"
                     try:
                         req2 = urllib.request.Request(url, data=data, headers=dict(req_headers, Connection="close"), method=method)
-                        with urllib.request.urlopen(req2, timeout=timeout) as resp2:
+                        with _urlopen_with_backend_tls(req2, url, timeout) as resp2:
                             raw2 = resp2.read()
                             return True, (json.loads(raw2.decode("utf-8")) if raw2 else {}), resp2.status
                     except Exception:
@@ -6644,12 +6765,23 @@ def _download_update_resilient(
         raise
 
 
-def _exec_ssh_command_bounded(ssh_client, cmd, timeout=30.0):
+def _exec_ssh_command_bounded(ssh_client, cmd, timeout=30.0, stdin_data=None):
     """
     Execute an SSH command with active stdout/stderr draining and a hard wall-clock deadline.
     Avoids Paramiko's unbounded recv_exit_status() wait and channel window-full deadlocks.
     """
-    _, stdout, stderr = ssh_client.exec_command(cmd, timeout=timeout)
+    stdin, stdout, stderr = ssh_client.exec_command(cmd, timeout=timeout)
+    if stdin_data is not None and stdin is not None:
+        try:
+            if callable(getattr(stdin, "write", None)):
+                stdin.write(stdin_data)
+            if callable(getattr(stdin, "flush", None)):
+                stdin.flush()
+            in_chan = getattr(stdin, "channel", None)
+            if in_chan is not None and callable(getattr(in_chan, "shutdown_write", None)):
+                in_chan.shutdown_write()
+        except Exception:
+            pass
     chan = getattr(stdout, "channel", None)
     if chan is None:
         out_raw = stdout.read() if hasattr(stdout, "read") else b""
@@ -6794,13 +6926,14 @@ def _get_backend_health_info(cfg=None, force=False, target_server_id=None, allow
     srv = _select_target_server(cfg, target_server_id=target_server_id)
     srv_id = (srv.get("id") or "default") if isinstance(srv, dict) else ""
 
-    if (
-        not force
-        and _cached_backend_info.get("server_id") == srv_id
-        and _cached_backend_info.get("data", {}).get("online")
-        and (now - _cached_backend_info["timestamp"] < 5)
-    ):
-        return dict(_cached_backend_info["data"])
+    with _cached_backend_info_lock:
+        if (
+            not force
+            and _cached_backend_info.get("server_id") == srv_id
+            and _cached_backend_info.get("data", {}).get("online")
+            and (now - _cached_backend_info["timestamp"] < 5)
+        ):
+            return dict(_cached_backend_info["data"])
 
     target_ver = _get_bundled_backend_version(cfg=cfg, allow_remote=allow_remote, force_remote=False)
     if not allow_remote:
@@ -6813,7 +6946,8 @@ def _get_backend_health_info(cfg=None, force=False, target_server_id=None, allow
         rem_info=rem_info,
     )
     probe_list = []
-    cached_entry = _backend_url_cache.get(srv_id) if srv_id else None
+    with _backend_url_cache_lock:
+        cached_entry = _backend_url_cache.get(srv_id) if srv_id else None
     if cached_entry and now < cached_entry[1] and cached_entry[0]:
         probe_list.append(cached_entry[0])
     for c_url in candidates:
@@ -6841,19 +6975,23 @@ def _get_backend_health_info(cfg=None, force=False, target_server_id=None, allow
             info["version"] = (data.get("version") or "").strip()
             info["url"] = cand_url
             if srv_id:
-                _backend_url_cache[srv_id] = (cand_url, now + 25.0)
+                with _backend_url_cache_lock:
+                    _backend_url_cache[srv_id] = (cand_url, now + 25.0)
             break
 
     if info["online"]:
-        _cached_backend_info["timestamp"] = now
-        _cached_backend_info["server_id"] = srv_id
-        _cached_backend_info["data"] = dict(info)
+        with _cached_backend_info_lock:
+            _cached_backend_info["timestamp"] = now
+            _cached_backend_info["server_id"] = srv_id
+            _cached_backend_info["data"] = dict(info)
     else:
-        if srv_id and srv_id in _backend_url_cache:
-            _backend_url_cache.pop(srv_id, None)
-        _cached_backend_info["timestamp"] = 0
-        _cached_backend_info["server_id"] = srv_id
-        _cached_backend_info["data"] = dict(info)
+        if srv_id:
+            with _backend_url_cache_lock:
+                _backend_url_cache.pop(srv_id, None)
+        with _cached_backend_info_lock:
+            _cached_backend_info["timestamp"] = 0
+            _cached_backend_info["server_id"] = srv_id
+            _cached_backend_info["data"] = dict(info)
 
     return dict(info)
 
@@ -6876,19 +7014,21 @@ def _resolve_ssh_admin_credentials(srv):
 def _set_backend_health_cache(srv_id, online, version, latest_version, url):
     """Memperbarui cache status kesehatan & rute URL backend secara konsisten."""
     now_ts = time.time() if online else 0
-    if online and url:
-        _backend_url_cache[srv_id] = (url, now_ts + 25.0)
-    else:
-        _backend_url_cache.pop(srv_id, None)
-    _cached_backend_info["timestamp"] = now_ts
-    _cached_backend_info["server_id"] = srv_id
-    _cached_backend_info["data"] = {
-        "online": bool(online),
-        "version": version,
-        "latestVersion": latest_version,
-        "url": url,
-    }
-    return dict(_cached_backend_info["data"])
+    with _backend_url_cache_lock:
+        if online and url:
+            _backend_url_cache[srv_id] = (url, now_ts + 25.0)
+        else:
+            _backend_url_cache.pop(srv_id, None)
+    with _cached_backend_info_lock:
+        _cached_backend_info["timestamp"] = now_ts
+        _cached_backend_info["server_id"] = srv_id
+        _cached_backend_info["data"] = {
+            "online": bool(online),
+            "version": version,
+            "latestVersion": latest_version,
+            "url": url,
+        }
+        return dict(_cached_backend_info["data"])
 
 
 _BACKEND_DEPLOY_GUARD = threading.Lock()
@@ -7093,7 +7233,8 @@ def handle_remote_backend_action(body):
                 zima_user, zima_pwd = _resolve_ssh_admin_credentials(srv)
                 zimaos_token = ""
                 try:
-                    mc = _active_metrics_client
+                    with _active_metrics_client_lock:
+                        mc = _active_metrics_client
                     if mc is None and cfg and (cfg.get("active_server_id") == srv_id or not srv_id):
                         au, _ = get_active_resolved_route(cfg)
                         if au:
@@ -7142,7 +7283,7 @@ def handle_remote_backend_action(body):
                         method="POST",
                     )
                     try:
-                        with urllib.request.urlopen(v_req, timeout=4) as v_resp:
+                        with _urlopen_with_backend_tls(v_req, f"{cand_base}/api/v1/auth/verify", 4) as v_resp:
                             v_data = json.loads(v_resp.read().decode("utf-8"))
                             if isinstance(v_data, dict):
                                 tok = str(v_data.get("access_token") or "").strip()
@@ -7186,7 +7327,7 @@ def handle_remote_backend_action(body):
                                 headers=hdrs,
                                 method="POST",
                             )
-                            with urllib.request.urlopen(req, timeout=20) as resp:
+                            with _urlopen_with_backend_tls(req, f"{cand_ota_url}/api/v1/system/update", 20) as resp:
                                 return json.loads(resp.read().decode("utf-8"))
 
                         try:
@@ -7224,13 +7365,15 @@ def handle_remote_backend_action(body):
                         else body.get("ssh_password")
                     )
                     has_ssh_creds = bool(_resolve_ssh_admin_credentials(srv)[1]) or has_ssh_override_pwd
-                    cached_data = (
-                        _cached_backend_info.get("data")
-                        if isinstance(_cached_backend_info.get("data"), dict)
-                        else {}
-                    )
+                    with _cached_backend_info_lock:
+                        cached_data = (
+                            dict(_cached_backend_info.get("data"))
+                            if isinstance(_cached_backend_info.get("data"), dict)
+                            else {}
+                        )
+                        pre_ota_srv_id = _cached_backend_info.get("server_id")
                     pre_ota_cached_ver = ""
-                    if _cached_backend_info.get("server_id") == srv_id and cached_data.get("online"):
+                    if pre_ota_srv_id == srv_id and cached_data.get("online"):
                         pre_ota_cached_ver = (cached_data.get("version") or "").strip()
                     old_ver = (ota_resp_data.get("old_version") or pre_ota_cached_ver or "").strip()
                     crossed_140_boundary = bool(
@@ -7418,11 +7561,14 @@ def handle_remote_backend_action(body):
             deploy_dir = f"/tmp/myserver_deploy_{safe_user}"
             _exec_ssh_command_bounded(
                 ssh_client,
-                f"rm -rf {shlex.quote(deploy_dir)} && mkdir -p {shlex.quote(deploy_dir)}",
+                f"rm -rf {shlex.quote(deploy_dir)} && mkdir -p {shlex.quote(deploy_dir)} && chmod 700 {shlex.quote(deploy_dir)} && test \"$(stat -c '%u' {shlex.quote(deploy_dir)})\" = \"$(id -u)\"",
                 timeout=15.0,
             )
 
             uploaded_local = False
+            expected_tar_sha256 = str(body.get("expectedSha256") or body.get("expected_sha256") or "").strip().lower()
+            if expected_tar_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_tar_sha256):
+                expected_tar_sha256 = ""
             if source == "auto" and stale_local_bundle:
                 ssh_bundle = None
                 if repo_slug and target_ver:
@@ -7448,6 +7594,15 @@ def handle_remote_backend_action(body):
                         sftp.put(ssh_bundle, f"{deploy_dir}/backend.tar.gz")
                     finally:
                         sftp.close()
+                    if not expected_tar_sha256:
+                        try:
+                            _h = hashlib.sha256()
+                            with open(ssh_bundle, "rb") as _bf:
+                                for _chunk in iter(lambda: _bf.read(262144), b""):
+                                    _h.update(_chunk)
+                            expected_tar_sha256 = _h.hexdigest().lower()
+                        except Exception:
+                            pass
                     uploaded_local = True
                     logger_manager.log_info("[handle_remote_backend_action] Paket lokal berhasil diunggah via SFTP.")
                 except Exception as sftp_err:
@@ -7496,10 +7651,27 @@ def handle_remote_backend_action(body):
                         "message": "Paket installer backend tidak dapat diunggah via SFTP maupun diunduh dari GitHub."
                     })
 
-            # 5. Eksekusi unpacking dan install_zimaos.sh dengan sudo (bounded 360s agar tidak deadlock di recv_exit_status)
+            # 5. Eksekusi unpacking dan install_zimaos.sh dengan sudo (bounded 360s, password lewat stdin bukan cmdline)
+            if expected_tar_sha256 and re.fullmatch(r"[0-9a-f]{64}", expected_tar_sha256):
+                chk_exit, _, _ = _exec_ssh_command_bounded(
+                    ssh_client,
+                    f"cd {shlex.quote(deploy_dir)} && if command -v sha256sum >/dev/null 2>&1; then printf '%s  backend.tar.gz\\n' {shlex.quote(expected_tar_sha256)} | sha256sum -c -; fi",
+                    timeout=20.0,
+                )
+                if chk_exit != 0:
+                    return _with_ota_state({
+                        "success": False,
+                        "status": "error",
+                        "message": "Verifikasi checksum SHA-256 paket backend di server gagal.",
+                    })
             logger_manager.log_info("[handle_remote_backend_action] Menjalankan install_zimaos.sh dengan sudo...")
-            exec_script = f"cd {shlex.quote(deploy_dir)} && tar -xzf backend.tar.gz && printf '%s\\n' {shlex.quote(pwd)} | sudo -S bash install_zimaos.sh"
-            exec_exit, exec_out_raw, exec_err_raw = _exec_ssh_command_bounded(ssh_client, exec_script, timeout=360.0)
+            exec_script = f"cd {shlex.quote(deploy_dir)} && tar -xzf backend.tar.gz && sudo -S -p '' bash install_zimaos.sh"
+            exec_exit, exec_out_raw, exec_err_raw = _exec_ssh_command_bounded(
+                ssh_client,
+                exec_script,
+                timeout=360.0,
+                stdin_data=(f"{pwd}\n" if pwd else None),
+            )
             exec_out_text = _mask_secret(exec_out_raw.decode("utf-8", errors="replace") if isinstance(exec_out_raw, bytes) else str(exec_out_raw), pwd)
             exec_err_text = _mask_secret(exec_err_raw.decode("utf-8", errors="replace") if isinstance(exec_err_raw, bytes) else str(exec_err_raw), pwd)
             logger_manager.log_info(f"[handle_remote_backend_action] Output instalasi (exit={exec_exit}): {exec_out_text[-500:]}")
@@ -8329,17 +8501,20 @@ def invalidate_active_route_cache():
         _cached_active_route["active_conn"] = None
         _cached_active_route["generation"] = int(_cached_active_route.get("generation") or 0) + 1
 
-    _active_metrics_client = None
-    _active_metrics_client_key = None
-    _backend_url_cache.clear()
+    with _active_metrics_client_lock:
+        _active_metrics_client = None
+        _active_metrics_client_key = None
+    with _backend_url_cache_lock:
+        _backend_url_cache.clear()
     with _backend_live_route_lock:
         _backend_live_route_state.clear()
         _backend_last_notified_route["server_id"] = ""
         _backend_last_notified_route["url"] = ""
     _clear_backend_http_pool()
-    _cached_backend_info["timestamp"] = 0
-    _cached_backend_info["server_id"] = ""
-    _cached_backend_info["data"] = {"online": False, "version": "", "latestVersion": "", "url": ""}
+    with _cached_backend_info_lock:
+        _cached_backend_info["timestamp"] = 0
+        _cached_backend_info["server_id"] = ""
+        _cached_backend_info["data"] = {"online": False, "version": "", "latestVersion": "", "url": ""}
     with _server_details_lock:
         _server_details_cache["ts"] = 0.0
         _server_details_cache["key"] = None
@@ -10073,7 +10248,7 @@ def get_local_syncthing_api_key(cfg=None):
 
 
 
-        k = cfg.get("local_syncthing", {}).get("api_key", "").strip()
+        k = _dec_api_secret(cfg.get("local_syncthing", {}).get("api_key", ""))
 
 
 
@@ -10234,7 +10409,7 @@ def get_local_syncthing_api_key(cfg=None):
 
 
 
-                        config_manager.save_config(cfg)
+                        _save_config_with_encrypted_secrets(cfg)
 
 
 
@@ -13289,7 +13464,7 @@ def prompt_local_syncthing_setup(cfg=None):
 
 
 
-    res = dialog_helper.run_powershell_dialog("two_inputs", title, msg, lbl1, loc_cfg.get("port", "8384"), lbl2, loc_cfg.get("api_key", ""))
+    res = dialog_helper.run_powershell_dialog("two_inputs", title, msg, lbl1, loc_cfg.get("port", "8384"), lbl2, _dec_api_secret(loc_cfg.get("api_key", "")))
 
 
 
@@ -13321,7 +13496,7 @@ def prompt_local_syncthing_setup(cfg=None):
 
 
 
-        config_manager.save_config(cfg)
+        _save_config_with_encrypted_secrets(cfg)
 
 
 
@@ -13629,7 +13804,7 @@ def prompt_backup_app_setup(srv_target=None):
 
 
 
-    cur_key = b_app.get("api_key", "")
+    cur_key = _dec_api_secret(b_app.get("api_key", ""))
 
 
 
@@ -13789,7 +13964,7 @@ def prompt_backup_app_setup(srv_target=None):
 
 
 
-        config_manager.save_config(cfg)
+        _save_config_with_encrypted_secrets(cfg)
 
 
 
@@ -14068,12 +14243,15 @@ def execute_restore_dialog(target_file="", skip_confirm=False):
         def _restart_soon():
             time.sleep(1.0)
             try:
-                exe_path = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(__file__)
                 creationflags = 0x00000008 | 0x00000200 if sys.platform == "win32" else 0
                 if getattr(sys, "frozen", False):
-                    subprocess.Popen([exe_path], cwd=app_dir, creationflags=creationflags)
+                    gui_exe = get_gui_executable_path()
+                    if gui_exe and os.path.isfile(gui_exe):
+                        subprocess.Popen([gui_exe], cwd=os.path.dirname(gui_exe), creationflags=creationflags)
+                    else:
+                        logger_manager.log_error("[Restore] GUI executable tidak ditemukan; membatalkan restart headless.")
                 else:
-                    subprocess.Popen([sys.executable, exe_path], cwd=app_dir, creationflags=creationflags)
+                    subprocess.Popen([sys.executable, os.path.abspath(__file__)], cwd=app_dir, creationflags=creationflags)
             except Exception as e:
                 logger_manager.log_error(f"[Restore] Gagal restart: {e}")
             os._exit(0)
@@ -15542,7 +15720,8 @@ def _scan_live_drives_now():
                 d_key = d_clean.lower()
                 if d_key in seen_shares:
                     continue
-                cached_u = _cached_backend_disks_usage.get((srv_id_scan, d_clean))
+                with _backend_disks_usage_lock:
+                    cached_u = _cached_backend_disks_usage.get((srv_id_scan, d_key))
                 if cached_u and len(cached_u) >= 4 and bool(cached_u[3]):
                     continue
                 seen_shares.add(d_key)
@@ -17041,7 +17220,8 @@ def rebind_storage_pipeline(
                         and smb_mount_manager.is_port_open(resolved_b_host, 8080, timeout=0.6)
                     ):
                         backend_url = _format_backend_url(resolved_b_host, 8080)
-                        _backend_url_cache.pop(srv.get("id") or "default", None)
+                        with _backend_url_cache_lock:
+                            _backend_url_cache.pop(srv.get("id") or "default", None)
                         logger_manager.log_info(
                             f"[SMB Pipeline] Backend URL '{b_host}:{b_port}' tidak terjangkau; beralih ke host SMB aktif '{backend_url}'."
                         )
@@ -17416,8 +17596,8 @@ def _get_desktop_device_identity():
         pass
     try:
         et_mgr = easytier_manager.get_easytier_manager() if easytier_manager else None
-        if et_mgr and hasattr(et_mgr, "get_status"):
-            et_st = et_mgr.get_status() or {}
+        if et_mgr and hasattr(et_mgr, "get_summary"):
+            et_st = et_mgr.get_summary() or {}
             et_ip = str(et_st.get("virtual_ipv4") or et_st.get("virtual_ip") or "").strip().split("/")[0]
             if et_ip and not et_ip.startswith(("127.", "169.254.")) and et_ip not in known_ips:
                 known_ips.append(et_ip)
@@ -17507,7 +17687,7 @@ def _get_local_backend_auth_snapshot(cfg=None, srv=None, target_server_id=None):
         b_uname = str((smb_cfg or {}).get("username") or "").strip().lower()
         b_tok = str((smb_cfg or {}).get("access_token") or "").strip()
         b_has_cred = bool(b_tok or ((smb_cfg or {}).get("hasCredentials") and b_uname and (smb_cfg or {}).get("password")))
-        if b_has_cred or smb_source == "backend":
+        if smb_source == "backend":
             uname = b_uname
             tok = b_tok
             eff_source = "backend"
@@ -17571,7 +17751,7 @@ def _disconnect_backend_realtime_session(backend_url, token, device_id=""):
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=2.0):
+            with _urlopen_with_backend_tls(req, f"{b_url}/api/v1/events/disconnect", 2.0):
                 pass
         except Exception:
             pass
@@ -17602,7 +17782,8 @@ def _notify_ecosystem_context_changed(reason="account_switch", prev_snapshot=Non
     with _BACKEND_JWT_CACHE_LOCK:
         _BACKEND_JWT_CACHE.clear()
     try:
-        _backend_url_cache.clear()
+        with _backend_url_cache_lock:
+            _backend_url_cache.clear()
     except Exception:
         pass
     try:
@@ -17671,17 +17852,13 @@ def _sync_desktop_device_presence_once(registered_keys):
                 or (b_cfg.get("hasCredentials") and b_uname and b_cfg.get("password"))
             )
 
-            if has_backend_auth:
+            if smb_source == "backend":
                 eff_cfg = b_cfg
                 eff_source = "backend"
                 uname = b_uname
-                has_auth = True
-            elif smb_source == "backend":
-                eff_cfg = b_cfg
-                eff_source = "backend"
-                uname = b_uname
-                has_auth = False
+                has_auth = has_backend_auth
             else:
+                # CR-02: Mode ZimaOS selalu mengabaikan sisa backend_smb_auth lama
                 creds = (
                     config_manager.get_server_credentials(srv)
                     if hasattr(config_manager, "get_server_credentials")
@@ -17708,15 +17885,23 @@ def _sync_desktop_device_presence_once(registered_keys):
                 continue
             smb_drive = ""
             try:
-                if smb_mount_manager and hasattr(smb_mount_manager, "get_mounted_drive_letters"):
-                    letters = smb_mount_manager.get_mounted_drive_letters() or []
-                    if letters:
-                        smb_drive = str(letters[0]).strip()
+                with _drives_cache_lock:
+                    _drv_snap = list(_cached_live_drives or [])
+                for _drv in _drv_snap:
+                    if not isinstance(_drv, dict) or not _drv.get("mounted"):
+                        continue
+                    _dl = str(_drv.get("letter") or "").strip().rstrip("\\").upper()
+                    if len(_dl) == 1 and _dl.isalpha():
+                        smb_drive = f"{_dl}:"
+                        break
+                    if len(_dl) == 2 and _dl[1] == ":" and _dl[0].isalpha():
+                        smb_drive = _dl
+                        break
             except Exception:
                 pass
             active_route = "LAN"
             b_low = str(backend_url or "").lower()
-            if "10.144." in b_low or "easytier" in b_low:
+            if "10.126.126." in b_low or "easytier" in b_low:
                 active_route = "EasyTier"
             elif "10.147." in b_low or "zerotier" in b_low:
                 active_route = "ZeroTier"
@@ -20333,7 +20518,7 @@ def _remote_open_cross_account_file(
             if device_id:
                 headers["X-MyServer-Device-Id"] = device_id
             req = urllib.request.Request(dl_url, headers=headers, method="GET")
-            return urllib.request.urlopen(req, timeout=60)
+            return _urlopen_with_backend_tls(req, dl_url, 60)
 
         try:
             resp = _fetch_stream(force_refresh=False)
@@ -20509,7 +20694,7 @@ def _save_incoming_file_to_share_dir(
             if device_id:
                 headers["X-MyServer-Device-Id"] = device_id
             req = urllib.request.Request(dl_url, headers=headers, method="GET")
-            return urllib.request.urlopen(req, timeout=120)
+            return _urlopen_with_backend_tls(req, dl_url, 120)
 
         try:
             resp = _fetch_stream(force_refresh=False)
@@ -20621,7 +20806,7 @@ def _open_relay_file_on_desktop(
         if device_id:
             headers["X-MyServer-Device-Id"] = device_id
         req = urllib.request.Request(dl_url, headers=headers, method="GET")
-        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_path, "wb") as out_f:
+        with _urlopen_with_backend_tls(req, dl_url, 180) as resp, open(tmp_path, "wb") as out_f:
             shutil.copyfileobj(resp, out_f, length=262144)
         os.replace(tmp_path, dest_path)
         _open_local_path_safely(dest_path, is_dir=False)
@@ -20706,7 +20891,7 @@ def _save_own_account_share_item(
             if device_id:
                 headers["X-MyServer-Device-Id"] = device_id
             req = urllib.request.Request(dl_url, headers=headers, method="GET")
-            with os.fdopen(fd, "wb") as out_f, urllib.request.urlopen(req, timeout=300) as resp:
+            with os.fdopen(fd, "wb") as out_f, _urlopen_with_backend_tls(req, dl_url, 300) as resp:
                 shutil.copyfileobj(resp, out_f, length=262144)
             extracted = _extract_zip_safely_to_share_dir(tmp_zip, dest_dir)
             if extracted > 0:
@@ -20829,7 +21014,7 @@ def _dispatch_cross_open_respond_record(rec: dict, decision: str, always_accept:
         if local_dev_id:
             headers["X-MyServer-Device-Id"] = local_dev_id
         rq = urllib.request.Request(resp_url, data=payload_bytes, headers=headers, method="POST")
-        with urllib.request.urlopen(rq, timeout=15) as r:
+        with _urlopen_with_backend_tls(rq, resp_url, 15) as r:
             return json.loads(r.read().decode("utf-8"))
 
     try:
@@ -21079,9 +21264,17 @@ def _resolve_mounted_smb_path_for_relative(rel_path: str) -> str:
         return ""
     drive_letters = []
     try:
-        for drv in list(globals().get("cached_drives_data") or []):
-            dl = str((drv or {}).get("drive_letter") or "").strip().rstrip("\\").upper()
-            if len(dl) == 2 and dl[1] == ":" and dl not in drive_letters:
+        with _drives_cache_lock:
+            _drives_snap = list(_cached_live_drives or [])
+        for drv in _drives_snap:
+            raw_dl = str((drv or {}).get("letter") or "").strip().rstrip("\\").upper()
+            if len(raw_dl) == 1 and raw_dl.isalpha():
+                dl = f"{raw_dl}:"
+            elif len(raw_dl) == 2 and raw_dl[1] == ":" and raw_dl[0].isalpha():
+                dl = raw_dl
+            else:
+                continue
+            if dl not in drive_letters:
                 drive_letters.append(dl)
     except Exception:
         pass
@@ -21259,7 +21452,7 @@ def _remote_open_file_via_http(
             if device_id:
                 headers["X-MyServer-Device-Id"] = device_id
             req = urllib.request.Request(dl_url, headers=headers, method="GET")
-            return urllib.request.urlopen(req, timeout=60)
+            return _urlopen_with_backend_tls(req, dl_url, 60)
 
         try:
             resp = _fetch_stream(force_refresh=False)
@@ -23609,40 +23802,41 @@ def get_cached_metrics_client(srv, active_u):
     srv_id = srv.get("id") or ""
     client_key = (srv_id, srv_host, srv_port, use_https, u_name, p_pass, is_auto, srv_smb_source)
 
-    if _active_metrics_client is not None and _active_metrics_client_key == client_key:
+    with _active_metrics_client_lock:
+        if _active_metrics_client is not None and _active_metrics_client_key == client_key:
 
 
 
-        if active_u:
+            if active_u:
 
 
 
-            _active_metrics_client.base_url = active_u.rstrip("/")
+                _active_metrics_client.base_url = active_u.rstrip("/")
 
 
 
-            _active_metrics_client.host = srv_host
+                _active_metrics_client.host = srv_host
 
 
 
-        if getattr(_active_metrics_client, "zerotier_ip", "") != srv_zt_ip:
+            if getattr(_active_metrics_client, "zerotier_ip", "") != srv_zt_ip:
 
 
 
-            _active_metrics_client.zerotier_ip = srv_zt_ip
+                _active_metrics_client.zerotier_ip = srv_zt_ip
 
 
 
-            _active_metrics_client._cached_server_identities = None
+                _active_metrics_client._cached_server_identities = None
 
 
 
-        _active_metrics_client.allow_multi_route_failover = is_auto
-        _active_metrics_client.smb_source = srv_smb_source
+            _active_metrics_client.allow_multi_route_failover = is_auto
+            _active_metrics_client.smb_source = srv_smb_source
 
 
 
-        return _active_metrics_client
+            return _active_metrics_client
 
 
 
@@ -23747,27 +23941,19 @@ def get_cached_metrics_client(srv, active_u):
 
 
 
-        prev_client = _active_metrics_client
-        prev_srv_id = _active_metrics_client_srv_id
-        cur_srv_id = srv.get("id")
-        if prev_client is not None and prev_srv_id and cur_srv_id == prev_srv_id:
-            prev_cache = getattr(prev_client, "last_storage_cache", None)
-            if isinstance(prev_cache, dict) and prev_cache.get("total_bytes", 0) > 0:
-                client.last_storage_cache = dict(prev_cache)
-            prev_parts = getattr(prev_client, "detailed_partitions_map", None)
-            if isinstance(prev_parts, dict) and prev_parts:
-                client.detailed_partitions_map = dict(prev_parts)
+        with _active_metrics_client_lock:
+            prev_client = _active_metrics_client
+            prev_srv_id = _active_metrics_client_srv_id
+            cur_srv_id = srv.get("id")
+            if prev_client is not None and prev_srv_id and cur_srv_id == prev_srv_id:
+                prev_cache = getattr(prev_client, "last_storage_cache", None)
+                if isinstance(prev_cache, dict) and prev_cache.get("total_bytes", 0) > 0:
+                    client.last_storage_cache = dict(prev_cache)
+                prev_parts = getattr(prev_client, "detailed_partitions_map", None)
+                if isinstance(prev_parts, dict) and prev_parts:
+                    client.detailed_partitions_map = dict(prev_parts)
 
-        _active_metrics_client = client
-
-
-
-
-
-
-
-        _active_metrics_client_key = client_key
-        _active_metrics_client_srv_id = cur_srv_id
+            _active_metrics_client = client
 
 
 
@@ -23775,7 +23961,16 @@ def get_cached_metrics_client(srv, active_u):
 
 
 
-        return client
+            _active_metrics_client_key = client_key
+            _active_metrics_client_srv_id = cur_srv_id
+
+
+
+
+
+
+
+            return client
 
 
 
@@ -23940,7 +24135,8 @@ def run_auto_mount_with_retry(reason):
                 except Exception:
                     pass
                 try:
-                    _backend_url_cache.clear()
+                    with _backend_url_cache_lock:
+                        _backend_url_cache.clear()
                 except Exception:
                     pass
 
@@ -28416,23 +28612,25 @@ def _trigger_windows_balloon(title: str, msg: str) -> None:
         return
     try:
         import base64
-        clean_title = title.replace('"', '`"')
-        clean_msg = msg.replace('"', '`"')
-        ps_script = f"""
+        ps_script = """
 Add-Type -AssemblyName System.Windows.Forms
 $notify = New-Object System.Windows.Forms.NotifyIcon
 $notify.Icon = [System.Drawing.SystemIcons]::Information
 $notify.BalloonTipIcon = "Info"
-$notify.BalloonTipTitle = "{clean_title}"
-$notify.BalloonTipText = "{clean_msg}"
+$notify.BalloonTipTitle = $env:MYSERVER_BALLOON_TITLE
+$notify.BalloonTipText = $env:MYSERVER_BALLOON_MSG
 $notify.Visible = $true
 $notify.ShowBalloonTip(4000)
 Start-Sleep -Seconds 1
 $notify.Dispose()
 """
         encoded = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
+        ps_env = os.environ.copy()
+        ps_env["MYSERVER_BALLOON_TITLE"] = str(title or "")
+        ps_env["MYSERVER_BALLOON_MSG"] = str(msg or "")
         subprocess.Popen(
             ["powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+            env=ps_env,
             creationflags=0x08000000
         )
     except Exception as e:
@@ -28603,7 +28801,8 @@ def auto_start_easytier_worker():
                     except Exception:
                         pass
                     try:
-                        _backend_url_cache.clear()
+                        with _backend_url_cache_lock:
+                            _backend_url_cache.clear()
                     except Exception:
                         pass
                     clear_smb_mount_failure_cooldown()
@@ -29006,7 +29205,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                self._send_json(_cached_state)
+                state_snap = dict(_cached_state)
+
+            self._send_json(state_snap)
 
 
 
@@ -29158,10 +29359,11 @@ class CoreApiHandler(BaseHTTPRequestHandler):
         elif path in ("/api/vms", "/api/vms/load"):
             cfg = config_manager.load_or_create_config()
             now_ts = time.time()
-            local_vms = [
-                v for v in (cfg.get("vms", []) or [])
-                if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts
-            ]
+            with _deleted_vms_tombstone_lock:
+                local_vms = [
+                    v for v in (cfg.get("vms", []) or [])
+                    if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts
+                ]
             for vm in local_vms:
                 if not vm.get("scope"):
                     vm["scope"] = "local"
@@ -29279,7 +29481,18 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-        content_length = int(self.headers.get("Content-Length", 0))
+        raw_cl = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(str(raw_cl).strip() or "0")
+        except (TypeError, ValueError):
+            self._send_json({"success": False, "error": "Invalid Content-Length header"}, 400)
+            return
+        if content_length < 0 or content_length > 16 * 1024 * 1024:
+            self._send_json(
+                {"success": False, "error": "Content-Length out of allowed range (max 16 MB)"},
+                413 if content_length > 16 * 1024 * 1024 else 400,
+            )
+            return
 
 
 
@@ -29383,7 +29596,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                self._send_json(_cached_state)
+                state_snap = dict(_cached_state)
+
+            self._send_json(state_snap)
 
 
 
@@ -30074,11 +30289,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                _active_metrics_client = None
-
-
-
-                _active_metrics_client_key = None
+                with _active_metrics_client_lock:
+                    _active_metrics_client = None
+                    _active_metrics_client_key = None
 
 
 
@@ -30354,11 +30567,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                _active_metrics_client = None
-
-
-
-                _active_metrics_client_key = None
+                with _active_metrics_client_lock:
+                    _active_metrics_client = None
+                    _active_metrics_client_key = None
 
 
 
@@ -32010,7 +32221,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                    "api_key": str(b_app.get("api_key", "")),
+                    "api_key": _dec_api_secret(b_app.get("api_key", "")),
 
 
 
@@ -32146,7 +32357,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                    loc_cfg["api_key"] = str(body["local_api_key"]).strip()
+                    loc_cfg["api_key"] = _enc_api_secret(body["local_api_key"])
 
 
 
@@ -32214,7 +32425,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                    b_app["api_key"] = str(body["server_api_key"]).strip()
+                    b_app["api_key"] = _enc_api_secret(body["server_api_key"])
 
 
 
@@ -32242,7 +32453,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-            config_manager.save_config(cfg)
+            _save_config_with_encrypted_secrets(cfg)
 
 
 
@@ -32522,7 +32733,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                    "api_key": str(b_app.get("api_key", "")),
+                    "api_key": _dec_api_secret(b_app.get("api_key", "")),
 
 
 
@@ -32826,7 +33037,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                b_app["api_key"] = str(body["api_key"]).strip()
+                b_app["api_key"] = _enc_api_secret(body["api_key"])
 
 
 
@@ -32982,7 +33193,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-                loc_cfg["api_key"] = str(body["api_key"]).strip()
+                loc_cfg["api_key"] = _enc_api_secret(body["api_key"])
 
 
 
@@ -35728,7 +35939,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                                             headers={"Content-Type": "application/json", "Authorization": f"Bearer {tk}"},
                                             method="POST",
                                         )
-                                        urllib.request.urlopen(rq, timeout=5)
+                                        _urlopen_with_backend_tls(rq, ep, 5)
                                     except Exception:
                                         pass
                                 threading.Thread(target=_sync_pref_bg, daemon=True).start()
@@ -36102,13 +36313,15 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     server_id = found_v.get("serverId", "")
 
             # Daftarkan ke tombstone Core Service (TTL 60 detik) & bersihkan cache mutasi
-            _deleted_vms_tombstone[vm_id] = time.time() + 60.0
-            _recent_vm_mutations.pop(vm_id, None)
+            with _deleted_vms_tombstone_lock:
+                _deleted_vms_tombstone[vm_id] = time.time() + 60.0
+            with _recent_vm_mutations_lock:
+                _recent_vm_mutations.pop(vm_id, None)
 
             cfg["vms"] = [v for v in local_vms if isinstance(v, dict) and v.get("id") != vm_id]
             if isinstance(cfg.get("instabox_vms"), list):
                 cfg["instabox_vms"] = [v for v in cfg["instabox_vms"] if isinstance(v, dict) and v.get("id") != vm_id]
-            config_manager.save_config(cfg)
+            _save_config_with_encrypted_secrets(cfg)
 
             backend_url = _get_active_server_backend_url(cfg, target_server_id=server_id)
             server_deleted = False
@@ -36134,12 +36347,15 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             if "vms" in body and isinstance(body.get("vms"), list):
                 raw_list = body["vms"]
                 # Saring VM yang berada dalam tombstone penghapusan
-                vms_list = [v for v in raw_list if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts]
+                with _deleted_vms_tombstone_lock:
+                    vms_list = [v for v in raw_list if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts]
                 cfg["vms"] = vms_list
-                config_manager.save_config(cfg)
+                _save_config_with_encrypted_secrets(cfg)
 
                 for vm in vms_list:
-                    if vm.get("scope") == "server" and _deleted_vms_tombstone.get(vm.get("id"), 0) <= time.time():
+                    with _deleted_vms_tombstone_lock:
+                        _not_tomb = _deleted_vms_tombstone.get(vm.get("id"), 0) <= time.time()
+                    if vm.get("scope") == "server" and _not_tomb:
                         backend_url = _get_active_server_backend_url(cfg, target_server_id=vm.get("serverId"))
                         if backend_url:
                             try:
@@ -36152,10 +36368,13 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             else:
                 cached_vms = cfg.get("vms", []) or []
                 # Bersihkan VM lokal dari tombstone
-                cached_vms = [v for v in cached_vms if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts]
+                with _deleted_vms_tombstone_lock:
+                    cached_vms = [v for v in cached_vms if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts]
                 for vm in cached_vms:
                     if not vm.get("scope"):
                         vm["scope"] = "local"
+                    if vm.get("apiKey"):
+                        vm["apiKey"] = _dec_api_secret(vm["apiKey"])
                     _apply_recent_vm_mutation(vm)
 
                 server_vms, server_online = _fetch_server_vms_from_backend(cfg, now_ts)
@@ -36170,7 +36389,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     if not isinstance(vm, dict):
                         continue
                     vid = vm.get("id")
-                    if _deleted_vms_tombstone.get(vid, 0) > time.time():
+                    with _deleted_vms_tombstone_lock:
+                        _is_tomb = _deleted_vms_tombstone.get(vid, 0) > time.time()
+                    if _is_tomb:
                         continue
                     vscope = vm.get("scope") or ("server" if vm.get("serverId") or vm.get("serverName") else "local")
                     if vid not in seen_ids:
@@ -36179,7 +36400,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                             combined.append(vm)
 
                 cfg["vms"] = combined
-                config_manager.save_config(cfg)
+                _save_config_with_encrypted_secrets(cfg)
                 self._send_json({"status": "ok", "vms": combined})
             return
 
@@ -36189,7 +36410,8 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             vms_list = body.get("vms")
             if isinstance(vms_list, list):
                 # Saring VM yang dalam tombstone
-                vms_list = [v for v in vms_list if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts]
+                with _deleted_vms_tombstone_lock:
+                    vms_list = [v for v in vms_list if isinstance(v, dict) and _deleted_vms_tombstone.get(v.get("id"), 0) <= now_ts]
                 # Pertahankan runtimeMinutes yang lebih baru dari cfg["vms"] jika payload mengirim 0 pada VM running
                 existing_by_id = {
                     v.get("id"): v for v in (cfg.get("vms", []) or [])
@@ -36209,11 +36431,13 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                 incoming_by_id = {v.get("id"): v for v in vms_list if v.get("id")}
                 merged_vms = []
                 seen_ids = set()
+                with _deleted_vms_tombstone_lock:
+                    _tomb_snap = dict(_deleted_vms_tombstone)
                 for old_v in (cfg.get("vms", []) or []):
                     if not isinstance(old_v, dict):
                         continue
                     ovid = old_v.get("id")
-                    if ovid and _deleted_vms_tombstone.get(ovid, 0) > now_ts:
+                    if ovid and _tomb_snap.get(ovid, 0) > now_ts:
                         continue
                     if ovid and ovid in incoming_by_id:
                         merged_vms.append(incoming_by_id[ovid])
@@ -36229,14 +36453,16 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                             seen_ids.add(vid)
 
                 cfg["vms"] = merged_vms
-                config_manager.save_config(cfg)
+                _save_config_with_encrypted_secrets(cfg)
 
                 backend_url = _get_active_server_backend_url(cfg)
                 if backend_url:
                     for vm in vms_list:
                         vid = vm.get("id")
                         # Cek ulang tombstone tepat sebelum POST agar delete paralel tidak ter-resurrect!
-                        if isinstance(vm, dict) and vm.get("scope") == "server" and _deleted_vms_tombstone.get(vid, 0) <= time.time():
+                        with _deleted_vms_tombstone_lock:
+                            _not_tomb = _deleted_vms_tombstone.get(vid, 0) <= time.time()
+                        if isinstance(vm, dict) and vm.get("scope") == "server" and _not_tomb:
                             try:
                                 b_payload = _prepare_vm_payload_for_backend(vm)
                                 target_srv_url = _get_active_server_backend_url(cfg, target_server_id=vm.get("serverId")) or backend_url
@@ -36597,18 +36823,18 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             if not user:
                 user = "casaos"
 
-            if not re.match(r"^[A-Za-z0-9._-]+$", user):
+            if not user or user.startswith("-") or not re.match(r"^[A-Za-z0-9._-]+$", user):
                 self._send_json(
                     {
                         "status": "error",
                         "success": False,
-                        "error": "Username SSH hanya boleh berisi huruf, angka, titik (.), garis bawah (_), atau tanda hubung (-).",
+                        "error": "Username SSH hanya boleh berisi huruf, angka, titik (.), garis bawah (_), atau tanda hubung (-), dan tidak boleh diawali tanda hubung (-).",
                     },
                     status=400,
                 )
                 return
 
-            if not host or not re.match(r"^[A-Za-z0-9._:-]+$", host):
+            if not host or host.startswith("-") or not re.match(r"^[A-Za-z0-9._:-]+$", host):
                 self._send_json(
                     {"status": "error", "success": False, "error": "Host / IP SSH tidak valid."},
                     status=400,
@@ -36705,7 +36931,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                             if new_status != "running":
                                 v["runtimeMinutes"] = 0
                     if config_manager:
-                        config_manager.save_config(cfg)
+                        _save_config_with_encrypted_secrets(cfg)
                     self._send_json({
                         "status": "ok",
                         "message": f"VM berhasil {action_name} (dieksekusi oleh server).",
@@ -36715,7 +36941,8 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                         "result": data,
                     })
                 else:
-                    _recent_vm_mutations.pop(vm_id, None)
+                    with _recent_vm_mutations_lock:
+                        _recent_vm_mutations.pop(vm_id, None)
                     self._send_json({"status": "error", "message": str(data)}, status=code)
                 return
 
@@ -36723,7 +36950,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             if (not api_key or not machine_id) and vm_id:
                 for v in all_vms:
                     if isinstance(v, dict) and v.get("id") == vm_id:
-                        api_key = api_key or v.get("apiKey", "")
+                        api_key = api_key or _dec_api_secret(v.get("apiKey", ""))
                         machine_id = machine_id or v.get("machineId", "")
                         vm_name = vm_name or v.get("name", "")
                         break
@@ -36732,7 +36959,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             if not api_key:
                 for v in all_vms:
                     if isinstance(v, dict) and v.get("apiKey"):
-                        api_key = v.get("apiKey")
+                        api_key = _dec_api_secret(v.get("apiKey"))
                         break
 
             if not api_key:
@@ -36804,7 +37031,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                         v["lastActive"] = "Just now" if new_status == "running" else "Sleeping"
                         changed = True
                 if changed and config_manager:
-                    config_manager.save_config(cfg)
+                    _save_config_with_encrypted_secrets(cfg)
                 if action_type == "resume" and ka_enabled_local:
                     threading.Thread(
                         target=_instabox_maintain_keepalive,
@@ -36856,20 +37083,21 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     self._send_json({"success": True, "status": "ok", "executedBy": "server",
                                      "message": "Smart reset dieksekusi oleh server ZimaOS.", "result": data})
                 else:
-                    _recent_vm_mutations.pop(vm_id, None)
+                    with _recent_vm_mutations_lock:
+                        _recent_vm_mutations.pop(vm_id, None)
                     self._send_json({"success": False, "status": "error", "error": str(data), "message": str(data)}, status=code)
                 return
             if not machine_id and vm_id:
                 for v in _sr_cfg.get("vms", []):
                     if isinstance(v, dict) and v.get("id") == vm_id:
                         machine_id = machine_id or v.get("machineId", "")
-                        api_key = api_key or v.get("apiKey", "")
+                        api_key = api_key or _dec_api_secret(v.get("apiKey", ""))
                         break
             if not machine_id and instabox_manager and vm_id:
                 vm_rec = instabox_manager.InstaBoxManager.get_vm(vm_id)
                 if vm_rec:
                     machine_id = vm_rec.get("machineId", "")
-                    api_key = api_key or vm_rec.get("apiKey", "")
+                    api_key = api_key or _dec_api_secret(vm_rec.get("apiKey", ""))
 
             if machine_id and api_key:
                 headers = {
@@ -36935,13 +37163,13 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             vm_id = (body.get("vmId") or "").strip()
             existing_local_vm = next((v for v in (_sy_cfg.get("vms", []) or []) if isinstance(v, dict) and v.get("id") == vm_id), None)
             if not api_key and existing_local_vm:
-                api_key = existing_local_vm.get("apiKey", "")
+                api_key = _dec_api_secret(existing_local_vm.get("apiKey", ""))
                 machine_id = machine_id or existing_local_vm.get("machineId", "")
                 vm_name = vm_name or existing_local_vm.get("name", "")
             if not api_key and instabox_manager and vm_id:
                 vm_rec = instabox_manager.InstaBoxManager.get_vm(vm_id)
                 if vm_rec:
-                    api_key = vm_rec.get("apiKey", "")
+                    api_key = _dec_api_secret(vm_rec.get("apiKey", ""))
                     machine_id = machine_id or vm_rec.get("machineId", "")
                     vm_name = vm_name or vm_rec.get("name", "")
 
@@ -36999,7 +37227,13 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                         state = "suspended"
 
                     # Hormati recent mutation lock jika user baru saja klik Wake/Sleep/Reset
-                    mut_entry = _recent_vm_mutations.get(vm_id) if vm_id else None
+                    with _recent_vm_mutations_lock:
+                        _mut_raw = _recent_vm_mutations.get(vm_id) if vm_id else None
+                        mut_entry = (
+                            {"expires_at": _mut_raw.get("expires_at", 0), "patch": dict(_mut_raw.get("patch") or {})}
+                            if isinstance(_mut_raw, dict)
+                            else None
+                        )
                     last_reset_at = None
                     if mut_entry and time.time() < mut_entry.get("expires_at", 0):
                         mpatch = mut_entry.get("patch") or {}
@@ -37127,7 +37361,9 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                         pass
 
                     # Simpan hasil sinkronisasi ke cfg["vms"] agar loadVms (polling 4s) tidak menimpa runtimeMinutes ke 0!
-                    if existing_local_vm and config_manager and _deleted_vms_tombstone.get(vm_id, 0) <= time.time():
+                    with _deleted_vms_tombstone_lock:
+                        _not_tomb = _deleted_vms_tombstone.get(vm_id, 0) <= time.time()
+                    if existing_local_vm and config_manager and _not_tomb:
                         existing_local_vm["machineId"] = mid
                         existing_local_vm["status"] = "running" if is_running else "sleeping"
                         existing_local_vm["runtimeMinutes"] = runtime_mins
@@ -37136,7 +37372,7 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                         existing_local_vm["sshPort"] = conn_port or 2222
                         existing_local_vm["sshUser"] = conn_user or mid
                         existing_local_vm["telemetry"] = metrics_res
-                        config_manager.save_config(_sy_cfg)
+                        _save_config_with_encrypted_secrets(_sy_cfg)
 
                     self._send_json({
                         "success": True,
@@ -37284,12 +37520,6 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             self._send_json(update_res)
             return
 
-        if path in ("/api/update_download_status", "/api/update/status"):
-            snap = _snapshot_update_job_state()
-            snap["success"] = True
-            self._send_json(snap)
-            return
-
         if False and path == "/api/check_for_update_legacy":
             cfg = config_manager.load_or_create_config()
             repo_slug = cfg.get("github_repo", "Gibranibang/My-Server-beta")
@@ -37429,118 +37659,6 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
-        if path == "/api/open_log_file":
-
-
-
-
-
-
-
-            log_p = logger_manager.get_log_file_path()
-
-
-
-
-
-
-
-            if os.path.exists(log_p):
-
-
-
-
-
-
-
-                os.startfile(log_p)
-
-
-
-
-
-
-
-            self._send_json({"success": True})
-
-
-
-
-
-
-
-            return
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-        if path == "/api/open_log_folder":
-
-
-
-
-
-
-
-            log_d = logger_manager.get_configured_log_dir() if hasattr(logger_manager, "get_configured_log_dir") else (logger_manager.get_log_dir_path() if hasattr(logger_manager, "get_log_dir_path") else "")
-
-
-
-
-
-
-
-            if log_d and os.path.exists(log_d):
-
-
-
-
-
-
-
-                os.startfile(log_d)
-
-
-
-
-
-
-
-            self._send_json({"success": True})
-
-
-
-
-
-
-
-            return
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
         if path == "/api/open_changelog":
 
 
@@ -37607,11 +37725,6 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
         if path == "/api/get_server_details":
             self._send_json(get_server_details_data())
-            return
-
-        if path in ("/api/server/backend_status", "/api/server_backend_status"):
-            req_srv_id = (body.get("serverId") or body.get("server_id") or "").strip() or None if isinstance(body, dict) else None
-            self._send_json(_get_backend_health_info(force=True, target_server_id=req_srv_id, allow_remote=False))
             return
 
 
@@ -37967,7 +38080,8 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                                 )
                                 invalidate_active_route_cache()
                                 _clear_backend_http_pool()
-                                _backend_url_cache.clear()
+                                with _backend_url_cache_lock:
+                                    _backend_url_cache.clear()
                             except Exception as et_switch_err:
                                 logger_manager.log_error(f"[CoreService] Gagal beralih EasyTier ke server target: {et_switch_err}")
 
@@ -38109,7 +38223,8 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                 smb_mount_manager.clear_smb_share_cache()
                 smb_mount_manager.invalidate_smb_host_cache()
                 _clear_backend_http_pool()
-                _backend_url_cache.clear()
+                with _backend_url_cache_lock:
+                    _backend_url_cache.clear()
                 with _BACKEND_JWT_CACHE_LOCK:
                     _BACKEND_JWT_CACHE.clear()
                 _signal_sse_reconnect()
@@ -40026,6 +40141,28 @@ class CoreApiHandler(BaseHTTPRequestHandler):
 
 
 
+def _run_auto_clean_on_exit():
+    """Menjalankan pembersihan cache/artefak sementara saat keluar (idempotent)."""
+    global _auto_clean_on_exit_done
+    with _auto_clean_on_exit_lock:
+        if _auto_clean_on_exit_done:
+            return
+        _auto_clean_on_exit_done = True
+    try:
+        cfg_exit = config_manager.load_or_create_config() if config_manager else {}
+        if bool((cfg_exit or {}).get("auto_clean_cache", False)):
+            try:
+                clean_webview_cache()
+            except Exception:
+                pass
+            try:
+                cleanup_temp_update_artifacts()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
 def shutdown_background_daemons():
     """Melepaskan drive SMB MyServer terlebih dahulu lalu menghentikan EasyTier dan Syncthing lokal."""
     global _shutdown_daemons_done
@@ -40033,6 +40170,15 @@ def shutdown_background_daemons():
         if _shutdown_daemons_done:
             return
         _shutdown_daemons_done = True
+    try:
+        _run_auto_clean_on_exit()
+    except Exception:
+        pass
+    try:
+        if explorer_tab_reader is not None and hasattr(explorer_tab_reader, "shutdown"):
+            explorer_tab_reader.shutdown()
+    except Exception:
+        pass
     try:
         _prune_remote_open_cache()
     except Exception:
@@ -40072,6 +40218,27 @@ def shutdown_background_daemons():
             _local_st_daemon.stop(custom_port=st_port, api_key=st_key)
     except Exception as _st_err:
         logger_manager.log_error(f"[CoreService] Gagal menghentikan Syncthing lokal: {_st_err}")
+
+    try:
+        app_data = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "MyServer")
+        data_dir = config_manager.get_data_dir() if (config_manager and hasattr(config_manager, "get_data_dir")) else ""
+        stale_files = [
+            os.path.join(app_data, "core.port"),
+            os.path.join(app_data, "core.token"),
+        ]
+        if data_dir:
+            stale_files.extend([
+                os.path.join(data_dir, "core.port"),
+                os.path.join(data_dir, "core.token"),
+            ])
+        for sf in set(stale_files):
+            try:
+                if os.path.exists(sf):
+                    os.remove(sf)
+            except Exception:
+                pass
+    except Exception:
+        pass
 
 
 def parent_watchdog(parent_pid):
@@ -40343,8 +40510,9 @@ def _instabox_exec_keepalive(api_key, machine_id):
 
 def _instabox_release_lease(api_key, machine_id, vm_id=None):
     if vm_id:
-        _vm_daemon_state["last_lease"].pop(vm_id, None)
-        _vm_daemon_state["last_exec"].pop(vm_id, None)
+        with _vm_daemon_state_lock:
+            _vm_daemon_state["last_lease"].pop(vm_id, None)
+            _vm_daemon_state["last_exec"].pop(vm_id, None)
     return _instabox_lease_request(api_key, machine_id, method="DELETE")
 
 
@@ -40354,13 +40522,19 @@ def _instabox_maintain_keepalive(api_key, machine_id, vm_id, force=False):
         return res
     now_ts = time.time()
     key = str(vm_id or machine_id)
-    if force or (now_ts - _vm_daemon_state["last_lease"].get(key, 0.0) >= _INSTABOX_LEASE_RENEW_SEC):
+    with _vm_daemon_state_lock:
+        last_lease = _vm_daemon_state["last_lease"].get(key, 0.0)
+    if force or (now_ts - last_lease >= _INSTABOX_LEASE_RENEW_SEC):
         if _instabox_lease_request(api_key, machine_id, method="PUT", ttl_seconds=_INSTABOX_LEASE_TTL_SEC):
-            _vm_daemon_state["last_lease"][key] = now_ts
+            with _vm_daemon_state_lock:
+                _vm_daemon_state["last_lease"][key] = now_ts
             res["lease_sent"] = True
-    if force or (now_ts - _vm_daemon_state["last_exec"].get(key, 0.0) >= _INSTABOX_EXEC_KEEPALIVE_SEC):
+    with _vm_daemon_state_lock:
+        last_exec = _vm_daemon_state["last_exec"].get(key, 0.0)
+    if force or (now_ts - last_exec >= _INSTABOX_EXEC_KEEPALIVE_SEC):
         if _instabox_exec_keepalive(api_key, machine_id):
-            _vm_daemon_state["last_exec"][key] = now_ts
+            with _vm_daemon_state_lock:
+                _vm_daemon_state["last_exec"][key] = now_ts
             res["exec_sent"] = True
     return res
 
@@ -40427,7 +40601,9 @@ def vm_power_scheduler_loop():
                     if not isinstance(vm, dict):
                         continue
                     vm_id = str(vm.get("id") or "")
-                    if not vm_id or vm_id in _deleted_vms_tombstone:
+                    with _deleted_vms_tombstone_lock:
+                        _is_tomb_d = vm_id in _deleted_vms_tombstone
+                    if not vm_id or _is_tomb_d:
                         continue
                     # Isolasi: VM scope server dikontrol 100% oleh daemon backend ZimaOS
                     if vm.get("scope") == "server" or bool(vm.get("serverId")):
@@ -40435,7 +40611,13 @@ def vm_power_scheduler_loop():
 
                     # Terapkan mutasi terbaru bila ada agar daemon membaca status/toggle paling mutakhir
                     vm = _apply_recent_vm_mutation(dict(vm))
-                    recent_mut = _recent_vm_mutations.get(vm_id)
+                    with _recent_vm_mutations_lock:
+                        _rm_raw = _recent_vm_mutations.get(vm_id)
+                        recent_mut = (
+                            {"expires_at": _rm_raw.get("expires_at", 0), "patch": dict(_rm_raw.get("patch") or {})}
+                            if isinstance(_rm_raw, dict)
+                            else None
+                        )
                     in_power_grace = bool(
                         recent_mut
                         and now_ts < recent_mut.get("expires_at", 0)
@@ -40443,7 +40625,7 @@ def vm_power_scheduler_loop():
                     )
 
                     provider = str(vm.get("provider") or "instabox")
-                    api_key = str(vm.get("apiKey") or "").strip()
+                    api_key = _dec_api_secret(vm.get("apiKey"))
                     mid = str(vm.get("machineId") or "").strip()
                     if not mid:
                         ssh_u = str(vm.get("sshUser") or "").strip()
@@ -40453,9 +40635,11 @@ def vm_power_scheduler_loop():
                     patch = {}
 
                     # Sinkronisasi status & Keep-Alive untuk InstaBox
-                    last_ka = _vm_daemon_state["last_keepalive"].get(vm_id, 0.0)
+                    with _vm_daemon_state_lock:
+                        last_ka = _vm_daemon_state["last_keepalive"].get(vm_id, 0.0)
                     if provider == "instabox" and api_key and (now_ts - last_ka >= 45.0):
-                        _vm_daemon_state["last_keepalive"][vm_id] = now_ts
+                        with _vm_daemon_state_lock:
+                            _vm_daemon_state["last_keepalive"][vm_id] = now_ts
                         try:
                             headers = {
                                 "Authorization": f"Bearer {api_key}",
@@ -40640,21 +40824,31 @@ def vm_power_scheduler_loop():
                                 except Exception as e_res:
                                     logger_manager.log_warning(f"[VMDaemon] Auto-Restart gagal pada {vm.get('name')}: {e_res}")
 
-                    if patch and vm_id not in _deleted_vms_tombstone:
+                    with _deleted_vms_tombstone_lock:
+                        _not_tomb_d = vm_id not in _deleted_vms_tombstone
+                    if patch and _not_tomb_d:
                         daemon_patches[vm_id] = patch
 
                 if daemon_patches:
                     fresh_cfg = config_manager.load_or_create_config()
+                    with _deleted_vms_tombstone_lock:
+                        _tomb_keys = set(_deleted_vms_tombstone.keys())
                     fresh_vms = [
                         v for v in (fresh_cfg.get("vms", []) or [])
-                        if isinstance(v, dict) and v.get("id") not in _deleted_vms_tombstone
+                        if isinstance(v, dict) and v.get("id") not in _tomb_keys
                     ]
                     any_applied = False
                     for fv in fresh_vms:
                         fid = str(fv.get("id") or "")
                         if fid in daemon_patches:
                             # Jangan timpa status bila user baru saja melakukan aksi selama loop berjalan
-                            rm = _recent_vm_mutations.get(fid)
+                            with _recent_vm_mutations_lock:
+                                _rm_raw = _recent_vm_mutations.get(fid)
+                                rm = (
+                                    {"expires_at": _rm_raw.get("expires_at", 0), "patch": dict(_rm_raw.get("patch") or {})}
+                                    if isinstance(_rm_raw, dict)
+                                    else None
+                                )
                             rm_active = bool(rm and time.time() < rm.get("expires_at", 0))
                             rm_patch = (rm.get("patch") or {}) if rm_active else {}
                             p = daemon_patches[fid]
@@ -40686,7 +40880,7 @@ def vm_power_scheduler_loop():
                                     any_applied = True
                     if any_applied:
                         fresh_cfg["vms"] = fresh_vms
-                        config_manager.save_config(fresh_cfg)
+                        _save_config_with_encrypted_secrets(fresh_cfg)
         except Exception as e:
             logger_manager.log_debug(f"[VMDaemon] Loop warning: {e}")
         time.sleep(20.0)
@@ -40750,7 +40944,7 @@ def _backend_sse_listener_loop():
                 f"{b_url}/api/v1/events/stream",
                 headers=sse_headers,
             )
-            with urllib.request.urlopen(sse_req, timeout=45.0) as resp:
+            with _urlopen_with_backend_tls(sse_req, f"{b_url}/api/v1/events/stream", 45.0) as resp:
                 with _SSE_ACTIVE_RESP_LOCK:
                     _SSE_ACTIVE_RESP = resp
                     _SSE_CONNECTED_META = {"url": connected_url, "token": tok, "device_id": _sse_dev_id}
@@ -41884,21 +42078,6 @@ if __name__ == "__main__":
 
     try:
         import atexit as _atexit
-
-        def _run_auto_clean_on_exit():
-            try:
-                cfg_exit = config_manager.load_or_create_config() if config_manager else {}
-                if bool((cfg_exit or {}).get("auto_clean_cache", False)):
-                    try:
-                        clean_webview_cache()
-                    except Exception:
-                        pass
-                    try:
-                        cleanup_temp_update_artifacts()
-                    except Exception:
-                        pass
-            except Exception:
-                pass
 
         _atexit.register(_run_auto_clean_on_exit)
     except Exception:

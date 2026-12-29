@@ -1,0 +1,27 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "backend-window",
+  "description": "Restricted capability for backend-window (Backend bridge and scan folder commands only)",
+  "local": true,
+  "windows": [
+    "backend-window"
+  ],
+  "permissions": [
+    "core:default",
+    "allow-open-in-browser",
+    "allow-hide-backend-window",
+    "allow-open-backend-window-with-intent",
+    "allow-take-backend-open-intent",
+    "allow-get-backend-bootstrap",
+    "allow-sync-backend-profiles",
+    "allow-resolve-active-backend-route",
+    "allow-set-backend-route-preference",
+    "allow-update-backend-route-config",
+    "allow-get-desktop-scan-default-dir",
+    "allow-pick-desktop-folder",
+    "allow-save-desktop-base64-file",
+    "allow-open-desktop-folder",
+    "deny-call-core-api",
+    "deny-exit-app"
+  ]
+}

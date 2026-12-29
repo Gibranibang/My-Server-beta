@@ -8,12 +8,17 @@ Example: py -3 sync_version.py 3.10.23 Beta
 import sys
 import re
 import os
+from datetime import date
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 def sync_version(version_str, channel="Beta"):
     clean_ver = version_str.strip().lstrip('v')
-    print(f"[*] Menyelaraskan versi MyServer ke: v{clean_ver} ({channel})")
+    raw_channel = str(channel or "Beta").strip()
+    is_beta = raw_channel.lower() == "beta"
+    channel_label = "Beta" if is_beta else ("Stable" if raw_channel.lower() == "stable" else raw_channel)
+    core_suffix = "-beta" if is_beta else ""
+    print(f"[*] Menyelaraskan versi MyServer ke: v{clean_ver} ({channel_label})")
 
     # 1. myserver_core_service.py (Main & Sandbox)
     for rel_path in ["myserver_core_service.py", os.path.join("sandbox", "myserver_core_service.py")]:
@@ -26,14 +31,14 @@ def sync_version(version_str, channel="Beta"):
             if 'APP_VERSION_NUMBER =' not in c:
                 c = re.sub(
                     r'(CORE_VERSION\s*=\s*["\'][^"\']+["\'])',
-                    f'APP_VERSION_NUMBER = "{clean_ver}"\nCORE_VERSION = f"{{APP_VERSION_NUMBER}}-beta"\nAPP_FULL_VERSION = f"MyServer v{{APP_VERSION_NUMBER}} [{channel}]"',
+                    f'APP_VERSION_NUMBER = "{clean_ver}"\nCORE_VERSION = f"{{APP_VERSION_NUMBER}}{core_suffix}"\nAPP_FULL_VERSION = f"MyServer v{{APP_VERSION_NUMBER}} [{channel_label}]"',
                     c,
                     count=1
                 )
             else:
                 c = re.sub(r'APP_VERSION_NUMBER\s*=\s*["\'][^"\']+["\']', f'APP_VERSION_NUMBER = "{clean_ver}"', c)
-                c = re.sub(r'CORE_VERSION\s*=\s*["\'][^"\']+["\']', f'CORE_VERSION = f"{{APP_VERSION_NUMBER}}-beta"', c)
-                c = re.sub(r'APP_FULL_VERSION\s*=\s*["\'][^"\']+["\']', f'APP_FULL_VERSION = f"MyServer v{{APP_VERSION_NUMBER}} [{channel}]"', c)
+                c = re.sub(r'CORE_VERSION\s*=\s*["\'][^"\']+["\']', f'CORE_VERSION = f"{{APP_VERSION_NUMBER}}{core_suffix}"', c)
+                c = re.sub(r'APP_FULL_VERSION\s*=\s*["\'][^"\']+["\']', f'APP_FULL_VERSION = f"MyServer v{{APP_VERSION_NUMBER}} [{channel_label}]"', c)
             
             # Replace hardcoded versions in getServerDetails, check_update, etc.
             c = re.sub(r'"appVersion":\s*["\'][0-9\.]+["\']', '"appVersion": APP_VERSION_NUMBER', c)
@@ -110,7 +115,7 @@ def sync_version(version_str, channel="Beta"):
         with open(iss_p, "r", encoding="utf-8") as f:
             c = f.read()
         c = re.sub(r'#define MyAppVersion\s*"[0-9\.]+"', f'#define MyAppVersion "{clean_ver}"', c)
-        c = re.sub(r'OutputBaseFilename=MyServer-v[0-9\.]+-Beta-Setup', f'OutputBaseFilename=MyServer-v{clean_ver}-Beta-Setup', c)
+        c = re.sub(r'OutputBaseFilename=MyServer-v[0-9\.]+-(?:Beta|Stable)-Setup', f'OutputBaseFilename=MyServer-v{clean_ver}-{channel_label}-Setup', c)
         with open(iss_p, "w", encoding="utf-8") as f:
             f.write(c)
         print(f"  [v] installer.iss tersinkronisasi.")
@@ -131,8 +136,8 @@ def sync_version(version_str, channel="Beta"):
         if f'"version": "{clean_ver}"' not in c:
             new_entry = f'''    {{
         "version": "{clean_ver}",
-        "channel": "{channel}",
-        "date": "2026-10-30",
+        "channel": "{channel_label}",
+        "date": "{date.today().isoformat()}",
         "highlights": [
             "Dekopel total arsitektur loading skeleton: Telemetri Monitoring (TrayDock) vs Menu Utama (HomeView) berjalan mandiri & paralel berbasis Data-Ready Trigger nyata.",
             "Perbaikan hilangnya animated skeleton pada cold-start (TrayDock scanning wave aktif sejak milidetik pertama).",

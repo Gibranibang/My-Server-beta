@@ -67,6 +67,19 @@ class _FakeChannel:
         return self._exit_status
 
 
+class _FakeStdin:
+    def __init__(self, record):
+        self.record = record
+        self.channel = _FakeChannel(exit_status=0)
+        self.channel.shutdown_write = lambda: None
+
+    def write(self, data):
+        self.record.setdefault("stdin_writes", []).append(data)
+
+    def flush(self):
+        return None
+
+
 class _FakeStream:
     def __init__(self, data=b"", exit_status=0):
         self._data = data
@@ -123,18 +136,18 @@ def _build_fake_paramiko(record, connect_hook=None):
             record["exec_cmds"].append(cmd)
             if "wc -c" in cmd:
                 return (
-                    _FakeStream(b""),
+                    _FakeStdin(record),
                     _FakeStream(b"2048\n", exit_status=0),
                     _FakeStream(b""),
                 )
             if "install_zimaos.sh" in cmd and record.get("sudo_auth_fail"):
                 return (
-                    _FakeStream(b""),
+                    _FakeStdin(record),
                     _FakeStream(b"", exit_status=1),
                     _FakeStream(b"sudo: 1 incorrect password attempt\n"),
                 )
             return (
-                _FakeStream(b""),
+                _FakeStdin(record),
                 _FakeStream(b"Install OK\n", exit_status=0),
                 _FakeStream(b""),
             )
@@ -207,7 +220,7 @@ class BackendActionWizardTests(unittest.TestCase):
             f.write(b"\x1f\x8bdummy")
 
         cfg = config_manager.load_or_create_config()
-        cfg["github_repo"] = "custom-org/custom-repo"
+        cfg["backend_github_repo"] = "custom-org/custom-repo"
         config_manager.save_config(cfg)
 
         ssh_record = {"connect_calls": [], "sftp_puts": [], "exec_cmds": []}
@@ -235,8 +248,8 @@ class BackendActionWizardTests(unittest.TestCase):
         self.assertEqual(len(curl_cmds), 1)
         self.assertIn(shlex.quote(expected_url), curl_cmds[0])
 
-        # Invalid github_repo slug rejected
-        cfg["github_repo"] = "../evil/traversal"
+        # Invalid backend_github_repo slug rejected
+        cfg["backend_github_repo"] = "../evil/traversal"
         config_manager.save_config(cfg)
         with patch.dict(sys.modules, {"paramiko": fake_paramiko}):
             bad = core.handle_remote_backend_action(
@@ -322,7 +335,9 @@ class BackendActionWizardTests(unittest.TestCase):
 
         all_cmds = "\n".join(ssh_record["exec_cmds"])
         self.assertNotIn("$(id)", all_cmds)
-        self.assertIn(shlex.quote(secret_ssh_pw), all_cmds)
+        self.assertNotIn(secret_ssh_pw, all_cmds)
+        self.assertNotIn(shlex.quote(secret_ssh_pw), all_cmds)
+        self.assertIn(f"{secret_ssh_pw}\n", "".join(ssh_record.get("stdin_writes", [])))
 
         # Password must never appear in response payload or logs
         self.assertNotIn(secret_ssh_pw, json.dumps(res_ok))

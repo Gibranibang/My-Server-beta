@@ -89,6 +89,24 @@ class InstaBoxManager:
             return config_manager.save_config(cfg)
         return False
 
+    @staticmethod
+    def _enc_api_key(raw_key):
+        s = str(raw_key or "").strip()
+        if not s:
+            return ""
+        if config_manager and hasattr(config_manager, "encrypt_credential"):
+            return config_manager.encrypt_credential(s)
+        return s
+
+    @staticmethod
+    def _dec_api_key(stored_key):
+        s = str(stored_key or "").strip()
+        if not s:
+            return ""
+        if config_manager and hasattr(config_manager, "decrypt_credential"):
+            return config_manager.decrypt_credential(s).strip()
+        return s
+
     @classmethod
     def list_vms(cls):
         """
@@ -101,7 +119,10 @@ class InstaBoxManager:
         for v in (cfg.get("vms", []) or []) + (cfg.get("instabox_vms", []) or []):
             if isinstance(v, dict) and v.get("id") and v.get("id") not in seen:
                 seen.add(v.get("id"))
-                vms.append(v)
+                v_copy = dict(v)
+                if "apiKey" in v_copy and v_copy.get("apiKey"):
+                    v_copy["apiKey"] = cls._dec_api_key(v_copy.get("apiKey"))
+                vms.append(v_copy)
         return vms
 
     @classmethod
@@ -135,11 +156,12 @@ class InstaBoxManager:
 
         vm_id = vm_data.get("id") or f"vm-{uuid.uuid4().hex[:8]}"
         provider = vm_data.get("provider") or "instabox"
+        plain_api_key = str(vm_data.get("apiKey", "") or "").strip()
         new_vm = {
             "id": vm_id,
             "name": vm_data.get("name") or ("InstaBox Cloud VM" if provider == "instabox" else "Linux VPS"),
             "provider": provider,
-            "apiKey": vm_data.get("apiKey", "").strip(),
+            "apiKey": cls._enc_api_key(plain_api_key) if plain_api_key else "",
             "machineId": vm_data.get("machineId", "").strip(),
             "ip": vm_data.get("ip", "").strip(),
             "sshPort": int(vm_data.get("sshPort") or (2222 if provider == "instabox" else 22)),
@@ -161,7 +183,9 @@ class InstaBoxManager:
         cfg["instabox_vms"] = vms
         cls._save_config(cfg)
         logger.log_info(f"[InstaBox] Virtual Machine '{new_vm['name']}' ({vm_id}) berhasil ditambahkan.")
-        return new_vm
+        out_vm = dict(new_vm)
+        out_vm["apiKey"] = plain_api_key
+        return out_vm
 
     @classmethod
     def update_vm(cls, vm_id, updates):
@@ -189,7 +213,10 @@ class InstaBoxManager:
                 if isinstance(v, dict) and v.get("id") == vm_id:
                     for f in allowed_fields:
                         if f in updates:
-                            v[f] = updates[f]
+                            if f == "apiKey":
+                                v[f] = cls._enc_api_key(updates[f])
+                            else:
+                                v[f] = updates[f]
                     if target is None:
                         target = v
 
@@ -198,7 +225,10 @@ class InstaBoxManager:
 
         cls._save_config(cfg)
         logger.log_info(f"[InstaBox] Virtual Machine '{vm_id}' berhasil diperbarui.")
-        return target
+        out_target = dict(target)
+        if "apiKey" in out_target and out_target.get("apiKey"):
+            out_target["apiKey"] = cls._dec_api_key(out_target.get("apiKey"))
+        return out_target
 
     @classmethod
     def delete_vm(cls, vm_id):

@@ -20,6 +20,7 @@
 
   var desktopState = {
     bootstrapped: false,
+    authChecked: false,
     proxyBaseUrl: '',
     servers: [],
     activeServerId: '',
@@ -845,6 +846,18 @@
     } catch (_) {}
   }
 
+  function invokeTauriCmd(cmd, args) {
+    try {
+      if (window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function') {
+        return window.__TAURI__.core.invoke(cmd, args || {});
+      }
+      if (window.__TAURI_INTERNALS__ && typeof window.__TAURI_INTERNALS__.invoke === 'function') {
+        return window.__TAURI_INTERNALS__.invoke(cmd, args || {});
+      }
+    } catch (_) {}
+    return Promise.resolve(null);
+  }
+
   function handleBackendOpenIntent(intent) {
     if (!intent || typeof intent !== 'object') return;
     var action = String(intent.action || '').trim().toLowerCase();
@@ -856,8 +869,8 @@
     try {
       if (isDir) {
         window.location.hash = '#view=explorer&path=' + encodeURIComponent(relPath);
-        if (typeof navigateToPath === 'function') {
-          navigateToPath(relPath);
+        if (typeof navigatePath === 'function') {
+          navigatePath(relPath);
         }
       } else {
         window.location.hash = '#view=explorer&open=' + encodeURIComponent(relPath) + (startSec > 0 ? '&t=' + startSec : '');
@@ -874,7 +887,10 @@
     mountRoutePill();
 
     if (!window.MyServerDesktopBridge || !window.MyServerDesktopBridge.isNativeTauri()) {
-      if (typeof checkAuthOnLoad === 'function') checkAuthOnLoad();
+      var webAuthPromise = (typeof checkAuthOnLoad === 'function')
+        ? Promise.resolve().then(function () { return checkAuthOnLoad(); }).catch(function () {})
+        : Promise.resolve();
+      webAuthPromise.then(function () { desktopState.authChecked = true; });
       return;
     }
 
@@ -900,20 +916,37 @@
       })
       .catch(function () {})
       .then(function () {
-        if (typeof checkAuthOnLoad === 'function') checkAuthOnLoad();
+        if (typeof checkAuthOnLoad === 'function') {
+          return Promise.resolve().then(function () { return checkAuthOnLoad(); }).catch(function () {});
+        }
+        return undefined;
+      })
+      .then(function () {
+        desktopState.authChecked = true;
+        return invokeTauriCmd('take_backend_open_intent', {}).catch(function () { return null; });
+      })
+      .then(function (rustPending) {
+        var pending = rustPending || null;
         try {
           if (window.MyServerDesktopBridge && typeof window.MyServerDesktopBridge.consumePendingOpenIntent === 'function') {
-            var pending = window.MyServerDesktopBridge.consumePendingOpenIntent();
-            if (pending) {
-              setTimeout(function () { handleBackendOpenIntent(pending); }, 120);
-            }
+            var memPending = window.MyServerDesktopBridge.consumePendingOpenIntent();
+            if (!pending && memPending) pending = memPending;
           }
         } catch (_) {}
+        if (pending) {
+          setTimeout(function () { handleBackendOpenIntent(pending); }, 120);
+        }
       });
   }
 
   window.addEventListener('myserver:open-intent', function (ev) {
-    handleBackendOpenIntent(ev && ev.detail ? ev.detail : null);
+    var detail = ev && ev.detail ? ev.detail : null;
+    if (!desktopState.authChecked) {
+      if (detail) window.__MYSERVER_PENDING_OPEN_INTENT__ = detail;
+      return;
+    }
+    invokeTauriCmd('take_backend_open_intent', {}).catch(function () {});
+    handleBackendOpenIntent(detail);
   });
 
   window.addEventListener('myserver:backend-route-changed', function (ev) {

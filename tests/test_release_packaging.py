@@ -304,7 +304,12 @@ class TestReleasePackaging(unittest.TestCase):
                 self.assertIn("ZeroTier One", msg)
                 self.assertTrue(os.path.isfile(bundled_msi))
                 ps_command = m_run.call_args[0][0][-1]
-                self.assertIn(bundled_msi, ps_command)
+                self.assertIn("$env:MYSERVER_ZT_MSI", ps_command)
+                self.assertNotIn(bundled_msi, ps_command)
+                self.assertEqual(
+                    m_run.call_args.kwargs.get("env", {}).get("MYSERVER_ZT_MSI"),
+                    bundled_msi,
+                )
 
 
 if __name__ == "__main__":

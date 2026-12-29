@@ -1,4 +1,4 @@
-export type ViewId = "home" | "files" | "backup" | "backup_settings" | "apps" | "settings" | "power" | "server" | "vm"
+export type ViewId = "home" | "files" | "backup" | "backup_settings" | "apps" | "settings" | "power" | "server" | "vm" | "screen"
 
 export interface VmAutoRestartSchedule {
   enabled: boolean

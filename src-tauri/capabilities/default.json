@@ -39,6 +39,15 @@
     "allow-get-desktop-scan-default-dir",
     "allow-pick-desktop-folder",
     "allow-save-desktop-base64-file",
-    "allow-open-desktop-folder"
+    "allow-open-desktop-folder",
+    "allow-screen-host-status",
+    "allow-screen-host-start",
+    "allow-screen-host-stop",
+    "allow-screen-host-generate-pin",
+    "allow-screen-host-decide-session",
+    "allow-screen-host-kick-session",
+    "allow-screen-host-list-trusted-peers",
+    "allow-screen-host-revoke-trusted-peer",
+    "allow-open-screen-viewer-window"
   ]
 }

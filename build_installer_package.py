@@ -22,7 +22,7 @@ import zipfile
 BASE_BETA = os.path.dirname(os.path.abspath(__file__))
 DIST_DIR = os.path.join(BASE_BETA, "dist")
 STAGING_DIR = os.path.join(DIST_DIR, "staging_payload")
-VERSION = "5.6.9"
+VERSION = "5.6.10"
 APP_NAME = "My-Server by algitha BETA"
 
 ZEROTIER_MSI_FILENAME = "ZeroTier One.msi"
@@ -75,6 +75,28 @@ def find_tauri_binary(base_dir=BASE_BETA):
     if existing:
         return max(existing, key=os.path.getmtime)
     return candidates[0]
+
+
+def find_screen_sidecar_binary(base_dir=BASE_BETA):
+    """Menemukan biner sidecar Rust Screen Stream (myserver-screen.exe)."""
+    candidates = [
+        os.path.join(base_dir, "src-tauri", "target", "release", "myserver-screen.exe"),
+        os.path.join(base_dir, "bin", "myserver-screen.exe"),
+    ]
+    existing = [p for p in candidates if os.path.exists(p)]
+    if existing:
+        return max(existing, key=os.path.getmtime)
+    return candidates[0]
+
+
+def stage_screen_sidecar_binary(base_dir, staging_dir, src_exe=None):
+    """Menyalin sidecar myserver-screen.exe ke root staging tanpa duplikasi."""
+    exe_path = src_exe or find_screen_sidecar_binary(base_dir)
+    if not os.path.isfile(exe_path):
+        raise FileNotFoundError(f"Biner Screen Stream sidecar tidak ditemukan: {exe_path}")
+    dst_exe = os.path.join(staging_dir, "myserver-screen.exe")
+    shutil.copy2(exe_path, dst_exe)
+    return dst_exe
 
 
 def find_core_artifact(base_dir=BASE_BETA):
@@ -393,10 +415,14 @@ Filename: "{{sys}}\\sc.exe"; Parameters: "config ZeroTierOneService start= auto"
 Filename: "{{sys}}\\sc.exe"; Parameters: "start ZeroTierOneService"; Flags: runhidden waituntilterminated
 Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall delete rule name=\"\"MyServer Desktop Core UDP\"\""; Flags: runhidden waituntilterminated
 Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall add rule name=\"\"MyServer Desktop Core UDP\"\" dir=in action=allow program=\"\"{{app}}\\myserver-core.exe\"\" enable=yes profile=any protocol=UDP"; Flags: runhidden waituntilterminated
-Filename: "{{app}}\\{{#MyAppExeName}}"; Description: "{{cm:LaunchProgram,{{#MyAppName}}}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall delete rule name=\"\"MyServer Screen Stream UDP\"\""; Flags: runhidden waituntilterminated
+Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall add rule name=\"\"MyServer Screen Stream UDP\"\" dir=in action=allow program=\"\"{{app}}\\myserver-screen.exe\"\" enable=yes profile=any protocol=UDP"; Flags: runhidden waituntilterminated
+Filename: "{{app}}\\{{#MyAppExeName}}"; Description: "{{cm:LaunchProgram,{{#MyAppName}}}}"; WorkingDir: "{{app}}"; Flags: nowait postinstall skipifsilent shellexec runasoriginaluser; Check: not IsAppRunAsAdminSet
+Filename: "{{app}}\\{{#MyAppExeName}}"; Description: "{{cm:LaunchProgram,{{#MyAppName}}}}"; WorkingDir: "{{app}}"; Flags: nowait postinstall skipifsilent shellexec runascurrentuser; Check: IsAppRunAsAdminSet
 
 [UninstallRun]
 Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall delete rule name=\"\"MyServer Desktop Core UDP\"\""; Flags: runhidden waituntilterminated
+Filename: "{{sys}}\\netsh.exe"; Parameters: "advfirewall firewall delete rule name=\"\"MyServer Screen Stream UDP\"\""; Flags: runhidden waituntilterminated
 Filename: "{{sys}}\\schtasks.exe"; Parameters: "/Delete /TN \"\"MyServerCompanionAutoStart\"\" /F"; Flags: runhidden waituntilterminated
 
 [Code]
@@ -445,6 +471,28 @@ begin
     Result := S;
 end;
 
+function IsAppRunAsAdminSet(): Boolean;
+var
+  ExePath: String;
+  LayersVal: String;
+begin
+  Result := False;
+  ExePath := ExpandConstant('{{app}}\\{{#MyAppExeName}}');
+  if RegQueryStringValue(HKCU, 'Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers', ExePath, LayersVal) then
+  begin
+    if Pos('RUNASADMIN', Uppercase(LayersVal)) > 0 then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+  if RegQueryStringValue(HKLM, 'Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers', ExePath, LayersVal) then
+  begin
+    if Pos('RUNASADMIN', Uppercase(LayersVal)) > 0 then
+      Result := True;
+  end;
+end;
+
 function GetInstallDir(Param: String): String;
 begin
   if DetectedPath <> '' then
@@ -485,7 +533,7 @@ begin
   TryGracefulAppShutdown();
   Exec(
     AddBackslash(ExpandConstant('{{sys}}')) + 'taskkill.exe',
-    '/F /IM MyServer-Beta.exe /IM MyServer.exe /IM myserver-core.exe /IM syncthing.exe /IM easytier-core.exe /IM easytier-cli.exe',
+    '/F /IM MyServer-Beta.exe /IM MyServer.exe /IM myserver-core.exe /IM myserver-screen.exe /IM syncthing.exe /IM easytier-core.exe /IM easytier-cli.exe',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,
@@ -644,6 +692,12 @@ def main(argv=None):
     os.makedirs(os.path.join(STAGING_DIR, "bin"), exist_ok=True)
 
     shutil.copy2(src_tauri_exe, os.path.join(STAGING_DIR, "MyServer-Beta.exe"))
+    try:
+        staged_screen_exe = stage_screen_sidecar_binary(BASE_BETA, STAGING_DIR)
+        print(f"  [v] Screen Stream Sidecar staged: {staged_screen_exe} ({os.path.getsize(staged_screen_exe):,} bytes)")
+    except FileNotFoundError as exc:
+        print(f"  [X] ERROR: {exc}")
+        return 1
     try:
         staged_core_exe = stage_core_artifact(core_mode, src_core_path, STAGING_DIR)
         print(f"  [v] Core Service staged ({core_mode}): {staged_core_exe}")

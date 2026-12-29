@@ -26,6 +26,7 @@ import PowerView from "./views/PowerView"
 import SettingsView from "./views/SettingsView"
 import ServerView from "./views/ServerView"
 import VmManagerView from "./views/VmManagerView"
+import ScreenStreamView from "./views/ScreenStreamView"
 import type { ViewProps } from "./views/shared"
 import { getCompanionApi } from "./api"
 
@@ -89,6 +90,7 @@ const VIEWS: Record<ViewId, ComponentType<ViewProps>> = {
   power: PowerView,
   server: ServerView,
   vm: VmManagerView,
+  screen: ScreenStreamView,
 }
 
 function getViewHeader(view: Exclude<ViewId, "home">, t: (k: string, f?: string) => string) {
@@ -132,6 +134,11 @@ function getViewHeader(view: Exclude<ViewId, "home">, t: (k: string, f?: string)
       return {
         title: t("view_vm_title", "VM Manager"),
         subtitle: t("view_vm_sub", "InstaBox & Antigravity Remote"),
+      }
+    case "screen":
+      return {
+        title: t("view_screen_title", "Screen Stream"),
+        subtitle: t("view_screen_sub", "Remote PC & Mirror HP"),
       }
   }
 }

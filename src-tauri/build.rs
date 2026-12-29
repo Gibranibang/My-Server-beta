@@ -30,6 +30,15 @@ const APP_COMMANDS: &[&str] = &[
   "pick_desktop_folder",
   "save_desktop_base64_file",
   "open_desktop_folder",
+  "screen_host_status",
+  "screen_host_start",
+  "screen_host_stop",
+  "screen_host_generate_pin",
+  "screen_host_decide_session",
+  "screen_host_kick_session",
+  "screen_host_list_trusted_peers",
+  "screen_host_revoke_trusted_peer",
+  "open_screen_viewer_window",
 ];
 
 fn main() {

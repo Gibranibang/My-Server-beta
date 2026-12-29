@@ -359,7 +359,7 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertIn('Z:\\"', tests_src)
 
     def test_09_cargo_toml_declares_expected_proxy_and_shell_crates(self):
-        deps_section = self.cargo_toml.split("[dependencies]", 1)[1]
+        deps_section = self.cargo_toml.split("[dependencies]", 1)[1].split("\n[", 1)[0]
         dep_names = sorted(
             line.split("=", 1)[0].strip()
             for line in deps_section.splitlines()
@@ -369,18 +369,30 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
             dep_names,
             [
                 "axum",
+                "base64",
+                "ed25519-dalek",
+                "futures-util",
                 "log",
+                "mousiki",
+                "myserver-stream-proto",
+                "rand",
                 "reqwest",
                 "serde",
                 "serde_json",
+                "sha2",
+                "str0m",
                 "tauri",
                 "tauri-plugin-log",
                 "tauri-plugin-single-instance",
                 "tokio",
+                "tokio-tungstenite",
                 "tower-http",
                 "url",
             ],
         )
+        self.assertIn('name = "myserver-screen"', self.cargo_toml)
+        self.assertIn("[target.'cfg(windows)'.dependencies]", self.cargo_toml)
+        self.assertIn('windows = { version = "0.62"', self.cargo_toml)
 
     def test_10_backend_window_proxy_and_routes_contract(self):
         routes_path = os.path.join(REPO_ROOT, "src-tauri", "src", "backend_routes.rs")

@@ -3,7 +3,7 @@
 ; Industry Standard Windows Setup Engine
 
 #define MyAppName "My-Server by algitha BETA"
-#define MyAppVersion "5.6.9"
+#define MyAppVersion "5.6.10"
 #define MyAppPublisher "Algitha Project"
 #define MyAppURL "https://github.com/Gibranibang/My-Server-beta"
 #define MyAppExeName "MyServer-Beta.exe"
@@ -21,7 +21,7 @@ DefaultDirName={code:GetInstallDir}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=dist
-OutputBaseFilename=MyServer-v5.6.9-Beta-Setup
+OutputBaseFilename=MyServer-v5.6.10-Beta-Setup
 SetupIconFile=app_icon.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -116,11 +116,14 @@ Filename: "{sys}\sc.exe"; Parameters: "config ZeroTierOneService start= auto"; F
 Filename: "{sys}\sc.exe"; Parameters: "start ZeroTierOneService"; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Desktop Core UDP"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MyServer Desktop Core UDP"" dir=in action=allow program=""{app}\myserver-core.exe"" enable=yes profile=any protocol=UDP"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Screen Stream UDP"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""MyServer Screen Stream UDP"" dir=in action=allow program=""{app}\myserver-screen.exe"" enable=yes profile=any protocol=UDP"; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent shellexec runasoriginaluser; Check: not IsAppRunAsAdminSet
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent shellexec runascurrentuser; Check: IsAppRunAsAdminSet
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Desktop Core UDP"""; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MyServer Screen Stream UDP"""; Flags: runhidden waituntilterminated
 Filename: "{sys}\schtasks.exe"; Parameters: "/Delete /TN ""MyServerCompanionAutoStart"" /F"; Flags: runhidden waituntilterminated
 
 [Code]
@@ -231,7 +234,7 @@ begin
   TryGracefulAppShutdown();
   Exec(
     AddBackslash(ExpandConstant('{sys}')) + 'taskkill.exe',
-    '/F /IM MyServer-Beta.exe /IM MyServer.exe /IM myserver-core.exe /IM syncthing.exe /IM easytier-core.exe /IM easytier-cli.exe',
+    '/F /IM MyServer-Beta.exe /IM MyServer.exe /IM myserver-core.exe /IM myserver-screen.exe /IM syncthing.exe /IM easytier-core.exe /IM easytier-cli.exe',
     '',
     SW_HIDE,
     ewWaitUntilTerminated,

@@ -9,6 +9,7 @@ import {
   ExternalLink,
   Globe,
   HardDrive,
+  Monitor,
   MoreVertical,
   Play,
   Plus,
@@ -21,7 +22,7 @@ import {
 import { FooterStatus, TrayChip } from "../FlyoutShell"
 import { SERVER_IP, SERVER_URL, useCompanion, useNotice } from "../store"
 import { Button, Card, Chip, IconBadge, Mono, StatusDot, cx } from "../ui"
-import { ViewBody } from "./shared"
+import { ViewBody, type ViewProps } from "./shared"
 import type { WebApp } from "../types"
 
 function isPrivateOrLocalHost(hostname: string): boolean {
@@ -115,7 +116,7 @@ function getAppFallbackVisuals(name: string): {
   return { icon: Globe, tone: "info" }
 }
 
-export default function AppsView() {
+export default function AppsView({ go }: ViewProps) {
   const {
     isOnline,
     webApps,
@@ -277,6 +278,10 @@ export default function AppsView() {
             </span>
           </div>
           <div className="flex items-center gap-1 shrink-0">
+            <button type="button" onClick={() => go("screen")} className="h-[23px] px-2.5 flex items-center gap-1 rounded-full bg-brand-soft hover:brightness-95 text-brand-ink text-[10.5px] font-semibold transition cursor-pointer select-none">
+              <Monitor className="size-3" />
+              <span>{t("screen_stream_btn", "Screen")}</span>
+            </button>
             <button
               type="button"
               onClick={() => setIsAdding(!isAdding)}

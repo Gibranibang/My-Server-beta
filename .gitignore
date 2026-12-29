@@ -31,6 +31,8 @@ src-tauri/target/
 
 # Binaries, tools & obsolete directories
 bin/
+!src-tauri/src/bin/
+!src-tauri/src/bin/**
 tools/
 ui/mini_tray/
 

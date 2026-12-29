@@ -84,6 +84,9 @@ jobs:
           if (-not (Test-Path "target\release\MyServer-Beta.exe")) {
             throw "MyServer-Beta.exe was not generated"
           }
+          if (-not (Test-Path "target\release\myserver-screen.exe")) {
+            throw "myserver-screen.exe was not generated"
+          }
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -341,6 +344,7 @@ jobs:
           certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
           files: |
             ${{ github.workspace }}\src-tauri\target\release\MyServer-Beta.exe
+            ${{ github.workspace }}\src-tauri\target\release\myserver-screen.exe
             ${{ github.workspace }}\dist\myserver-core\myserver-core.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
@@ -362,7 +366,7 @@ jobs:
           if (-not $signtool) {
             throw "signtool.exe not found in Windows Kits"
           }
-          foreach ($target in @("src-tauri\target\release\MyServer-Beta.exe", "dist\myserver-core\myserver-core.exe")) {
+          foreach ($target in @("src-tauri\target\release\MyServer-Beta.exe", "src-tauri\target\release\myserver-screen.exe", "dist\myserver-core\myserver-core.exe")) {
             & $signtool.FullName sign /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 /f $pfxPath /p $env:WINDOWS_SIGNING_CERT_PASSWORD $target
             if ($LASTEXITCODE -ne 0) {
               throw "signtool.exe failed signing $target"
@@ -402,6 +406,7 @@ jobs:
             "dist\MyServer-Setup.exe",
             "dist\SHA256SUMS.txt",
             "dist\staging_payload\myserver-core.exe",
+            "dist\staging_payload\myserver-screen.exe",
             "dist\staging_payload\_internal",
             "dist\staging_payload\resources\deps\easytier\win32\x64\WinDivert64.sys",
             "dist\staging_payload\resources\deps\zerotier\ZeroTier One.msi",
@@ -443,6 +448,7 @@ jobs:
           $ver = "${{ steps.meta.outputs.version }}"
           $signedTargets = @(
             "src-tauri\target\release\MyServer-Beta.exe",
+            "src-tauri\target\release\myserver-screen.exe",
             "dist\myserver-core\myserver-core.exe",
             "dist\MyServer-v$ver-Beta-Setup.exe",
             "dist\MyServer-Setup.exe"

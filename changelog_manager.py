@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.10",
+        "channel": "Beta",
+        "date": "2026-12-29",
+        "highlights": [
+            "Menambahkan fitur Screen Stream (Remote PC & Mirror HP) dengan engine media 100% Rust (sidecar myserver-screen.exe + protokol myserver-stream-proto).",
+            "Menyajikan menu Screen Stream full-screen (#screenStreamView) mengikuti design system My-Server dengan tombol Connect di bawah tiap kartu perangkat, PIN lintas akun, Trusted Devices, dan Doto Telemetry HUD.",
+            "Sinkronisasi Backend v3.8.8 dan penambahan tampilan Screen Stream di Desktop Companion UI."
+        ]
+    },
+    {
         "version": "5.6.9",
         "channel": "Beta",
         "date": "2026-12-29",

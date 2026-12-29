@@ -1,6 +1,8 @@
 mod backend_proxy;
 mod backend_routes;
 mod explorer_hook;
+pub mod screen_host;
+mod screen_supervisor;
 mod wizard_state;
 
 use tauri::{
@@ -458,6 +460,7 @@ fn exit_app(window: WebviewWindow, app_handle: AppHandle) {
     }
     trace_log("cmd: exit_app");
     explorer_hook::stop_explorer_hook();
+    screen_supervisor::shutdown_supervisor(&app_handle);
     ALLOW_EXIT.store(true, Ordering::SeqCst);
     app_handle.exit(0);
 }
@@ -2046,6 +2049,81 @@ fn set_explorer_hotkey_enabled(enabled: bool) -> Result<bool, String> {
     Ok(explorer_hook::is_explorer_hotkey_enabled())
 }
 
+#[tauri::command]
+fn screen_host_status(
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+) -> screen_supervisor::ScreenHostStatus {
+    screen_supervisor::screen_host_status(state)
+}
+
+#[tauri::command]
+async fn screen_host_start(
+    app: AppHandle,
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+    options: Option<screen_supervisor::ScreenHostStartOptions>,
+) -> Result<screen_supervisor::ScreenHostStatus, String> {
+    screen_supervisor::screen_host_start(app, state, options).await
+}
+
+#[tauri::command]
+fn screen_host_stop(
+    app: AppHandle,
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+) -> Result<screen_supervisor::ScreenHostStatus, String> {
+    screen_supervisor::screen_host_stop(app, state)
+}
+
+#[tauri::command]
+async fn screen_host_generate_pin(
+    app: AppHandle,
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+    request: screen_supervisor::ScreenPinRequest,
+) -> Result<serde_json::Value, String> {
+    screen_supervisor::screen_host_generate_pin(app, state, request).await
+}
+
+#[tauri::command]
+fn screen_host_decide_session(
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+    session_id: String,
+    accepted: bool,
+    granted_mode: Option<String>,
+    reason: Option<String>,
+) -> Result<(), String> {
+    screen_supervisor::screen_host_decide_session(state, session_id, accepted, granted_mode, reason)
+}
+
+#[tauri::command]
+fn screen_host_kick_session(
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+    session_id: Option<String>,
+    reason: Option<String>,
+) -> Result<(), String> {
+    screen_supervisor::screen_host_kick_session(state, session_id, reason)
+}
+
+#[tauri::command]
+async fn screen_host_list_trusted_peers(app: AppHandle) -> Result<serde_json::Value, String> {
+    screen_supervisor::screen_host_list_trusted_peers(app).await
+}
+
+#[tauri::command]
+async fn screen_host_revoke_trusted_peer(
+    app: AppHandle,
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+    peer_id: i64,
+) -> Result<serde_json::Value, String> {
+    screen_supervisor::screen_host_revoke_trusted_peer(app, state, peer_id).await
+}
+
+#[tauri::command]
+fn open_screen_viewer_window(
+    app: AppHandle,
+    params: Option<serde_json::Value>,
+) -> Result<(), String> {
+    screen_supervisor::open_screen_viewer_window(app, params)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
@@ -2069,6 +2147,7 @@ pub fn run() {
         .manage(BackendWindowBoundsState::default())
         .manage(BackendPendingIntentState::default())
         .manage(AllowedScanDirsState::default())
+        .manage(screen_supervisor::ScreenSupervisorState::default())
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             trace_log("single_instance callback triggered!");
             if let Some(action) = parse_share_cli_action(&args) {
@@ -2148,6 +2227,7 @@ pub fn run() {
                     "quit" => {
                         trace_log("tray menu: quit");
                         explorer_hook::stop_explorer_hook();
+                        screen_supervisor::shutdown_supervisor(app);
                         ALLOW_EXIT.store(true, Ordering::SeqCst);
                         app.exit(0);
                     }
@@ -2305,6 +2385,10 @@ pub fn run() {
                     *guard = None;
                     return;
                 }
+                if window.label() == "screen-viewer" {
+                    trace_log("screen-viewer CloseRequested -> closing screen-viewer only");
+                    return;
+                }
                 if window.label() == "backend-window" {
                     trace_log("backend-window CloseRequested -> hiding (keep-alive)");
                     if let Some(wv) = window.app_handle().get_webview_window("backend-window") {
@@ -2411,7 +2495,16 @@ pub fn run() {
             get_desktop_scan_default_dir,
             pick_desktop_folder,
             save_desktop_base64_file,
-            open_desktop_folder
+            open_desktop_folder,
+            screen_host_status,
+            screen_host_start,
+            screen_host_stop,
+            screen_host_generate_pin,
+            screen_host_decide_session,
+            screen_host_kick_session,
+            screen_host_list_trusted_peers,
+            screen_host_revoke_trusted_peer,
+            open_screen_viewer_window
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -2422,8 +2515,11 @@ pub fn run() {
             trace_log("RunEvent::ExitRequested");
             if !ALLOW_EXIT.load(Ordering::SeqCst) {
                 api.prevent_exit();
-            } else if let Some(wv) = app_handle.get_webview_window("backend-window") {
-                snapshot_backend_window_bounds(&wv, true);
+            } else {
+                screen_supervisor::shutdown_supervisor(app_handle);
+                if let Some(wv) = app_handle.get_webview_window("backend-window") {
+                    snapshot_backend_window_bounds(&wv, true);
+                }
             }
         }
     });

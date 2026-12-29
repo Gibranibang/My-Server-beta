@@ -119,6 +119,10 @@ impl BackendProxyState {
             cache.retain(|k, _| valid_ids.contains(k));
         }
         if should_emit_profiles {
+            crate::screen_supervisor::on_account_context_changed(
+                &self.app_handle,
+                "account_or_server_changed",
+            );
             emit_backend_event(
                 &self.app_handle,
                 "myserver:backend-profiles-updated",

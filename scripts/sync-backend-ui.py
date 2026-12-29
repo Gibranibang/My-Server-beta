@@ -22,7 +22,7 @@ ANDROID_ROOT = os.path.join(WORKSPACE_ROOT, "My-Server-Android")
 DEST_DIR = os.path.join(BETA_DIR, "MyServer Desktop Companion UI", "public", "backend")
 DEST_STATIC_DIR = os.path.join(DEST_DIR, "static")
 
-PARITY_FILES = ("music-player.js", "music-player.css")
+PARITY_FILES = ("music-player.js", "music-player.css", "screen-stream.js", "screen-stream.css")
 
 
 def transform_explorer_html(html: str) -> str:

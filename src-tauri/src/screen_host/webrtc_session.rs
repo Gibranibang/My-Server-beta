@@ -628,6 +628,7 @@ struct ActiveWebRtcSession {
     quality_cap_kbps: u32,
     route_tier: RouteTier,
     connected: bool,
+    dtls_connected: bool,
     privacy_paused: bool,
     last_frame: Option<CapturedFrame>,
     has_sent_keyframe: bool,
@@ -678,6 +679,19 @@ impl ActiveWebRtcSession {
     fn handle_rtc_event(&mut self, event: Event, cfg: &WebRtcSessionConfig) {
         let now_ms = now_unix_ms();
         match event {
+            Event::Connected => {
+                self.connected = true;
+                self.dtls_connected = true;
+                self.needs_idr_resend = true;
+                let _ = self.encoder.request_idr(now_ms);
+                emit_sidecar_event(&SidecarEvent::SessionState {
+                    session_id: Some(self.session_id.clone()),
+                    state: "streaming".to_string(),
+                    peer_name: Some(self.peer_name.clone()),
+                    mode: Some(self.mode),
+                    reason: None,
+                });
+            }
             Event::IceConnectionStateChange(state) => match state {
                 IceConnectionState::Connected | IceConnectionState::Completed => {
                     self.connected = true;
@@ -693,6 +707,7 @@ impl ActiveWebRtcSession {
                 }
                 IceConnectionState::Disconnected => {
                     self.connected = false;
+                    self.dtls_connected = false;
                     self.injector.release_all_inputs(now_ms);
                     emit_sidecar_event(&SidecarEvent::SessionState {
                         session_id: Some(self.session_id.clone()),
@@ -943,6 +958,7 @@ async fn create_webrtc_session_from_offer(
         quality_cap_kbps: cfg.max_bitrate_kbps.max(800),
         route_tier: RouteTier::Unknown,
         connected: false,
+        dtls_connected: false,
         privacy_paused: false,
         last_frame: None,
         has_sent_keyframe: false,
@@ -1505,11 +1521,9 @@ pub async fn run_webrtc_host_loop(
                     // Enforce 300ms dead-man switch even when no input packets arrive.
                     let _ = sess.injector.poll_dead_man(now_ms);
 
-                    if sess.rtc.handle_input(Input::Timeout(Instant::now())).is_ok() {
-                        let _ = sess.drain_rtc_outputs(&cfg).await;
-                    }
+                    let _ = sess.drain_rtc_outputs(&cfg).await;
 
-                    if sess.connected && !sess.privacy_paused {
+                    if sess.dtls_connected && !sess.privacy_paused {
                         if let Ok(ev) = sess.capturer.capture_next(4, now_ms) {
                             match ev {
                                 CaptureEvent::Frame(frame) => {

@@ -12,6 +12,15 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.9",
+        "channel": "Beta",
+        "date": "2026-12-29",
+        "highlights": [
+            "Sinkronisasi Backend v3.8.7 dan perbaikan Remote Control: memulihkan tinggi mode full-screen Xbox Controller dan PC Gaming Keys (.rc-fs-inner flex chain).",
+            "Menyesuaikan kontras surface hierarchy Remote Control (Light/Dark): tombol sekunder Tier 1 putih ber-shadow lembut, touchpad/input kontras jelas, dan header Connected satu baris (nowrap)."
+        ]
+    },
+    {
         "version": "5.6.8",
         "channel": "Beta",
         "date": "2026-12-29",

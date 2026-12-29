@@ -699,7 +699,7 @@ async fn create_webrtc_session_from_offer(
         .map_err(|e| format!("Failed to inspect UDP local_addr: {e}"))?
         .port();
 
-    let mut rtc = Rtc::builder().build(Instant::now());
+    let mut rtc = Rtc::builder().build();
 
     let local_ips = discover_local_ipv4_addrs();
     for ip in &local_ips {

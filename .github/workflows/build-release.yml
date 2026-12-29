@@ -79,13 +79,35 @@ jobs:
         working-directory: src-tauri
         shell: pwsh
         run: |
-          cargo test
-          cargo build --release
+          $ErrorActionPreference = "Continue"
+          cargo test 2>&1 | Tee-Object -FilePath "tauri-build.log"
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          cargo build --release 2>&1 | Tee-Object -FilePath "tauri-build.log" -Append
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          $ErrorActionPreference = "Stop"
           if (-not (Test-Path "target\release\MyServer-Beta.exe")) {
             throw "MyServer-Beta.exe was not generated"
           }
           if (-not (Test-Path "target\release\myserver-screen.exe")) {
             throw "myserver-screen.exe was not generated"
+          }
+
+      - name: Surface Desktop Rust build errors as annotations
+        if: failure()
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          if (Test-Path "tauri-build.log") {
+            $lines = Get-Content "tauri-build.log" | Select-String -Pattern 'error\[|error:|FAILED|panicked at|cannot find|expected|mismatched types|unresolved' -Context 0,3 | ForEach-Object { $_.ToString() } | Select-Object -First 80
+            if ($lines) {
+              $msg = ($lines -join "`n") -replace '%','%25' -replace "`r",'' -replace "`n",'%0A'
+              if ($msg.Length -gt 7000) { $msg = $msg.Substring(0, 7000) }
+              Write-Output "::error title=Desktop Rust build errors::$msg"
+            }
           }
 
       - name: Setup Python

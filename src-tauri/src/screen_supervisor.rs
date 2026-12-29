@@ -653,6 +653,7 @@ pub async fn screen_host_generate_pin(
             "pair-pin",
             json!({
                 "host_device_id": host_device_id,
+                "host_pubkey_b64": snap.host_pubkey_b64,
                 "ttl_sec": request.ttl_sec.unwrap_or(180).clamp(30, 180),
             }),
         )

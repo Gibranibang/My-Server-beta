@@ -967,6 +967,140 @@ pub async fn run_webrtc_host_loop(
                     }
                 };
                 if let WsMessage::Text(text) = msg {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+                        let raw_type = val
+                            .get("type")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        match raw_type.as_str() {
+                            "ping" => {
+                                let pong = serde_json::json!({ "type": "pong", "ts": now_ms / 1000 });
+                                let _ = ws_write.send(WsMessage::Text(pong.to_string().into())).await;
+                                continue;
+                            }
+                            "pong" | "welcome" | "devices_update" => continue,
+                            "host_confirm_request" => {
+                                let sid = val
+                                    .get("session_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let client_device_id = val
+                                    .get("client_device_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let client_name = val
+                                    .get("client_name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Guest")
+                                    .to_string();
+                                let mode = if val
+                                    .get("mode")
+                                    .and_then(|v| v.as_str())
+                                    .map(|m| m.eq_ignore_ascii_case("control"))
+                                    .unwrap_or(false)
+                                {
+                                    PermissionMode::Control
+                                } else {
+                                    PermissionMode::ViewOnly
+                                };
+                                if !sid.is_empty() {
+                                    if let Err(err) = guard.register_session(&sid, &cfg.device_id, &client_device_id) {
+                                        let reply = SignalingMessage::Error {
+                                            code: "self_mirror_blocked".to_string(),
+                                            message: err.to_string(),
+                                            session_id: Some(sid),
+                                        };
+                                        if let Ok(j) = reply.to_json() {
+                                            let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                                        }
+                                    } else {
+                                        pending_peer = Some((sid.clone(), client_name.clone(), mode));
+                                        emit_sidecar_event(&SidecarEvent::HostConfirmRequest {
+                                            session_id: sid,
+                                            client_device_id,
+                                            client_name,
+                                            mode,
+                                        });
+                                    }
+                                }
+                                continue;
+                            }
+                            "session_request" => {
+                                let state_val = val
+                                    .get("state")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                if state_val == "negotiating" {
+                                    let sid = val
+                                        .get("session_id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let host_device_id = val
+                                        .get("host_device_id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or(&cfg.device_id)
+                                        .to_string();
+                                    let client_device_id = val
+                                        .get("client_device_id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let client_name = val
+                                        .get("client_name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("Client")
+                                        .to_string();
+                                    let mode = if val
+                                        .get("mode")
+                                        .and_then(|v| v.as_str())
+                                        .map(|m| m.eq_ignore_ascii_case("control"))
+                                        .unwrap_or(false)
+                                    {
+                                        PermissionMode::Control
+                                    } else {
+                                        PermissionMode::ViewOnly
+                                    };
+                                    if !sid.is_empty() {
+                                        if let Err(err) = guard.register_session(&sid, &host_device_id, &client_device_id) {
+                                            let reply = SignalingMessage::Error {
+                                                code: "self_mirror_blocked".to_string(),
+                                                message: err.to_string(),
+                                                session_id: Some(sid),
+                                            };
+                                            if let Ok(j) = reply.to_json() {
+                                                let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                                            }
+                                        } else {
+                                            pending_peer = Some((sid.clone(), client_name.clone(), mode));
+                                            emit_sidecar_event(&SidecarEvent::SessionState {
+                                                session_id: Some(sid),
+                                                state: "negotiating".to_string(),
+                                                peer_name: Some(client_name),
+                                                mode: Some(mode),
+                                                reason: None,
+                                            });
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                            "error" => {
+                                let msg_txt = val
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Signaling error")
+                                    .to_string();
+                                emit_sidecar_event(&SidecarEvent::Error { message: msg_txt });
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Ok(sig) = SignalingMessage::from_json(&text) {
                         match sig {
                             SignalingMessage::SessionRequest {

@@ -100,8 +100,9 @@ export default function ScreenStreamView(_props: ViewProps) {
       setStatus(null)
     }
     try {
-      const res = await invokeTauri<{ peers?: TrustedPeer[] } | TrustedPeer[]>("screen_host_list_trusted_peers")
+      const res = await invokeTauri<{ trusted_peers?: TrustedPeer[]; peers?: TrustedPeer[] } | TrustedPeer[]>("screen_host_list_trusted_peers")
       if (Array.isArray(res)) setPeers(res)
+      else if (Array.isArray(res?.trusted_peers)) setPeers(res.trusted_peers)
       else if (Array.isArray(res?.peers)) setPeers(res.peers)
     } catch {
       // Backend might be offline or user not signed in.

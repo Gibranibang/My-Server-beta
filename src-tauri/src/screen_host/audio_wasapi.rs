@@ -96,11 +96,11 @@ impl OpusFrameEncoder {
     pub fn new(frame_ms: u32, bitrate_bps: i32) -> Result<Self, String> {
         let clamped_ms = if frame_ms <= 10 { 10 } else { 20 };
         let frame_samples = ((OPUS_SAMPLE_RATE as usize) * (clamped_ms as usize)) / 1000;
-        let clamped_bps = bitrate_bps.clamp(32_000, 192_000) as u32;
+        let clamped_bps = bitrate_bps.clamp(32_000, 192_000);
         let encoder = MousikiEncoder::builder(
             OPUS_SAMPLE_RATE,
             Channels::Stereo,
-            Application::RestrictedLowDelay,
+            Application::LowDelay,
         )
         .bitrate(Bitrate::Bits(clamped_bps))
         .build()

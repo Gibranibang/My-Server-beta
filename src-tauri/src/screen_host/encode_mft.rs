@@ -297,11 +297,13 @@ mod win {
         MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
         MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
         MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-        MF_MT_YUV_MATRIX, MF_STARTUP_NOSOCKET, MF_VERSION, MFMediaType_Video,
-        IMFActivate, IMFMediaType, IMFSample, IMFTransform, MFT_FRIENDLY_NAME_ATTRIBUTE,
+        MF_MT_YUV_MATRIX, MF_VERSION, MFMediaType_Video,
+        IMFActivate, IMFMediaType, IMFSample, IMFTransform,
         MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709,
         MFNominalRange_16_235,
     };
+    const MF_STARTUP_NOSOCKET: u32 = 0x1;
+    const MFT_FRIENDLY_NAME_ATTRIBUTE: GUID = GUID::from_u128(0x314ffbae_5b41_4c95_9c19_4e7d586face3);
     use windows::Win32::System::Com::{
         CoTaskMemFree, CoInitializeEx, COINIT_MULTITHREADED,
     };
@@ -539,10 +541,10 @@ mod win {
                     .map_err(|e| format!("MFT ProcessInput failed: {e}"))?;
             }
 
-            let mut stream_info = MFT_OUTPUT_STREAM_INFO::default();
-            unsafe {
-                let _ = self.transform.GetOutputStreamInfo(0, &mut stream_info);
+            let stream_info = unsafe {
+                self.transform.GetOutputStreamInfo(0)
             }
+            .unwrap_or_default();
             let out_sample: Option<IMFSample> = if (stream_info.dwFlags & 0x100) == 0 {
                 let s = unsafe { MFCreateSample() }.map_err(|e| format!("MFCreateSample out failed: {e}"))?;
                 let cap = stream_info.cbSize.max(128 * 1024);

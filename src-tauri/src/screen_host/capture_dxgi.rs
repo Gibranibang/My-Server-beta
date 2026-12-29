@@ -203,8 +203,8 @@ mod win {
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::core::Interface;
-    use windows::Win32::Foundation::{BOOL, E_ACCESSDENIED, HANDLE, HMODULE, LPARAM, RECT};
+    use windows::core::{BOOL, Interface};
+    use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HMODULE, LPARAM, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,

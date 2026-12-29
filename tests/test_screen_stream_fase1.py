@@ -112,7 +112,7 @@ class TestScreenStreamFase1(unittest.TestCase):
             "IAudioEndpointVolume",
             "restore_local_mute",
             "mousiki",
-            "RestrictedLowDelay",
+            "LowDelay",
             "OPUS_SAMPLE_RATE: u32 = 48_000",
             "resample_interleaved_f32",
             "check_device_changed",

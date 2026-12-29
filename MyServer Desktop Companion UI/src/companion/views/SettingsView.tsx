@@ -226,7 +226,7 @@ export default function SettingsView() {
   const t = getTranslation(settings?.language)
   const isId = settings?.language === "id"
   const activeVersion = APP_VERSION
-  const useBetaUpdates = Boolean(settings?.useBetaUpdates)
+  const useBetaUpdates = settings?.useBetaUpdates ?? true
   const activeRepoSlug = useBetaUpdates ? "Gibranibang/My-Server-beta" : "Gibranibang/My-Server-Stable"
   const activeChannel = useBetaUpdates ? t("channel_beta", "Beta") : t("channel_stable", "Stable")
 

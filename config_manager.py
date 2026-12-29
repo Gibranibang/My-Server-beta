@@ -544,8 +544,8 @@ def get_default_config():
         },
         "web_apps": [],
         "first_run_setup": True,
-        "github_repo": DEFAULT_DESKTOP_STABLE_REPO,
-        "use_beta_updates": False,
+        "github_repo": DEFAULT_DESKTOP_BETA_REPO,
+        "use_beta_updates": True,
         "backend_github_repo": DEFAULT_BACKEND_GITHUB_REPO,
         "dashboard_click_target": "backend",
         "backend_login_mode": "follow_file_manager",
@@ -839,11 +839,11 @@ def migrate_config_schema(cfg):
         modified = True
 
     if not str(cfg.get("github_repo") or "").strip():
-        cfg["github_repo"] = DEFAULT_DESKTOP_STABLE_REPO
+        cfg["github_repo"] = DEFAULT_DESKTOP_BETA_REPO
         modified = True
 
     if "use_beta_updates" not in cfg:
-        cfg["use_beta_updates"] = False
+        cfg["use_beta_updates"] = True
         modified = True
 
     if not str(cfg.get("backend_github_repo") or "").strip():

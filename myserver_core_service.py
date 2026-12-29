@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.6.5"
+APP_VERSION_NUMBER = "5.6.6"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -17924,11 +17924,16 @@ def _sync_desktop_device_presence_once(registered_keys):
                         json_body=reg_payload,
                     )
                 else:
+                    reg_url = f"{backend_url.rstrip('/')}/api/v1/devices/register"
+                    reg_headers = {"X-MyServer-Device-Id": ident["device_id"]}
+                    bearer_tok = _resolve_backend_bearer_token_for_url(reg_url)
+                    if bearer_tok:
+                        reg_headers["Authorization"] = f"Bearer {bearer_tok}"
                     ok_r, _, code = _backend_http_request(
-                        f"{backend_url.rstrip('/')}/api/v1/devices/register",
+                        reg_url,
                         method="POST",
                         json_body=reg_payload,
-                        headers={"X-MyServer-Device-Id": ident["device_id"]},
+                        headers=reg_headers,
                     )
                 if code == 200:
                     registered_keys.add(reg_key)
@@ -17952,11 +17957,16 @@ def _sync_desktop_device_presence_once(registered_keys):
                         json_body=hb_payload,
                     )
                 else:
+                    hb_url = f"{backend_url.rstrip('/')}/api/v1/devices/heartbeat"
+                    hb_headers = {"X-MyServer-Device-Id": ident["device_id"]}
+                    bearer_tok = _resolve_backend_bearer_token_for_url(hb_url)
+                    if bearer_tok:
+                        hb_headers["Authorization"] = f"Bearer {bearer_tok}"
                     _, _, code = _backend_http_request(
-                        f"{backend_url.rstrip('/')}/api/v1/devices/heartbeat",
+                        hb_url,
                         method="POST",
                         json_body=hb_payload,
-                        headers={"X-MyServer-Device-Id": ident["device_id"]},
+                        headers=hb_headers,
                     )
                 if code in (401, 403, 404):
                     registered_keys.discard(reg_key)
@@ -28637,19 +28647,22 @@ $notify.Dispose()
         logger_manager.log_debug(f"[TrayBalloon] Gagal memicu notifikasi balon: {e}")
 
 
+def _is_beta_runtime_build() -> bool:
+    """True when this running Desktop binary was built from the Beta channel."""
+    return "beta" in str(CORE_VERSION or "").lower() or "beta" in str(APP_FULL_VERSION or "").lower()
+
+
 def check_github_update_core() -> dict:
     """Fungsi terpusat untuk memeriksa rilis terbaru dari repositori GitHub."""
     global _latest_github_update_cache
     cfg = config_manager.load_or_create_config()
-    use_beta = bool(cfg.get("use_beta_updates", False))
+    beta_repo = getattr(config_manager, "DEFAULT_DESKTOP_BETA_REPO", "Gibranibang/My-Server-beta")
+    stable_repo = getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
+    use_beta = bool(cfg.get("use_beta_updates", _is_beta_runtime_build()))
     channel = "beta" if use_beta else "stable"
     repo_slug, _ = _resolve_desktop_update_repo_slug(cfg)
     if not repo_slug:
-        repo_slug = (
-            getattr(config_manager, "DEFAULT_DESKTOP_BETA_REPO", "Gibranibang/My-Server-beta")
-            if use_beta
-            else getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
-        )
+        repo_slug = beta_repo if use_beta else stable_repo
     url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
     headers = {
         "User-Agent": f"MyServer-Companion/{APP_VERSION_NUMBER}",
@@ -28662,7 +28675,29 @@ def check_github_update_core() -> dict:
             with urllib.request.urlopen(req, timeout=6) as resp:
                 rel_data = json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as he:
-            if he.code == 404 and use_beta:
+            if he.code == 404 and not use_beta and _is_beta_runtime_build() and repo_slug.lower() == stable_repo.lower():
+                # Legacy beta config defaulted to Stable repo (which may have no releases yet); fall back to Beta repo.
+                repo_slug = beta_repo
+                channel = "beta"
+                use_beta = True
+                fb_latest = f"https://api.github.com/repos/{repo_slug}/releases/latest"
+                try:
+                    req_fb0 = urllib.request.Request(fb_latest, headers=headers)
+                    with urllib.request.urlopen(req_fb0, timeout=6) as resp_fb0:
+                        rel_data = json.loads(resp_fb0.read().decode("utf-8"))
+                except urllib.error.HTTPError as he2:
+                    if he2.code == 404:
+                        fallback_url = f"https://api.github.com/repos/{repo_slug}/releases?per_page=1"
+                        req_fb = urllib.request.Request(fallback_url, headers=headers)
+                        with urllib.request.urlopen(req_fb, timeout=6) as resp_fb:
+                            rel_list = json.loads(resp_fb.read().decode("utf-8"))
+                            if isinstance(rel_list, list) and rel_list:
+                                rel_data = rel_list[0]
+                            else:
+                                raise he2
+                    else:
+                        raise
+            elif he.code == 404 and use_beta:
                 fallback_url = f"https://api.github.com/repos/{repo_slug}/releases?per_page=1"
                 req_fb = urllib.request.Request(fallback_url, headers=headers)
                 with urllib.request.urlopen(req_fb, timeout=6) as resp_fb:
@@ -28838,7 +28873,12 @@ def _resolve_and_validate_update_target(raw_download_url: str = "") -> Tuple[Opt
     cfg = config_manager.load_or_create_config()
     repo_slug, _ = _resolve_desktop_update_repo_slug(cfg)
     if not repo_slug:
-        repo_slug = getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
+        use_beta_fb = bool(cfg.get("use_beta_updates", _is_beta_runtime_build())) or _is_beta_runtime_build()
+        repo_slug = (
+            getattr(config_manager, "DEFAULT_DESKTOP_BETA_REPO", "Gibranibang/My-Server-beta")
+            if use_beta_fb
+            else getattr(config_manager, "DEFAULT_DESKTOP_STABLE_REPO", "Gibranibang/My-Server-Stable")
+        )
     if not download_url:
         rel_url = f"https://api.github.com/repos/{repo_slug}/releases/latest"
         try:

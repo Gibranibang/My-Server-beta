@@ -203,8 +203,10 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertIs(backend_cap.get("local"), True)
         backend_perms = backend_cap.get("permissions", [])
         self.assertIn("core:default", backend_perms)
-        self.assertIn("deny-call-core-api", backend_perms)
-        self.assertIn("deny-exit-app", backend_perms)
+        # Tauri v2 RuntimeAuthority::is_denied ignores window/webview labels and denies
+        # commands globally per Origin (local vs remote). Rely on default-deny omission here.
+        self.assertNotIn("deny-call-core-api", backend_perms)
+        self.assertNotIn("deny-exit-app", backend_perms)
         self.assertNotIn("allow-call-core-api", backend_perms)
         self.assertNotIn("allow-exit-app", backend_perms)
 
@@ -536,6 +538,114 @@ class TestRustAndCapabilitiesContract(unittest.TestCase):
         self.assertIn("msdAutoRoutesInfo", modules_js)
         self.assertNotIn("msdLanUrl", modules_js)
         self.assertNotIn("beLanInput", server_view_src)
+
+    def test_11_tauri_acl_has_no_cross_window_deny_poisoning_and_full_invoke_parity(self):
+        cap_dir = os.path.join(REPO_ROOT, "src-tauri", "capabilities")
+        build_rs_path = os.path.join(REPO_ROOT, "src-tauri", "build.rs")
+        caps = {}
+        for fn in sorted(os.listdir(cap_dir)):
+            if fn.endswith(".json"):
+                with open(os.path.join(cap_dir, fn), "r", encoding="utf-8") as fh:
+                    caps[fn] = json.load(fh)
+
+        self.assertIn("default.json", caps)
+        self.assertIn("backend-window.json", caps)
+
+        def _perm_id(entry):
+            return entry if isinstance(entry, str) else entry.get("identifier", "")
+
+        local_allows = {}
+        local_denies = {}
+        for fn, cap_obj in caps.items():
+            if cap_obj.get("local", True) is False:
+                continue
+            for entry in cap_obj.get("permissions", []):
+                pid = _perm_id(entry)
+                if pid.startswith("allow-"):
+                    local_allows.setdefault(pid[len("allow-"):], []).append(fn)
+                elif pid.startswith("deny-"):
+                    local_denies.setdefault(pid[len("deny-"):], []).append(fn)
+
+        # In Tauri v2, is_denied() ignores window/webview labels and blocks globally per Origin.
+        poisoned = {
+            cmd: {"denied_in": deny_files, "allowed_in": local_allows[cmd]}
+            for cmd, deny_files in local_denies.items()
+            if cmd in local_allows
+        }
+        self.assertEqual(
+            poisoned,
+            {},
+            f"Global Tauri v2 ACL deny rules poison commands allowed on other local windows: {poisoned}",
+        )
+
+        # 1-to-1 parity between lib.rs generate_handler![] and build.rs APP_COMMANDS
+        handler_match = re.search(r"tauri::generate_handler!\[(.*?)\]", self.lib_rs, re.DOTALL)
+        self.assertIsNotNone(handler_match)
+        handlers = set(re.findall(r"\b([a-z_0-9]+)\b", handler_match.group(1)))
+
+        with open(build_rs_path, "r", encoding="utf-8") as fh:
+            build_rs = fh.read()
+        build_section = build_rs.split("APP_COMMANDS", 1)[1].split("];", 1)[0]
+        build_cmds = set(re.findall(r'"([a-z_0-9]+)"', build_section))
+        self.assertEqual(handlers, build_cmds)
+
+        def _to_allow(cmd_name):
+            return "allow-" + cmd_name.replace("_", "-")
+
+        # Every invoke(...) in Companion UI src/ must be registered and allowed in default.json
+        ui_src = os.path.join(REPO_ROOT, "MyServer Desktop Companion UI", "src")
+        ui_cmds = set()
+        for root, _, files in os.walk(ui_src):
+            if "__tests__" in root:
+                continue
+            for fn in files:
+                if not fn.endswith((".ts", ".tsx")):
+                    continue
+                with open(os.path.join(root, fn), "r", encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+                for m in re.finditer(r"invoke\(\s*['\"]([a-z_0-9]+)['\"]", txt):
+                    ui_cmds.add(m.group(1))
+        default_perms = {_perm_id(p) for p in caps["default.json"].get("permissions", [])}
+        self.assertEqual(sorted(c for c in ui_cmds if c not in handlers), [])
+        self.assertEqual(sorted(c for c in ui_cmds if _to_allow(c) not in default_perms), [])
+
+        # Every invoke*(...) in public/backend/ must be registered and allowed in backend-window.json
+        be_dir = os.path.join(REPO_ROOT, "MyServer Desktop Companion UI", "public", "backend")
+        be_cmds = set()
+        for root, _, files in os.walk(be_dir):
+            for fn in files:
+                if not fn.endswith((".js", ".html")):
+                    continue
+                with open(os.path.join(root, fn), "r", encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+                for m in re.finditer(r"invoke[A-Za-z0-9_]*\(\s*['\"]([a-z_0-9]+)['\"]", txt):
+                    be_cmds.add(m.group(1))
+        backend_perms = {_perm_id(p) for p in caps["backend-window.json"].get("permissions", [])}
+        self.assertEqual(sorted(c for c in be_cmds if c not in handlers), [])
+        self.assertEqual(sorted(c for c in be_cmds if _to_allow(c) not in backend_perms), [])
+
+        # Every callCoreApi("...") endpoint must satisfy validate_core_api_endpoint()
+        bad_eps = []
+        for root, _, files in os.walk(ui_src):
+            if "__tests__" in root:
+                continue
+            for fn in files:
+                if not fn.endswith((".ts", ".tsx")):
+                    continue
+                with open(os.path.join(root, fn), "r", encoding="utf-8", errors="ignore") as fh:
+                    txt = fh.read()
+                for m in re.finditer(r'callCoreApi\(\s*"([^"]+)"', txt):
+                    ep = m.group(1)
+                    norm = ep.lstrip("/")
+                    if (
+                        not ep
+                        or ".." in ep
+                        or not norm
+                        or "//" in norm
+                        or not all((c.isalnum() and c.isascii()) or c in "_/-" for c in ep)
+                    ):
+                        bad_eps.append((fn, ep))
+        self.assertEqual(bad_eps, [])
 
 
 if __name__ == "__main__":

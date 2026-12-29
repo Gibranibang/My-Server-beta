@@ -2,6 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capability for Companion main, share, and transfer windows",
+  "local": true,
   "windows": [
     "main",
     "share-window",

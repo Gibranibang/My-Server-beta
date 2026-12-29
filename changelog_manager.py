@@ -12,6 +12,16 @@ from datetime import datetime
 
 CHANGELOG_HISTORY = [
     {
+        "version": "5.6.7",
+        "channel": "Beta",
+        "date": "2026-12-29",
+        "highlights": [
+            "Hotfix kritis Tauri v2 ACL: menghapus deny-call-core-api dan deny-exit-app dari backend-window.json yang memblokir call_core_api dan exit_app di seluruh jendela lokal (main, share-window, transfer-window).",
+            "Memulihkan koneksi Core Service (telemetri CPU/RAM/DISK/NET, status server & Backend ZimaOS), toggle pembaruan beta, toggle Mode Administrator, dan keluar aplikasi.",
+            "Menambahkan regression test ACL lintas jendela (test_11_tauri_acl_has_no_cross_window_deny_poisoning_and_full_invoke_parity) untuk mencegah poisoning deny-* dan memastikan paritas 1-ke-1 seluruh perintah invoke."
+        ]
+    },
+    {
         "version": "5.6.6",
         "channel": "Beta",
         "date": "2026-12-29",

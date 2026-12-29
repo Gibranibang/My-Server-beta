@@ -20,8 +20,6 @@
     "allow-get-desktop-scan-default-dir",
     "allow-pick-desktop-folder",
     "allow-save-desktop-base64-file",
-    "allow-open-desktop-folder",
-    "deny-call-core-api",
-    "deny-exit-app"
+    "allow-open-desktop-folder"
   ]
 }

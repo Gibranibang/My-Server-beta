@@ -1146,7 +1146,6 @@ pub async fn run_webrtc_host_loop(
                                     &ice_servers,
                                 ).await {
                                     Ok((mut sess, answer_sdp)) => {
-                                        let _ = sess.drain_rtc_outputs(&cfg).await;
                                         let reply = SignalingMessage::SdpAnswer {
                                             session_id: session_id.clone(),
                                             sdp: answer_sdp,
@@ -1154,6 +1153,8 @@ pub async fn run_webrtc_host_loop(
                                         if let Ok(j) = reply.to_json() {
                                             let _ = ws_write.send(WsMessage::Text(j.into())).await;
                                         }
+                                        let _ = sess.rtc.handle_input(Input::Timeout(Instant::now()));
+                                        let _ = sess.drain_rtc_outputs(&cfg).await;
                                         active_session = Some(sess);
                                         emit_sidecar_event(&SidecarEvent::SessionState {
                                             session_id: Some(session_id),
@@ -1164,6 +1165,14 @@ pub async fn run_webrtc_host_loop(
                                         });
                                     }
                                     Err(err) => {
+                                        let err_reply = SignalingMessage::Error {
+                                            code: "host_init_failed".to_string(),
+                                            message: err.clone(),
+                                            session_id: Some(session_id.clone()),
+                                        };
+                                        if let Ok(j) = err_reply.to_json() {
+                                            let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                                        }
                                         emit_sidecar_event(&SidecarEvent::Error { message: err });
                                     }
                                 }

@@ -305,8 +305,8 @@ mod win {
     const MF_STARTUP_NOSOCKET: u32 = 0x1;
     const MFT_FRIENDLY_NAME_ATTRIBUTE: GUID = GUID::from_u128(0x314ffbae_5b41_4c95_9c19_4e7d586face3);
     const MF_E_TRANSFORM_STREAM_CHANGE_CODE: i32 = 0xC00D_6D61u32 as i32;
-    const ME_TRANSFORM_NEED_INPUT: u32 = 602;
-    const ME_TRANSFORM_HAVE_OUTPUT: u32 = 603;
+    const ME_TRANSFORM_NEED_INPUT: u32 = 601;
+    const ME_TRANSFORM_HAVE_OUTPUT: u32 = 602;
     use windows::Win32::System::Com::{
         CoTaskMemFree, CoInitializeEx, COINIT_MULTITHREADED,
     };
@@ -713,7 +713,7 @@ mod win {
 
             let mut produced: Option<Vec<u8>> = None;
             if self.is_async {
-                if let Some(eg) = &self.event_gen {
+                if let Some(eg) = self.event_gen.clone() {
                     let mut input_fed = false;
                     for _ in 0..8 {
                         let ev = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {

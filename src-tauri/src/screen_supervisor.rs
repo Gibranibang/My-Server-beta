@@ -377,7 +377,7 @@ impl ScreenSupervisorState {
             .env("MYSERVER_SCREEN_TOKEN", &bearer_token)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
 
         if let Some(mon_id) = opts.monitor_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             cmd.arg("--monitor-id").arg(mon_id);
@@ -411,6 +411,7 @@ impl ScreenSupervisorState {
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
 
         let status_snapshot = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -457,6 +458,35 @@ impl ScreenSupervisorState {
                     guard.status.pid = None;
                     guard.status.signaling_connected = false;
                     guard.status.pending_confirm = None;
+                })
+                .ok();
+        }
+
+        if let Some(err_stream) = stderr {
+            let inner_ref = self.inner.clone();
+            let app_clone = app.clone();
+            std::thread::Builder::new()
+                .name("myserver-screen-stderr-reader".to_string())
+                .spawn(move || {
+                    let reader = BufReader::new(err_stream);
+                    for line_res in reader.lines() {
+                        let Ok(line) = line_res else {
+                            break;
+                        };
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        crate::trace_log(&format!("myserver-screen stderr: {trimmed}"));
+                        let msg = trimmed.chars().take(240).collect::<String>();
+                        let ev = SidecarEvent::Error {
+                            message: msg.clone(),
+                        };
+                        apply_sidecar_event(&inner_ref, &ev);
+                        if let Ok(val) = serde_json::to_value(&ev) {
+                            emit_backend_event(&app_clone, "myserver:screen-host-event", &val);
+                        }
+                    }
                 })
                 .ok();
         }
@@ -581,7 +611,7 @@ pub fn open_or_focus_screen_viewer_window(
         return Ok(());
     }
 
-    let win = WebviewWindowBuilder::new(
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "screen-viewer",
         WebviewUrl::App("backend/index.html?window=screen-viewer".into()),
@@ -593,9 +623,20 @@ pub fn open_or_focus_screen_viewer_window(
     .decorations(true)
     .transparent(false)
     .always_on_top(false)
-    .center()
-    .build()
-    .map_err(|e| format!("Gagal membuka screen-viewer window: {e}"))?;
+    .center();
+
+    if let Some(ref detail) = params {
+        if let Ok(json_str) = serde_json::to_string(detail) {
+            let init_js = format!(
+                "window.__MYSERVER_SCREEN_VIEWER_PARAMS__ = {json_str};"
+            );
+            builder = builder.initialization_script(&init_js);
+        }
+    }
+
+    let win = builder
+        .build()
+        .map_err(|e| format!("Gagal membuka screen-viewer window: {e}"))?;
 
     crate::set_window_taskbar_icon(&win);
     let _ = win.show();

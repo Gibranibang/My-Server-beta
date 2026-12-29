@@ -63,6 +63,8 @@ pub enum SignalingMessage {
         host_ready: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pubkey_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turbo_mode: Option<bool>,
     },
     DevicesUpdate {
         targets: Vec<StreamTargetInfo>,
@@ -142,6 +144,10 @@ pub enum SignalingMessage {
     MonitorSelect {
         session_id: String,
         monitor_id: String,
+    },
+    QualitySelect {
+        session_id: String,
+        preset: String,
     },
     PrivacyPause {
         session_id: String,

@@ -290,20 +290,23 @@ mod win {
     use windows::Win32::Media::MediaFoundation::{
         eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup,
-        MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_INFO,
-        MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12, MF_MT_AVG_BITRATE,
-        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
-        MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE,
-        MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_VIDEO_PRIMARIES,
-        MF_MT_YUV_MATRIX, MF_VERSION, MFMediaType_Video,
-        IMFActivate, IMFMediaType, IMFSample, IMFTransform,
-        MFVideoInterlace_Progressive, MFVideoPrimaries_BT709, MFVideoTransferMatrix_BT709,
-        MFNominalRange_16_235,
+        MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12,
+        MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+        MF_MT_SUBTYPE, MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE,
+        MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
+        MF_VERSION, MFMediaType_Video, IMFActivate, IMFMediaEventGenerator, IMFMediaType,
+        IMFSample, IMFTransform, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
+        MFVideoTransferMatrix_BT709, MFNominalRange_16_235,
     };
     const MF_STARTUP_NOSOCKET: u32 = 0x1;
     const MFT_FRIENDLY_NAME_ATTRIBUTE: GUID = GUID::from_u128(0x314ffbae_5b41_4c95_9c19_4e7d586face3);
+    const MF_E_TRANSFORM_STREAM_CHANGE_CODE: i32 = 0xC00D_6D61u32 as i32;
+    const ME_TRANSFORM_NEED_INPUT: u32 = 602;
+    const ME_TRANSFORM_HAVE_OUTPUT: u32 = 603;
     use windows::Win32::System::Com::{
         CoTaskMemFree, CoInitializeEx, COINIT_MULTITHREADED,
     };
@@ -338,13 +341,136 @@ mod win {
     pub struct MftH264Encoder {
         config: EncoderConfig,
         transform: IMFTransform,
+        event_gen: Option<IMFMediaEventGenerator>,
+        is_async: bool,
         codec_api: Option<ICodecAPI>,
         vendor: HardwareVendor,
         gpu_name: String,
         nv12_buf: Vec<u8>,
+        cached_sps_pps: Vec<u8>,
         keyframe_gate: KeyframeGate,
         frame_index: u64,
         mf_started: bool,
+    }
+
+    fn extract_sps_pps_prefix(bitstream: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in split_annex_b_nals(bitstream) {
+            if nal.is_empty() {
+                continue;
+            }
+            let nt = nal[0] & 0x1F;
+            if nt == 7 || nt == 8 {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+            }
+        }
+        out
+    }
+
+    fn has_sps_pps(bitstream: &[u8]) -> bool {
+        split_annex_b_nals(bitstream).iter().any(|nal| {
+            !nal.is_empty() && matches!(nal[0] & 0x1F, 7 | 8)
+        })
+    }
+
+    fn has_idr_slice(bitstream: &[u8]) -> bool {
+        split_annex_b_nals(bitstream).iter().any(|nal| {
+            !nal.is_empty() && (nal[0] & 0x1F) == 5
+        })
+    }
+
+    fn configure_candidate_mft(
+        chosen: &IMFActivate,
+        gpu_name: &str,
+        config: &EncoderConfig,
+    ) -> Result<(IMFTransform, Option<IMFMediaEventGenerator>, bool, Option<ICodecAPI>), String> {
+        let transform: IMFTransform = unsafe { chosen.ActivateObject() }
+            .map_err(|e| format!("ActivateObject for {gpu_name} failed: {e}"))?;
+
+        let is_async = unsafe {
+            transform
+                .GetAttributes()
+                .ok()
+                .and_then(|attrs| attrs.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
+                .map(|v| v != 0)
+                .unwrap_or(false)
+        };
+        let mut event_gen: Option<IMFMediaEventGenerator> = None;
+        if is_async {
+            let attrs = unsafe { transform.GetAttributes() }
+                .map_err(|e| format!("GetAttributes for async {gpu_name} failed: {e}"))?;
+            unsafe { attrs.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) }
+                .map_err(|e| format!("MF_TRANSFORM_ASYNC_UNLOCK failed for {gpu_name}: {e}"))?;
+            event_gen = Some(
+                transform
+                    .cast::<IMFMediaEventGenerator>()
+                    .map_err(|e| format!("IMFMediaEventGenerator cast failed for {gpu_name}: {e}"))?,
+            );
+        }
+
+        let codec_api: Option<ICodecAPI> = transform.cast().ok();
+        let w = config.width.max(16) & !1;
+        let h = config.height.max(16) & !1;
+        let fps = config.fps.clamp(15, 240);
+
+        if let Some(api) = &codec_api {
+            let low_lat = VARIANT::from(true);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat) };
+            let zero_b = VARIANT::from(0u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &zero_b) };
+            let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &cbr) };
+            let bitrate = VARIANT::from(config.bitrate_kbps.saturating_mul(1000));
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &bitrate) };
+        }
+
+        // Output media type: H.264 (strict core attrs, optional profile fallback)
+        let out_mt: IMFMediaType = unsafe { MFCreateMediaType() }
+            .map_err(|e| format!("MFCreateMediaType out failed: {e}"))?;
+        unsafe {
+            out_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .and_then(|_| out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264))
+                .and_then(|_| out_mt.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate_kbps.saturating_mul(1000)))
+                .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h)))
+                .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
+                .and_then(|_| out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)))
+                .and_then(|_| out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))
+                .map_err(|e| format!("Set out_mt core attrs failed: {e}"))?;
+            let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
+            transform
+                .SetOutputType(0, &out_mt, 0)
+                .map_err(|e| format!("SetOutputType H.264 failed for {gpu_name}: {e}"))?;
+        }
+
+        // Input media type: NV12 (optional color metadata never breaks init)
+        let in_mt: IMFMediaType = unsafe { MFCreateMediaType() }
+            .map_err(|e| format!("MFCreateMediaType in failed: {e}"))?;
+        unsafe {
+            in_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .and_then(|_| in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12))
+                .and_then(|_| in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h)))
+                .and_then(|_| in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
+                .and_then(|_| in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)))
+                .and_then(|_| in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))
+                .map_err(|e| format!("Set in_mt core attrs failed: {e}"))?;
+            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+            let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, 1);
+            transform
+                .SetInputType(0, &in_mt, 0)
+                .map_err(|e| format!("SetInputType NV12 failed for {gpu_name}: {e}"))?;
+        }
+
+        unsafe {
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+
+        Ok((transform, event_gen, is_async, codec_api))
     }
 
     impl MftH264Encoder {
@@ -362,7 +488,7 @@ mod win {
 
             let mut candidates: Vec<(HardwareVendor, String, IMFActivate)> = Vec::new();
             for flags in [
-                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+                MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                 MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
             ] {
                 let mut pp_activate: *mut Option<IMFActivate> = core::ptr::null_mut();
@@ -382,7 +508,7 @@ mod win {
                     for item in slice {
                         if let Some(act) = item {
                             let name = activate_name(act);
-                            let vendor = if flags.0 & MFT_ENUM_FLAG_SYNCMFT.0 != 0 {
+                            let vendor = if (flags.0 & MFT_ENUM_FLAG_SYNCMFT.0) != 0 {
                                 HardwareVendor::SoftwareMft
                             } else {
                                 classify_encoder_vendor(&name)
@@ -395,85 +521,46 @@ mod win {
             }
 
             candidates.sort_by_key(|(v, _, _)| vendor_priority(*v));
-            let (vendor, gpu_name, chosen) = candidates
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    unsafe { let _ = MFShutdown(); }
-                    "No H.264 Media Foundation encoder available".to_string()
-                })?;
+            let mut normalized_cfg = config;
+            normalized_cfg.width = normalized_cfg.width.max(16) & !1;
+            normalized_cfg.height = normalized_cfg.height.max(16) & !1;
 
-            let transform: IMFTransform = unsafe { chosen.ActivateObject() }.map_err(|e| {
-                unsafe { let _ = MFShutdown(); }
-                format!("ActivateObject for {gpu_name} failed: {e}")
-            })?;
-
-            let codec_api: Option<ICodecAPI> = transform.cast().ok();
-            let w = config.width.max(16) & !1;
-            let h = config.height.max(16) & !1;
-            let fps = config.fps.clamp(15, 240);
-
-            if let Some(api) = &codec_api {
-                let low_lat = VARIANT::from(true);
-                let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat) };
-                let zero_b = VARIANT::from(0u32);
-                let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &zero_b) };
-                let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
-                let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &cbr) };
-                let bitrate = VARIANT::from(config.bitrate_kbps.saturating_mul(1000));
-                let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &bitrate) };
+            let mut errors: Vec<String> = Vec::new();
+            for (vendor, gpu_name, chosen) in candidates {
+                match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg) {
+                    Ok((transform, event_gen, is_async, codec_api)) => {
+                        return Ok(Self {
+                            keyframe_gate: KeyframeGate::new(normalized_cfg.keyframe_cooldown_ms),
+                            config: normalized_cfg,
+                            transform,
+                            event_gen,
+                            is_async,
+                            codec_api,
+                            vendor,
+                            gpu_name,
+                            nv12_buf: Vec::new(),
+                            cached_sps_pps: Vec::new(),
+                            frame_index: 0,
+                            mf_started: true,
+                        });
+                    }
+                    Err(e) => {
+                        errors.push(e);
+                    }
+                }
             }
-
-            // Output media type: H.264
-            let out_mt: IMFMediaType = unsafe { MFCreateMediaType() }
-                .map_err(|e| format!("MFCreateMediaType out failed: {e}"))?;
-            unsafe {
-                out_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                    .and_then(|_| out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264))
-                    .and_then(|_| out_mt.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate_kbps.saturating_mul(1000)))
-                    .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h)))
-                    .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
-                    .and_then(|_| out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)))
-                    .and_then(|_| out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))
-                    .and_then(|_| out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32))
-                    .and_then(|_| transform.SetOutputType(0, &out_mt, 0))
-            }
-            .map_err(|e| format!("SetOutputType H.264 failed: {e}"))?;
-
-            // Input media type: NV12 BT.709
-            let in_mt: IMFMediaType = unsafe { MFCreateMediaType() }
-                .map_err(|e| format!("MFCreateMediaType in failed: {e}"))?;
-            unsafe {
-                in_mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                    .and_then(|_| in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12))
-                    .and_then(|_| in_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h)))
-                    .and_then(|_| in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
-                    .and_then(|_| in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)))
-                    .and_then(|_| in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))
-                    .and_then(|_| in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32))
-                    .and_then(|_| in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32))
-                    .and_then(|_| in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32))
-                    .and_then(|_| in_mt.SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, 1))
-                    .and_then(|_| transform.SetInputType(0, &in_mt, 0))
-            }
-            .map_err(|e| format!("SetInputType NV12 failed: {e}"))?;
 
             unsafe {
-                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-                let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+                let _ = MFShutdown();
             }
-
-            Ok(Self {
-                keyframe_gate: KeyframeGate::new(config.keyframe_cooldown_ms),
-                config,
-                transform,
-                codec_api,
-                vendor,
-                gpu_name,
-                nv12_buf: Vec::new(),
-                frame_index: 0,
-                mf_started: true,
-            })
+            if errors.is_empty() {
+                Err("No H.264 Media Foundation encoder available".to_string())
+            } else {
+                Err(format!(
+                    "All H.264 MFT encoders failed ({})",
+                    errors.join(" | ")
+                ))
+            }
         }
 
         pub fn active_vendor(&self) -> HardwareVendor {
@@ -504,12 +591,97 @@ mod win {
             false
         }
 
+        fn drain_one_output(&mut self) -> Option<Vec<u8>> {
+            let stream_info = unsafe { self.transform.GetOutputStreamInfo(0) }.unwrap_or_default();
+            let make_out_sample = |sz: u32, flags: u32| -> Option<IMFSample> {
+                if (flags & 0x100) != 0 {
+                    return None;
+                }
+                let s = unsafe { MFCreateSample() }.ok()?;
+                let cap = sz.max(128 * 1024);
+                let b = unsafe { MFCreateMemoryBuffer(cap) }.ok()?;
+                unsafe {
+                    let _ = s.AddBuffer(&b);
+                }
+                Some(s)
+            };
+
+            for retry in 0..2 {
+                let out_sample = make_out_sample(stream_info.cbSize, stream_info.dwFlags);
+                let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: core::mem::ManuallyDrop::new(out_sample),
+                    dwStatus: 0,
+                    pEvents: core::mem::ManuallyDrop::new(None),
+                };
+                let mut status: u32 = 0;
+                let res = unsafe {
+                    self.transform
+                        .ProcessOutput(0, core::slice::from_mut(&mut out_buf), &mut status)
+                };
+
+                let mut stream_changed = false;
+                let produced = match res {
+                    Ok(()) => {
+                        if let Some(s) = out_buf.pSample.as_ref() {
+                            if let Ok(contiguous) = unsafe { s.ConvertToContiguousBuffer() } {
+                                let mut ptr: *mut u8 = core::ptr::null_mut();
+                                let mut cur_len: u32 = 0;
+                                if unsafe { contiguous.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
+                                    let bytes =
+                                        unsafe { core::slice::from_raw_parts(ptr, cur_len as usize) }.to_vec();
+                                    let _ = unsafe { contiguous.Unlock() };
+                                    Some(bytes)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    Err(e) if e.code().0 == MF_E_TRANSFORM_STREAM_CHANGE_CODE && retry == 0 => {
+                        stream_changed = true;
+                        None
+                    }
+                    Err(_) => None,
+                };
+
+                unsafe {
+                    core::mem::ManuallyDrop::drop(&mut out_buf.pSample);
+                    core::mem::ManuallyDrop::drop(&mut out_buf.pEvents);
+                }
+
+                if stream_changed {
+                    if let Ok(new_mt) = unsafe { self.transform.GetOutputAvailableType(0, 0) } {
+                        let _ = unsafe { self.transform.SetOutputType(0, &new_mt, 0) };
+                        continue;
+                    }
+                }
+                return produced;
+            }
+            None
+        }
+
         pub fn encode_bgra(
             &mut self,
             frame: &CapturedFrame,
             _now_ms: u64,
         ) -> Result<Option<EncodedAccessUnit>, String> {
             let started = Instant::now();
+            let fw = frame.width.max(16) & !1;
+            let fh = frame.height.max(16) & !1;
+            if fw != self.config.width || fh != self.config.height {
+                let mut new_cfg = self.config.clone();
+                new_cfg.width = fw;
+                new_cfg.height = fh;
+                if let Ok(rebuilt) = Self::new(new_cfg) {
+                    *self = rebuilt;
+                }
+            }
+
             bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, frame.stride, &mut self.nv12_buf);
 
             let sample: IMFSample = unsafe { MFCreateSample() }
@@ -537,67 +709,65 @@ mod win {
             unsafe {
                 let _ = sample.SetSampleTime(pts_100ns as i64);
                 let _ = sample.SetSampleDuration(dur_100ns as i64);
-                self.transform.ProcessInput(0, &sample, 0)
-                    .map_err(|e| format!("MFT ProcessInput failed: {e}"))?;
             }
 
-            let stream_info = unsafe {
-                self.transform.GetOutputStreamInfo(0)
-            }
-            .unwrap_or_default();
-            let out_sample: Option<IMFSample> = if (stream_info.dwFlags & 0x100) == 0 {
-                let s = unsafe { MFCreateSample() }.map_err(|e| format!("MFCreateSample out failed: {e}"))?;
-                let cap = stream_info.cbSize.max(128 * 1024);
-                let b = unsafe { MFCreateMemoryBuffer(cap) }.map_err(|e| format!("MFCreateMemoryBuffer out failed: {e}"))?;
-                unsafe { let _ = s.AddBuffer(&b); }
-                Some(s)
-            } else {
-                None
-            };
-
-            let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
-                dwStreamID: 0,
-                pSample: core::mem::ManuallyDrop::new(out_sample),
-                dwStatus: 0,
-                pEvents: core::mem::ManuallyDrop::new(None),
-            };
-            let mut status: u32 = 0;
-            let res = unsafe { self.transform.ProcessOutput(0, core::slice::from_mut(&mut out_buf), &mut status) };
-
-            let produced = if res.is_ok() {
-                if let Some(s) = out_buf.pSample.as_ref() {
-                    if let Ok(contiguous) = unsafe { s.ConvertToContiguousBuffer() } {
-                        let mut ptr: *mut u8 = core::ptr::null_mut();
-                        let mut cur_len: u32 = 0;
-                        if unsafe { contiguous.Lock(&mut ptr, None, Some(&mut cur_len)) }.is_ok() {
-                            let bytes = unsafe { core::slice::from_raw_parts(ptr, cur_len as usize) }.to_vec();
-                            let _ = unsafe { contiguous.Unlock() };
-                            Some(bytes)
-                        } else {
-                            None
+            let mut produced: Option<Vec<u8>> = None;
+            if self.is_async {
+                if let Some(eg) = &self.event_gen {
+                    let mut input_fed = false;
+                    for _ in 0..8 {
+                        let ev = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                            Ok(e) => e,
+                            Err(_) => break,
+                        };
+                        let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                        if ev_type == ME_TRANSFORM_NEED_INPUT && !input_fed {
+                            if unsafe { self.transform.ProcessInput(0, &sample, 0) }.is_ok() {
+                                input_fed = true;
+                            }
+                        } else if ev_type == ME_TRANSFORM_HAVE_OUTPUT {
+                            if let Some(bytes) = self.drain_one_output() {
+                                if !bytes.is_empty() {
+                                    produced = Some(bytes);
+                                }
+                            }
                         }
-                    } else {
-                        None
                     }
-                } else {
-                    None
+                    if !input_fed {
+                        let _ = unsafe { self.transform.ProcessInput(0, &sample, 0) };
+                    }
+                    if produced.is_none() {
+                        if let Some(bytes) = self.drain_one_output() {
+                            if !bytes.is_empty() {
+                                produced = Some(bytes);
+                            }
+                        }
+                    }
                 }
             } else {
-                None
-            };
-
-            unsafe {
-                core::mem::ManuallyDrop::drop(&mut out_buf.pSample);
-                core::mem::ManuallyDrop::drop(&mut out_buf.pEvents);
+                if let Err(e) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+                    return Err(format!("MFT ProcessInput failed: {e}"));
+                }
+                produced = self.drain_one_output();
             }
 
             match produced {
-                Some(data) if !data.is_empty() => Ok(Some(EncodedAccessUnit {
-                    is_keyframe: is_idr_access_unit(&data),
-                    data,
-                    pts_90khz,
-                    encode_ms: started.elapsed().as_secs_f32() * 1000.0,
-                })),
+                Some(mut data) if !data.is_empty() => {
+                    if has_sps_pps(&data) {
+                        self.cached_sps_pps = extract_sps_pps_prefix(&data);
+                    } else if has_idr_slice(&data) && !self.cached_sps_pps.is_empty() {
+                        let mut merged = Vec::with_capacity(self.cached_sps_pps.len() + data.len());
+                        merged.extend_from_slice(&self.cached_sps_pps);
+                        merged.extend_from_slice(&data);
+                        data = merged;
+                    }
+                    Ok(Some(EncodedAccessUnit {
+                        is_keyframe: is_idr_access_unit(&data),
+                        data,
+                        pts_90khz,
+                        encode_ms: started.elapsed().as_secs_f32() * 1000.0,
+                    }))
+                }
                 _ => Ok(None),
             }
         }

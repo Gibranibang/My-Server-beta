@@ -68,6 +68,7 @@ impl Default for CaptureConfig {
 pub enum CaptureEvent {
     Frame(CapturedFrame),
     IdleKeepalive,
+    NoChange,
     SecureDesktopWarning { active: bool, reason: String },
     DeviceLostRecovering { attempt: u32, reason: String },
     MonitorsChanged(Vec<MonitorInfo>),
@@ -538,7 +539,7 @@ mod win {
                         if self.idle_tracker.should_emit_keepalive(now_ms) {
                             return Ok(CaptureEvent::IdleKeepalive);
                         }
-                        return Ok(CaptureEvent::IdleKeepalive);
+                        return Ok(CaptureEvent::NoChange);
                     }
                     Err((attempt, reason)) => {
                         self.dxgi = None;
@@ -669,6 +670,10 @@ mod win {
                 captured_at_ms: now_ms,
                 monitor_id: self.active_monitor.id.clone(),
             }))
+        }
+
+        pub fn capture_one_gdi_fallback(&self, now_ms: u64) -> Result<CapturedFrame, CaptureError> {
+            self.capture_gdi_fallback(now_ms)
         }
 
         fn capture_gdi_fallback(&self, now_ms: u64) -> Result<CapturedFrame, CaptureError> {
@@ -820,6 +825,20 @@ mod win {
             let picked = pick_monitor(&self.monitors, Some(monitor_id));
             self.active_monitor = picked.clone();
             Ok(picked)
+        }
+
+        pub fn capture_one_gdi_fallback(&self, now_ms: u64) -> Result<CapturedFrame, CaptureError> {
+            let w = self.active_monitor.width.min(64).max(2) & !1;
+            let h = self.active_monitor.height.min(64).max(2) & !1;
+            Ok(CapturedFrame {
+                width: w,
+                height: h,
+                stride: w * 4,
+                bgra: vec![0u8; (w as usize) * (h as usize) * 4],
+                capture_ms: 0.1,
+                captured_at_ms: now_ms,
+                monitor_id: self.active_monitor.id.clone(),
+            })
         }
 
         pub fn capture_next(&mut self, _timeout_ms: u32, now_ms: u64) -> Result<CaptureEvent, CaptureError> {

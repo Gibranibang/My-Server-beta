@@ -4,10 +4,12 @@
   "description": "Restricted capability for backend-window (Backend bridge and scan folder commands only)",
   "local": true,
   "windows": [
-    "backend-window"
+    "backend-window",
+    "screen-viewer"
   ],
   "permissions": [
     "core:default",
+    "core:window:allow-close",
     "allow-open-in-browser",
     "allow-hide-backend-window",
     "allow-open-backend-window-with-intent",

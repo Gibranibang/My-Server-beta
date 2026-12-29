@@ -216,9 +216,18 @@ export default function ScreenStreamView(_props: ViewProps) {
 
   const handleOpenViewer = async (targetKind: "pc_host" | "android_host") => {
     try {
-      await invokeTauri("open_screen_viewer_window", { params: { target_kind: targetKind } })
+      await invokeTauri("open_backend_window")
+      const tab = targetKind === "android_host" ? "mirror_hp" : "remote_pc"
+      window.setTimeout(() => {
+        notify(
+          isId
+            ? `Pilih perangkat ${tab === "mirror_hp" ? "Remote Phone" : "Remote PC"} di tab Screen Stream.`
+            : `Select a ${tab === "mirror_hp" ? "Remote Phone" : "Remote PC"} host in Screen Stream.`,
+          "neutral"
+        )
+      }, 150)
     } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to open viewer", "danger")
+      notify(err instanceof Error ? err.message : "Failed to open Screen Stream hub", "danger")
     }
   }
 

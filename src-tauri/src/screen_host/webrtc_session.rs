@@ -8,7 +8,7 @@
 //! - `RouteTier::Relay`: optional TURN relay fallback
 
 use super::audio_wasapi::{AudioConfig, WasapiLoopbackCapture};
-use super::capture_dxgi::{CaptureConfig, CaptureEvent, DesktopCapturer};
+use super::capture_dxgi::{CaptureConfig, CaptureEvent, CapturedFrame, DesktopCapturer};
 use super::encode_mft::{BitrateController, EncoderConfig, MftH264Encoder};
 use super::input_win32::{InputInjectorConfig, Win32InputInjector};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -23,8 +23,10 @@ use myserver_stream_proto::signaling::{
 use myserver_stream_proto::telemetry::{RouteTier, StreamStatsSnapshot};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
@@ -33,8 +35,8 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{connect_async, connect_async_tls_with_config, Connector};
 use url::Url;
 
 pub const MAX_RTP_PAYLOAD_MTU: usize = 1200;
@@ -418,6 +420,135 @@ async fn fetch_ice_servers(http_base_url: &str, token: &str) -> Vec<IceServerEnt
         .unwrap_or_default()
 }
 
+fn is_private_or_local_ws_url(raw_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".lan") {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_link_local() || is_rfc1918(ip) || is_cgnat_or_zerotier(ip);
+    }
+    if let Ok(ip6) = lower.parse::<std::net::Ipv6Addr>() {
+        return ip6.is_loopback() || ip6.is_unique_local();
+    }
+    false
+}
+
+#[derive(Debug)]
+struct LanInsecureCertVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for LanInsecureCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+async fn connect_ws_tls_flexible(
+    ws_url: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    String,
+> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    if ws_url.starts_with("wss://") && is_private_or_local_ws_url(ws_url) {
+        let cfg = rustls::ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(LanInsecureCertVerifier))
+            .with_no_client_auth();
+        let connector = Connector::Rustls(Arc::new(cfg));
+        let (ws_stream, _) = connect_async_tls_with_config(ws_url, None, false, Some(connector))
+            .await
+            .map_err(|e| format!("Signaling LAN WSS connect failed: {e}"))?;
+        Ok(ws_stream)
+    } else {
+        let (ws_stream, _) = connect_async(ws_url)
+            .await
+            .map_err(|e| format!("Signaling WebSocket connect failed: {e}"))?;
+        Ok(ws_stream)
+    }
+}
+
+/// Picks the registered local candidate address matching `remote_ip` so `str0m`
+/// never receives `0.0.0.0:port` as `Receive::destination`.
+pub fn pick_matching_local_addr(candidates: &[SocketAddr], remote_ip: IpAddr) -> SocketAddr {
+    if let IpAddr::V4(rem_v4) = remote_ip {
+        let ro = rem_v4.octets();
+        if let Some(found) = candidates.iter().find(|c| match c.ip() {
+            IpAddr::V4(lv4) => {
+                let lo = lv4.octets();
+                lo[0] == ro[0] && lo[1] == ro[1] && lo[2] == ro[2]
+            }
+            _ => false,
+        }) {
+            return *found;
+        }
+        if let Some(found) = candidates.iter().find(|c| match c.ip() {
+            IpAddr::V4(lv4) => {
+                let lo = lv4.octets();
+                lo[0] == ro[0] && lo[1] == ro[1]
+            }
+            _ => false,
+        }) {
+            return *found;
+        }
+    }
+    candidates
+        .iter()
+        .copied()
+        .find(|c| !c.ip().is_loopback() && !c.ip().is_unspecified())
+        .or_else(|| candidates.first().copied())
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+}
+
 async fn discover_stun_reflexive_addr(
     udp: &TokioUdpSocket,
     ice_servers: &[IceServerEntry],
@@ -433,7 +564,10 @@ async fn discover_stun_reflexive_addr(
             } else {
                 format!("{host_port}:3478")
             };
-            let Ok(mut addrs) = tokio::net::lookup_host(&target_str).await else {
+            let Ok(Ok(mut addrs)) =
+                tokio::time::timeout(Duration::from_millis(1200), tokio::net::lookup_host(&target_str))
+                    .await
+            else {
                 continue;
             };
             let Some(stun_addr) = addrs.find(|a| a.is_ipv4()) else {
@@ -467,6 +601,8 @@ fn build_signaling_ws_url(cfg: &WebRtcSessionConfig) -> Result<String, String> {
         q.append_pair("device_id", &cfg.device_id);
         q.append_pair("device_name", &cfg.device_name);
         q.append_pair("platform", "windows");
+        q.append_pair("role", "host");
+        q.append_pair("target_kind", "pc_host");
     }
     Ok(url.to_string())
 }
@@ -477,6 +613,7 @@ struct ActiveWebRtcSession {
     mode: PermissionMode,
     rtc: Rtc,
     udp: TokioUdpSocket,
+    local_candidate_addrs: Vec<SocketAddr>,
     video_mid: Option<Mid>,
     audio_mid: Option<Mid>,
     video_pt: Option<Pt>,
@@ -488,9 +625,13 @@ struct ActiveWebRtcSession {
     audio: Option<WasapiLoopbackCapture>,
     injector: Win32InputInjector,
     bitrate: BitrateController,
+    quality_cap_kbps: u32,
     route_tier: RouteTier,
     connected: bool,
     privacy_paused: bool,
+    last_frame: Option<CapturedFrame>,
+    has_sent_keyframe: bool,
+    needs_idr_resend: bool,
     last_rtt_ms: f32,
     last_jitter_ms: f32,
     last_loss_pct: f32,
@@ -539,6 +680,7 @@ impl ActiveWebRtcSession {
             Event::IceConnectionStateChange(state) => match state {
                 IceConnectionState::Connected | IceConnectionState::Completed => {
                     self.connected = true;
+                    self.needs_idr_resend = true;
                     let _ = self.encoder.request_idr(now_ms);
                     emit_sidecar_event(&SidecarEvent::SessionState {
                         session_id: Some(self.session_id.clone()),
@@ -571,6 +713,7 @@ impl ActiveWebRtcSession {
                 }
             }
             Event::KeyframeRequest(_) => {
+                self.needs_idr_resend = true;
                 let _ = self.encoder.request_idr(now_ms);
             }
             Event::ChannelOpen(cid, label) => {
@@ -607,7 +750,8 @@ impl ActiveWebRtcSession {
                     self.last_rtt_ms = rtt.as_secs_f32() * 1000.0;
                 }
                 let next_kbps = self.bitrate.on_network_sample(self.last_loss_pct, self.last_rtt_ms);
-                let capped = next_kbps.min(cfg.max_bitrate_kbps.max(800));
+                let cap = self.quality_cap_kbps.min(cfg.max_bitrate_kbps.max(800));
+                let capped = next_kbps.min(cap);
                 self.encoder.set_bitrate_kbps(capped);
             }
             Event::MediaEgressStats(egress) => {
@@ -699,19 +843,24 @@ async fn create_webrtc_session_from_offer(
         .map_err(|e| format!("Failed to inspect UDP local_addr: {e}"))?
         .port();
 
-    let mut rtc = Rtc::builder().build();
+    let mut rtc = Rtc::builder()
+        .set_stats_interval(Some(Duration::from_secs(1)))
+        .build();
 
+    let mut local_candidate_addrs: Vec<SocketAddr> = Vec::new();
     let local_ips = discover_local_ipv4_addrs();
     for ip in &local_ips {
         let addr = SocketAddr::new(IpAddr::V4(*ip), local_port);
         if let Ok(cand) = Candidate::host(addr, "udp") {
             rtc.add_local_candidate(cand);
+            local_candidate_addrs.push(addr);
         }
     }
     if local_ips.is_empty() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
         if let Ok(cand) = Candidate::host(addr, "udp") {
             rtc.add_local_candidate(cand);
+            local_candidate_addrs.push(addr);
         }
     }
 
@@ -778,6 +927,7 @@ async fn create_webrtc_session_from_offer(
         mode,
         rtc,
         udp,
+        local_candidate_addrs,
         video_mid: None,
         audio_mid: None,
         video_pt: None,
@@ -789,9 +939,13 @@ async fn create_webrtc_session_from_offer(
         audio,
         injector,
         bitrate,
+        quality_cap_kbps: cfg.max_bitrate_kbps.max(800),
         route_tier: RouteTier::Unknown,
         connected: false,
         privacy_paused: false,
+        last_frame: None,
+        has_sent_keyframe: false,
+        needs_idr_resend: true,
         last_rtt_ms: 0.0,
         last_jitter_ms: 0.0,
         last_loss_pct: 0.0,
@@ -827,47 +981,76 @@ pub async fn run_webrtc_host_loop(
     let ws_url = build_signaling_ws_url(&cfg)?;
     let ice_servers = fetch_ice_servers(&cfg.http_base_url, &cfg.bearer_token).await;
 
-    let (ws_stream, _) = connect_async(&ws_url)
-        .await
-        .map_err(|e| format!("Signaling WebSocket connect failed: {e}"))?;
-    let (mut ws_write, mut ws_read) = ws_stream.split();
-
-    emit_sidecar_event(&SidecarEvent::SignalingState {
-        connected: true,
-        detail: "connected".to_string(),
-    });
-
-    let hello = SignalingMessage::Hello {
-        device_id: cfg.device_id.clone(),
-        device_name: cfg.device_name.clone(),
-        platform: PlatformKind::Windows,
-        target_kind: Some(TargetKind::PcHost),
-        protocol_version: PROTOCOL_VERSION,
-        host_ready: true,
-        pubkey_b64: Some(identity.public_key_b64.clone()),
-    };
-    if let Ok(text) = hello.to_json() {
-        let _ = ws_write.send(WsMessage::Text(text.into())).await;
-    }
-
     let mut guard = SelfMirrorGuard::new();
     let mut active_session: Option<ActiveWebRtcSession> = None;
     let mut pending_peer: Option<(String, String, PermissionMode)> = None;
+    let mut pending_ice_candidates: HashMap<String, Vec<String>> = HashMap::new();
     let frame_interval = Duration::from_millis((1000 / cfg.target_fps.clamp(15, 120)) as u64);
     let mut media_tick = tokio::time::interval(frame_interval);
     let mut udp_buf = vec![0u8; 2048];
+    let mut reconnect_delay_secs: u64 = 1;
+    let mut should_exit_permanently = false;
 
-    loop {
+    'reconnect: while !should_exit_permanently {
+        let ws_stream = match connect_ws_tls_flexible(&ws_url).await {
+            Ok(s) => {
+                reconnect_delay_secs = 1;
+                s
+            }
+            Err(err) => {
+                emit_sidecar_event(&SidecarEvent::SignalingState {
+                    connected: false,
+                    detail: format!("reconnecting:{reconnect_delay_secs}s"),
+                });
+                emit_sidecar_event(&SidecarEvent::Error { message: err });
+                tokio::select! {
+                    cmd_opt = cmd_rx.recv() => {
+                        match cmd_opt {
+                            None | Some(SidecarCommand::Shutdown) => break 'reconnect,
+                            Some(_) => continue 'reconnect,
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(reconnect_delay_secs)) => {
+                        reconnect_delay_secs = (reconnect_delay_secs * 2).min(15);
+                        continue 'reconnect;
+                    }
+                }
+            }
+        };
+        let (mut ws_write, mut ws_read) = ws_stream.split();
+
+        emit_sidecar_event(&SidecarEvent::SignalingState {
+            connected: true,
+            detail: "connected".to_string(),
+        });
+
+        let hello = SignalingMessage::Hello {
+            device_id: cfg.device_id.clone(),
+            device_name: cfg.device_name.clone(),
+            platform: PlatformKind::Windows,
+            target_kind: Some(TargetKind::PcHost),
+            protocol_version: PROTOCOL_VERSION,
+            host_ready: true,
+            pubkey_b64: Some(identity.public_key_b64.clone()),
+            turbo_mode: None,
+        };
+        if let Ok(text) = hello.to_json() {
+            let _ = ws_write.send(WsMessage::Text(text.into())).await;
+        }
+
+        loop {
         let now = Instant::now();
         let now_ms = now_unix_ms();
 
         tokio::select! {
             cmd_opt = cmd_rx.recv() => {
                 let Some(cmd) = cmd_opt else {
+                    should_exit_permanently = true;
                     break;
                 };
                 match cmd {
                     SidecarCommand::Shutdown => {
+                        should_exit_permanently = true;
                         break;
                     }
                     SidecarCommand::HostDecision { session_id, accepted, granted_mode, reason } => {
@@ -923,10 +1106,29 @@ pub async fn run_webrtc_host_loop(
                             if let Ok(picked) = sess.capturer.select_monitor(&monitor_id) {
                                 let bounds = sess.capturer.virtual_bounds();
                                 sess.injector.update_display_geometry(picked.clone(), bounds);
+                                if let Ok(rebuilt) = MftH264Encoder::new(EncoderConfig {
+                                    width: picked.width,
+                                    height: picked.height,
+                                    fps: cfg.target_fps.clamp(15, 120),
+                                    bitrate_kbps: sess.bitrate.current_kbps().min(sess.quality_cap_kbps),
+                                    keyframe_cooldown_ms: 250,
+                                }) {
+                                    sess.encoder = rebuilt;
+                                }
+                                sess.last_frame = None;
+                                sess.needs_idr_resend = true;
+                                let mons = sess.capturer.monitors().to_vec();
                                 emit_sidecar_event(&SidecarEvent::Monitors {
-                                    monitors: sess.capturer.monitors().to_vec(),
+                                    monitors: mons.clone(),
                                     active_monitor_id: picked.id,
                                 });
+                                let ml = SignalingMessage::MonitorList {
+                                    session_id: sess.session_id.clone(),
+                                    monitors: mons,
+                                };
+                                if let Ok(j) = ml.to_json() {
+                                    let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                                }
                             }
                         }
                     }
@@ -1153,6 +1355,20 @@ pub async fn run_webrtc_host_loop(
                                         if let Ok(j) = reply.to_json() {
                                             let _ = ws_write.send(WsMessage::Text(j.into())).await;
                                         }
+                                        let ml = SignalingMessage::MonitorList {
+                                            session_id: session_id.clone(),
+                                            monitors: sess.capturer.monitors().to_vec(),
+                                        };
+                                        if let Ok(j) = ml.to_json() {
+                                            let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                                        }
+                                        if let Some(queued) = pending_ice_candidates.remove(&session_id) {
+                                            for cand_str in queued {
+                                                if let Ok(cand) = Candidate::from_sdp_string(&cand_str) {
+                                                    sess.rtc.add_remote_candidate(cand);
+                                                }
+                                            }
+                                        }
                                         let _ = sess.rtc.handle_input(Input::Timeout(Instant::now()));
                                         let _ = sess.drain_rtc_outputs(&cfg).await;
                                         active_session = Some(sess);
@@ -1185,6 +1401,11 @@ pub async fn run_webrtc_host_loop(
                                             let _ = sess.drain_rtc_outputs(&cfg).await;
                                         }
                                     }
+                                } else {
+                                    pending_ice_candidates
+                                        .entry(session_id)
+                                        .or_default()
+                                        .push(candidate);
                                 }
                             }
                             SignalingMessage::MonitorSelect { session_id, monitor_id } => {
@@ -1193,11 +1414,45 @@ pub async fn run_webrtc_host_loop(
                                         if let Ok(picked) = sess.capturer.select_monitor(&monitor_id) {
                                             let bounds = sess.capturer.virtual_bounds();
                                             sess.injector.update_display_geometry(picked.clone(), bounds);
+                                            if let Ok(rebuilt) = MftH264Encoder::new(EncoderConfig {
+                                                width: picked.width,
+                                                height: picked.height,
+                                                fps: cfg.target_fps.clamp(15, 120),
+                                                bitrate_kbps: sess.bitrate.current_kbps().min(sess.quality_cap_kbps),
+                                                keyframe_cooldown_ms: 250,
+                                            }) {
+                                                sess.encoder = rebuilt;
+                                            }
+                                            sess.last_frame = None;
+                                            sess.needs_idr_resend = true;
+                                            let mons = sess.capturer.monitors().to_vec();
                                             emit_sidecar_event(&SidecarEvent::Monitors {
-                                                monitors: sess.capturer.monitors().to_vec(),
+                                                monitors: mons.clone(),
                                                 active_monitor_id: picked.id,
                                             });
+                                            let ml = SignalingMessage::MonitorList {
+                                                session_id: sess.session_id.clone(),
+                                                monitors: mons,
+                                            };
+                                            if let Ok(j) = ml.to_json() {
+                                                let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                                            }
                                         }
+                                    }
+                                }
+                            }
+                            SignalingMessage::QualitySelect { session_id, preset } => {
+                                if let Some(sess) = &mut active_session {
+                                    if sess.session_id == session_id {
+                                        let cap = match preset.to_ascii_lowercase().as_str() {
+                                            "720p60" => 6_000,
+                                            "1080p60" => 14_000,
+                                            "1440p60" => 25_000,
+                                            _ => cfg.max_bitrate_kbps.max(800),
+                                        };
+                                        sess.quality_cap_kbps = cap;
+                                        sess.encoder.set_bitrate_kbps(sess.bitrate.current_kbps().min(cap));
+                                        sess.needs_idr_resend = true;
                                     }
                                 }
                             }
@@ -1233,6 +1488,7 @@ pub async fn run_webrtc_host_loop(
                                     mode: None,
                                     reason: Some(reason),
                                 });
+                                should_exit_permanently = true;
                                 break;
                             }
                             _ => {}
@@ -1257,9 +1513,14 @@ pub async fn run_webrtc_host_loop(
                             match ev {
                                 CaptureEvent::Frame(frame) => {
                                     sess.last_capture_ms = frame.capture_ms;
+                                    sess.last_frame = Some(frame.clone());
                                     if let Ok(Some(au)) = sess.encoder.encode_bgra(&frame, now_ms) {
                                         sess.last_encode_ms = au.encode_ms;
                                         sess.frame_counter += 1;
+                                        if au.is_keyframe {
+                                            sess.has_sent_keyframe = true;
+                                            sess.needs_idr_resend = false;
+                                        }
                                         if let (Some(mid), Some(pt)) = (sess.video_mid, sess.video_pt) {
                                             if let Some(writer) = sess.rtc.writer(mid) {
                                                 let media_time = MediaTime::new(au.pts_90khz, Frequency::NINETY_KHZ);
@@ -1269,17 +1530,51 @@ pub async fn run_webrtc_host_loop(
                                         }
                                     }
                                 }
+                                CaptureEvent::IdleKeepalive => {
+                                    if !sess.has_sent_keyframe || sess.needs_idr_resend {
+                                        if sess.last_frame.is_none() {
+                                            if let Ok(gdi_frame) = sess.capturer.capture_one_gdi_fallback(now_ms) {
+                                                sess.last_frame = Some(gdi_frame);
+                                            }
+                                        }
+                                        if let Some(cached) = sess.last_frame.clone() {
+                                            let _ = sess.encoder.request_idr(now_ms);
+                                            if let Ok(Some(au)) = sess.encoder.encode_bgra(&cached, now_ms) {
+                                                sess.last_encode_ms = au.encode_ms;
+                                                sess.frame_counter += 1;
+                                                if au.is_keyframe {
+                                                    sess.has_sent_keyframe = true;
+                                                    sess.needs_idr_resend = false;
+                                                }
+                                                if let (Some(mid), Some(pt)) = (sess.video_mid, sess.video_pt) {
+                                                    if let Some(writer) = sess.rtc.writer(mid) {
+                                                        let media_time = MediaTime::new(au.pts_90khz, Frequency::NINETY_KHZ);
+                                                        let _ = writer.write(pt, now, media_time, au.data);
+                                                    }
+                                                    let _ = sess.drain_rtc_outputs(&cfg).await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 CaptureEvent::SecureDesktopWarning { active, reason } => {
                                     emit_sidecar_event(&SidecarEvent::SecureDesktopWarning { active, reason });
                                 }
                                 CaptureEvent::MonitorsChanged(monitors) => {
                                     let active_id = sess.capturer.active_monitor().id.clone();
                                     emit_sidecar_event(&SidecarEvent::Monitors {
-                                        monitors,
+                                        monitors: monitors.clone(),
                                         active_monitor_id: active_id,
                                     });
+                                    let ml = SignalingMessage::MonitorList {
+                                        session_id: sess.session_id.clone(),
+                                        monitors,
+                                    };
+                                    if let Ok(j) = ml.to_json() {
+                                        let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                                    }
                                 }
-                                CaptureEvent::IdleKeepalive | CaptureEvent::DeviceLostRecovering { .. } => {}
+                                CaptureEvent::NoChange | CaptureEvent::DeviceLostRecovering { .. } => {}
                             }
                         }
 
@@ -1312,17 +1607,35 @@ pub async fn run_webrtc_host_loop(
                 }
             } => {
                 if let (Ok((n, src)), Some(sess)) = (udp_res, &mut active_session) {
-                    if let Ok(dst) = sess.udp.local_addr() {
-                        sess.route_tier = classify_route_tier(dst.ip(), src.ip(), false);
-                        if let Ok(receive) = Receive::new(Protocol::Udp, src, dst, &udp_buf[..n]) {
-                            let _ = sess.rtc.handle_input(Input::Receive(now, receive));
-                            let _ = sess.drain_rtc_outputs(&cfg).await;
-                        }
+                    let dst = pick_matching_local_addr(&sess.local_candidate_addrs, src.ip());
+                    sess.route_tier = classify_route_tier(dst.ip(), src.ip(), false);
+                    if let Ok(receive) = Receive::new(Protocol::Udp, src, dst, &udp_buf[..n]) {
+                        let _ = sess.rtc.handle_input(Input::Receive(now, receive));
+                        let _ = sess.drain_rtc_outputs(&cfg).await;
                     }
                 }
             }
         }
-    }
+        } // end inner select loop
+
+        if !should_exit_permanently {
+            emit_sidecar_event(&SidecarEvent::SignalingState {
+                connected: false,
+                detail: format!("reconnecting:{reconnect_delay_secs}s"),
+            });
+            tokio::select! {
+                cmd_opt = cmd_rx.recv() => {
+                    match cmd_opt {
+                        None | Some(SidecarCommand::Shutdown) => break 'reconnect,
+                        Some(_) => {}
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(reconnect_delay_secs)) => {
+                    reconnect_delay_secs = (reconnect_delay_secs * 2).min(15);
+                }
+            }
+        }
+    } // end 'reconnect loop
 
     if let Some(mut sess) = active_session.take() {
         sess.shutdown_cleanly();

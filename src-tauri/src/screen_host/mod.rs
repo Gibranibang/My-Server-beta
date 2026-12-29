@@ -173,7 +173,29 @@ fn spawn_parent_watchdog(parent_pid: u32, cmd_tx: mpsc::Sender<SidecarCommand>) 
 #[cfg(not(target_os = "windows"))]
 fn spawn_parent_watchdog(_parent_pid: u32, _cmd_tx: mpsc::Sender<SidecarCommand>) {}
 
+#[cfg(target_os = "windows")]
+fn enable_windows_dpi_awareness() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+            let _ = SetProcessDPIAware();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn enable_windows_dpi_awareness() {}
+
 pub fn run_sidecar_cli() -> Result<(), String> {
+    enable_windows_dpi_awareness();
+    static CRYPTO_INIT: std::sync::Once = std::sync::Once::new();
+    CRYPTO_INIT.call_once(|| {
+        str0m::crypto::from_feature_flags().install_process_default();
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
     let args = SidecarCliArgs::parse_from(std::env::args().skip(1))?;
     let cfg = WebRtcSessionConfig {
         signaling_url: args.signaling_url,

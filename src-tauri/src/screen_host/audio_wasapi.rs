@@ -179,6 +179,7 @@ mod win {
         src_channels: usize,
         is_float: bool,
         opus: OpusFrameEncoder,
+        last_device_check: std::time::Instant,
     }
 
     impl WasapiLoopbackCapture {
@@ -198,6 +199,7 @@ mod win {
                 src_channels: OPUS_CHANNELS,
                 is_float: true,
                 opus,
+                last_device_check: std::time::Instant::now(),
             };
             cap.init_default_device()?;
             Ok(cap)
@@ -302,7 +304,11 @@ mod win {
             }
         }
 
-        fn check_device_changed(&self) -> bool {
+        fn check_device_changed(&mut self) -> bool {
+            if self.last_device_check.elapsed() < std::time::Duration::from_secs(2) {
+                return false;
+            }
+            self.last_device_check = std::time::Instant::now();
             if let Ok(enumerator) =
                 unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) }
             {

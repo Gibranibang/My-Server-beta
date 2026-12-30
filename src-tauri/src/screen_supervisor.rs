@@ -593,50 +593,98 @@ pub fn shutdown_supervisor(app: &AppHandle) {
     }
 }
 
-pub fn open_or_focus_screen_viewer_window(
+pub async fn open_or_focus_screen_viewer_window(
     app: &AppHandle,
     params: Option<Value>,
 ) -> Result<(), String> {
-    if let Some(wv) = app.get_webview_window("screen-viewer") {
-        if let Some(ref detail) = params {
-            if let Ok(json_str) = serde_json::to_string(detail) {
-                let _ = wv.eval(&format!(
-                    "window.dispatchEvent(new CustomEvent('myserver:screen-viewer-open', {{ detail: {json_str} }}));"
-                ));
+    let proxy = app.state::<BackendProxyState>().inner().clone();
+    let api_base = proxy.proxy_base_url();
+    let (ws_base, token, device_id, device_name) =
+        resolve_backend_connection(app, None, None, None, None).await?;
+
+    let is_android_host = params
+        .as_ref()
+        .map(|p| {
+            let tk = p.get("target_kind").and_then(|v| v.as_str()).unwrap_or("");
+            let plat = p.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+            tk.eq_ignore_ascii_case("android_host") || plat.eq_ignore_ascii_case("android")
+        })
+        .unwrap_or(false);
+
+    let (init_w, init_h, min_w, min_h) = if is_android_host {
+        (420.0, 860.0, 280.0, 480.0)
+    } else {
+        (1280.0, 760.0, 640.0, 420.0)
+    };
+
+    let title = params
+        .as_ref()
+        .and_then(|p| p.get("device_name").and_then(|v| v.as_str()))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|name| {
+            if is_android_host {
+                format!("{name} — Remote Phone")
+            } else {
+                format!("{name} — Remote PC")
             }
-        }
+        })
+        .unwrap_or_else(|| "My-Server Screen Viewer".to_string());
+
+    let bootstrap_val = json!({
+        "apiBase": api_base,
+        "wsBase": ws_base,
+        "token": token,
+        "deviceId": device_id,
+        "deviceName": device_name,
+    });
+    let bootstrap_json = serde_json::to_string(&bootstrap_val)
+        .map_err(|e| format!("Gagal menyerialisasi bootstrap viewer: {e}"))?;
+    let params_json = params
+        .as_ref()
+        .and_then(|p| serde_json::to_string(p).ok())
+        .unwrap_or_else(|| "{}".to_string());
+
+    if let Some(wv) = app.get_webview_window("screen-viewer") {
+        let _ = wv.set_title(&title);
+        let _ = wv.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h)));
+        let _ = wv.set_size(tauri::LogicalSize::new(init_w, init_h));
+        let eval_js = format!(
+            "window.__MYSERVER_DESKTOP_SHELL__ = true; \
+             window.__MYSERVER_SCREEN_VIEWER_BOOTSTRAP__ = {bootstrap_json}; \
+             window.__MYSERVER_SCREEN_VIEWER_PARAMS__ = {params_json}; \
+             window.dispatchEvent(new CustomEvent('myserver:screen-viewer-open', {{ detail: {params_json} }}));"
+        );
+        let _ = wv.eval(&eval_js);
         let _ = wv.unminimize();
         let _ = wv.show();
         let _ = wv.set_focus();
         return Ok(());
     }
 
-    let mut builder = WebviewWindowBuilder::new(
+    let init_js = format!(
+        "window.__MYSERVER_DESKTOP_SHELL__ = true; \
+         window.__MYSERVER_SCREEN_VIEWER_BOOTSTRAP__ = {bootstrap_json}; \
+         window.__MYSERVER_SCREEN_VIEWER_PARAMS__ = {params_json};"
+    );
+
+    let win = WebviewWindowBuilder::new(
         app,
         "screen-viewer",
-        WebviewUrl::App("backend/index.html?window=screen-viewer".into()),
+        WebviewUrl::App("backend/screen-viewer.html?window=screen-viewer".into()),
     )
-    .title("MyServer Screen Viewer")
-    .inner_size(1280.0, 760.0)
-    .min_inner_size(640.0, 420.0)
+    .title(&title)
+    .inner_size(init_w, init_h)
+    .min_inner_size(min_w, min_h)
+    .background_color(tauri::webview::Color(0x0D, 0x0F, 0x10, 0xFF))
     .resizable(true)
     .decorations(true)
     .transparent(false)
     .always_on_top(false)
-    .center();
-
-    if let Some(ref detail) = params {
-        if let Ok(json_str) = serde_json::to_string(detail) {
-            let init_js = format!(
-                "window.__MYSERVER_SCREEN_VIEWER_PARAMS__ = {json_str};"
-            );
-            builder = builder.initialization_script(&init_js);
-        }
-    }
-
-    let win = builder
-        .build()
-        .map_err(|e| format!("Gagal membuka screen-viewer window: {e}"))?;
+    .center()
+    .initialization_script(&init_js)
+    .build()
+    .map_err(|e| format!("Gagal membuka screen-viewer window: {e}"))?;
 
     crate::set_window_taskbar_icon(&win);
     let _ = win.show();
@@ -837,11 +885,11 @@ pub async fn screen_host_revoke_trusted_peer(
     Ok(val)
 }
 
-pub fn open_screen_viewer_window(
+pub async fn open_screen_viewer_window(
     app: AppHandle,
     params: Option<Value>,
 ) -> Result<(), String> {
-    open_or_focus_screen_viewer_window(&app, params)
+    open_or_focus_screen_viewer_window(&app, params).await
 }
 
 #[cfg(test)]

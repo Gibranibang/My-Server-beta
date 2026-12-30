@@ -2117,11 +2117,11 @@ async fn screen_host_revoke_trusted_peer(
 }
 
 #[tauri::command]
-fn open_screen_viewer_window(
+async fn open_screen_viewer_window(
     app: AppHandle,
     params: Option<serde_json::Value>,
 ) -> Result<(), String> {
-    screen_supervisor::open_screen_viewer_window(app, params)
+    screen_supervisor::open_screen_viewer_window(app, params).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

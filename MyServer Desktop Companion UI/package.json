@@ -1,7 +1,7 @@
 {
   "name": "figma-make-app",
   "private": true,
-  "version": "5.6.18",
+  "version": "5.6.19",
   "type": "module",
   "scripts": {
     "dev": "vite",

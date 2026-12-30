@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>My-Server Screen Viewer</title>
+  <style>
+    @font-face {
+      font-family: 'Doto';
+      font-style: normal;
+      font-weight: 400 900;
+      font-display: swap;
+      src: url('./static/fonts/doto-latin.woff2') format('woff2');
+    }
+    :root {
+      --font-doto: 'Doto', ui-monospace, monospace;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #0D0F10;
+      color: #F4F6F8;
+      overflow: hidden;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+    #ssViewerBoot {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: #0D0F10;
+      color: #9BA3AB;
+      font-size: 13px;
+      z-index: 1;
+    }
+    #ssViewerBoot strong {
+      color: #F4F6F8;
+      font-size: 15px;
+    }
+  </style>
+  <link rel="stylesheet" href="./static/vendor/screen-stream.css">
+</head>
+<body>
+  <div id="ssViewerBoot" aria-live="polite">
+    <strong>My-Server Screen Viewer</strong>
+    <span>Preparing secure stream...</span>
+  </div>
+  <script>
+    (function () {
+      try {
+        var b = window.__MYSERVER_SCREEN_VIEWER_BOOTSTRAP__;
+        if (b && typeof b === 'object') {
+          window.__MYSERVER_DESKTOP_SHELL__ = true;
+          if (b.apiBase) window.backendOrigin = String(b.apiBase).replace(/\/+$/, '');
+          if (b.wsBase) window.__MYSERVER_ACTIVE_SERVER_URL__ = String(b.wsBase).replace(/\/+$/, '');
+          if (b.token) window.authToken = String(b.token);
+          if (b.deviceId) window.__MYSERVER_DESKTOP_DEVICE_ID__ = String(b.deviceId);
+          if (b.deviceName) window.__MYSERVER_DESKTOP_DEVICE_NAME__ = String(b.deviceName);
+          if (b.lang) window.currentLang = String(b.lang);
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <script src="./static/vendor/screen-stream.js"></script>
+</body>
+</html>

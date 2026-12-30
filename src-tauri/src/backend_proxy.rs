@@ -243,8 +243,12 @@ pub fn emit_backend_event(app: &AppHandle, event_name: &str, payload: &serde_jso
         "window.dispatchEvent(new CustomEvent('{}', {{ detail: {} }}));",
         event_name, json_str
     );
-    for label in ["backend-window", "screen-viewer", "main"] {
-        if let Some(wv) = app.get_webview_window(label) {
+    for (label, wv) in app.webview_windows() {
+        if label == "backend-window"
+            || label == "main"
+            || label == "screen-viewer"
+            || label.starts_with("screen-viewer-")
+        {
             let _ = wv.eval(&script);
         }
     }

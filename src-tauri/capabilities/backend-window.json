@@ -5,7 +5,8 @@
   "local": true,
   "windows": [
     "backend-window",
-    "screen-viewer"
+    "screen-viewer",
+    "screen-viewer-*"
   ],
   "permissions": [
     "core:default",

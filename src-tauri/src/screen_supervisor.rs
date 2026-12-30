@@ -593,6 +593,41 @@ pub fn shutdown_supervisor(app: &AppHandle) {
     }
 }
 
+fn sanitize_viewer_window_label(params: Option<&Value>) -> String {
+    let raw = params
+        .and_then(|p| p.get("window_label").and_then(|v| v.as_str()))
+        .unwrap_or("");
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    if cleaned == "screen-viewer" || cleaned.starts_with("screen-viewer-") {
+        return cleaned;
+    }
+    let is_virtual = params
+        .and_then(|p| p.get("display_mode").and_then(|v| v.as_str()))
+        .map(|m| m.eq_ignore_ascii_case("virtual"))
+        .unwrap_or(false);
+    if is_virtual {
+        let raw_key = params
+            .and_then(|p| {
+                p.get("app_package")
+                    .or_else(|| p.get("stream_id"))
+                    .and_then(|v| v.as_str())
+            })
+            .unwrap_or("app");
+        let slug: String = raw_key
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(30)
+            .collect();
+        return format!("screen-viewer-app-{}", if slug.is_empty() { "app" } else { &slug });
+    }
+    "screen-viewer".to_string()
+}
+
 pub async fn open_or_focus_screen_viewer_window(
     app: &AppHandle,
     params: Option<Value>,
@@ -601,6 +636,16 @@ pub async fn open_or_focus_screen_viewer_window(
     let api_base = proxy.proxy_base_url();
     let (ws_base, token, device_id, device_name) =
         resolve_backend_connection(app, None, None, None, None).await?;
+
+    let window_label = sanitize_viewer_window_label(params.as_ref());
+    let viewer_device_id = if window_label == "screen-viewer" {
+        format!("{device_id}_screen-viewer")
+    } else {
+        let suffix = format!("_{window_label}");
+        let max_base = 80usize.saturating_sub(suffix.len());
+        let base: String = device_id.chars().take(max_base).collect();
+        format!("{base}{suffix}")
+    };
 
     let is_android_host = params
         .as_ref()
@@ -635,8 +680,9 @@ pub async fn open_or_focus_screen_viewer_window(
         "apiBase": api_base,
         "wsBase": ws_base,
         "token": token,
-        "deviceId": device_id,
+        "deviceId": viewer_device_id,
         "deviceName": device_name,
+        "windowLabel": window_label,
     });
     let bootstrap_json = serde_json::to_string(&bootstrap_val)
         .map_err(|e| format!("Gagal menyerialisasi bootstrap viewer: {e}"))?;
@@ -645,7 +691,7 @@ pub async fn open_or_focus_screen_viewer_window(
         .and_then(|p| serde_json::to_string(p).ok())
         .unwrap_or_else(|| "{}".to_string());
 
-    if let Some(wv) = app.get_webview_window("screen-viewer") {
+    if let Some(wv) = app.get_webview_window(&window_label) {
         let _ = wv.set_title(&title);
         let _ = wv.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h)));
         let _ = wv.set_size(tauri::LogicalSize::new(init_w, init_h));
@@ -668,10 +714,11 @@ pub async fn open_or_focus_screen_viewer_window(
          window.__MYSERVER_SCREEN_VIEWER_PARAMS__ = {params_json};"
     );
 
+    let url_path = format!("backend/screen-viewer.html?window=screen-viewer&label={window_label}");
     let win = WebviewWindowBuilder::new(
         app,
-        "screen-viewer",
-        WebviewUrl::App("backend/screen-viewer.html?window=screen-viewer".into()),
+        &window_label,
+        WebviewUrl::App(url_path.into()),
     )
     .title(&title)
     .inner_size(init_w, init_h)

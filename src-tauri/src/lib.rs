@@ -2385,8 +2385,8 @@ pub fn run() {
                     *guard = None;
                     return;
                 }
-                if window.label() == "screen-viewer" {
-                    trace_log("screen-viewer CloseRequested -> closing screen-viewer only");
+                if window.label() == "screen-viewer" || window.label().starts_with("screen-viewer-") {
+                    trace_log("screen-viewer CloseRequested -> closing viewer window only");
                     return;
                 }
                 if window.label() == "backend-window" {

@@ -64,6 +64,7 @@
           if (b.deviceId) window.__MYSERVER_DESKTOP_DEVICE_ID__ = String(b.deviceId);
           if (b.deviceName) window.__MYSERVER_DESKTOP_DEVICE_NAME__ = String(b.deviceName);
           if (b.lang) window.currentLang = String(b.lang);
+          window.__MYSERVER_SCREEN_VIEWER_LABEL__ = String(b.windowLabel || 'screen-viewer');
         }
       } catch (_) {}
     })();

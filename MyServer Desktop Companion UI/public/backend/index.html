@@ -16069,6 +16069,38 @@
       height: 38px !important;
       border-radius: 12px !important;
     }
+    #desktopTargetPickerModal .dtp-device-icon {
+      position: relative;
+      width: 36px;
+      height: 36px;
+      border-radius: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      background: var(--sec-surface);
+      color: var(--ink);
+    }
+    #desktopTargetPickerModal .dtp-device-icon.is-inbox {
+      background: var(--accent-card);
+      color: var(--accent-card-ink);
+    }
+    #desktopTargetPickerModal .dtp-device-icon .dtp-icon-dot {
+      position: absolute;
+      right: -2px;
+      bottom: -2px;
+      width: 10px;
+      height: 10px;
+      border-radius: 999px;
+      background: var(--brand-green);
+      border: 2px solid var(--card);
+    }
+    #desktopTargetPickerModal .dtp-device-action {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-muted);
+      flex-shrink: 0;
+    }
     #desktopTargetPickerModal .dtp-device-btn {
       border: none !important;
       border-radius: 18px !important;
@@ -16439,7 +16471,7 @@
   <link rel="stylesheet" href="./static/vendor/music-player.css?v=3.8.12">
   <link rel="stylesheet" href="./static/vendor/doc-scanner.css?v=3.8.12">
   <link rel="stylesheet" href="./static/vendor/video-player.css?v=3.8.12">
-  <link rel="stylesheet" href="./static/vendor/screen-stream.css?v=3.8.23">
+  <link rel="stylesheet" href="./static/vendor/screen-stream.css?v=3.8.24">
   <script>window.__MYSERVER_DESKTOP_SHELL__ = true;</script>
   <link rel="stylesheet" href="./desktop-modules.css">
   <script src="./desktop-bridge.js"></script>
@@ -27978,27 +28010,39 @@
       }
       const expandedAccounts = new Set();
 
-      function createDeviceButton(primaryLabel, secondaryLabel, showOnlineDot) {
+      function createDeviceButton(primaryLabel, secondaryLabel, showOnlineDot, iconKind = 'desktop') {
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'dtp-device-btn';
 
         const main = document.createElement('span');
         main.className = 'dtp-device-main';
+
+        const iconWrap = document.createElement('span');
+        iconWrap.className = 'dtp-device-icon' + (iconKind === 'inbox' ? ' is-inbox' : '');
+        iconWrap.setAttribute('aria-hidden', 'true');
+        if (iconKind === 'mobile') {
+          iconWrap.innerHTML = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2.5"/><path d="M12 18h.01"/></svg>';
+        } else if (iconKind === 'inbox') {
+          iconWrap.innerHTML = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>';
+        } else {
+          iconWrap.innerHTML = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>';
+        }
         if (showOnlineDot) {
           const dot = document.createElement('span');
-          dot.className = 'dtp-online-dot';
+          dot.className = 'dtp-icon-dot';
           dot.setAttribute('aria-hidden', 'true');
-          main.appendChild(dot);
+          iconWrap.appendChild(dot);
         }
+        main.appendChild(iconWrap);
+
         const labelEl = document.createElement('span');
         labelEl.className = 't-body-strong truncate';
         labelEl.textContent = primaryLabel;
         main.appendChild(labelEl);
 
         const rightEl = document.createElement('span');
-        rightEl.className = 't-meta';
-        rightEl.style.flexShrink = '0';
+        rightEl.className = 'dtp-device-action';
         rightEl.textContent = secondaryLabel;
 
         btn.appendChild(main);
@@ -28114,11 +28158,12 @@
           ownDevices.forEach((tgt) => {
             const plat = String(tgt.platform || 'desktop').toLowerCase();
             const isMob = plat === 'android' || plat === 'ios' || tgt.is_inbox;
-            const prefix = isMob ? '📱 ' : '💻 ';
+            const iconKind = tgt.is_inbox ? 'inbox' : (isMob ? 'mobile' : 'desktop');
             const btn = createDeviceButton(
-              prefix + (tgt.device_name || tgt.device_id),
+              tgt.device_name || tgt.device_id,
               isShareMode ? (isMob ? (currentLang === 'id' ? 'Kirim' : 'Send') : (currentLang === 'id' ? 'Simpan' : 'Save')) : (currentLang === 'id' ? 'Buka langsung' : 'Open'),
-              !tgt.is_inbox
+              !tgt.is_inbox,
+              iconKind
             );
             btn.onclick = () => {
               modal.classList.remove('active');
@@ -28130,9 +28175,10 @@
           if (isShareMode) {
             const inboxLabel = currentLang === 'id' ? 'Inbox Android (Semua HP)' : 'Mobile Inbox (All Phones)';
             const inboxBtn = createDeviceButton(
-              '📥 ' + inboxLabel,
+              inboxLabel,
               currentLang === 'id' ? 'Antrean' : 'Queue',
-              false
+              false,
+              'inbox'
             );
             inboxBtn.onclick = () => {
               modal.classList.remove('active');
@@ -47239,6 +47285,6 @@
   <script src="./static/vendor/music-player.js?v=3.8.12"></script>
   <script src="./static/vendor/doc-scanner.js?v=3.8.12"></script>
   <script src="./static/vendor/video-player.js?v=3.8.12"></script>
-  <script src="./static/vendor/screen-stream.js?v=3.8.23"></script>
+  <script src="./static/vendor/screen-stream.js?v=3.8.24"></script>
 </body>
 </html>

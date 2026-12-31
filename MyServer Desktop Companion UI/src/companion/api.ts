@@ -563,6 +563,10 @@ export interface CompanionApi {
 
   quickSharePath(path: string): Promise<QuickShareResult>
 
+  sendToMobile?(path: string): Promise<{ success: boolean; error?: string; ui_action?: string }>
+
+  copyPathViaMyServer?(path: string): Promise<{ success: boolean; error?: string }>
+
   revokeShare(token: string, serverId?: string): Promise<ShareRevokeResult>
 
   updateShareSettings(publicBaseUrl: string, serverId?: string): Promise<ShareSettingsResult>

@@ -11,10 +11,12 @@ import {
   Link2,
   LoaderCircle,
   Lock,
+  Smartphone,
   Trash2,
   UserPlus,
   Users,
   X,
+  Zap,
 } from "lucide-react"
 import { getCompanionApi } from "../api"
 import { assets } from "../assets"
@@ -125,6 +127,7 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
   const [targetError, setTargetError] = useState<string | null>(null)
 
   const [activeTab, setActiveTab] = useState<ShareTab>("public")
+  const [sendBusy, setSendBusy] = useState<"mobile" | "quick" | "copy" | null>(null)
 
   const [publicRole, setPublicRole] = useState<PublicShareRole>("viewer")
   const [maxSizeMode, setMaxSizeMode] = useState<MaxUploadMbPreset>("unlimited")
@@ -359,7 +362,7 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
   )
 
   useEffect(() => {
-    if (!target) return
+    if (!target || target.is_local_only) return
     void fetchShares(target)
     void fetchAccountData(target)
   }, [target, fetchShares, fetchAccountData])
@@ -705,7 +708,73 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
     { mode: "custom", label: t("share_max_size_custom") },
   ]
 
-  const serverDiskLabel = target ? `${target.server_name} · ${target.disk_name}` : ""
+  const serverDiskLabel = target
+    ? target.is_local_only
+      ? target.server_name || "Local"
+      : `${target.server_name} · ${target.disk_name}`
+    : ""
+
+  const handleSendToMobile = async () => {
+    if (!target || sendBusy) return
+    const sendPath = target.raw_path || target.canonical_rel
+    if (!sendPath) return
+    setSendBusy("mobile")
+    try {
+      const api = getCompanionApi()
+      if (typeof api.sendToMobile === "function") {
+        const res = await api.sendToMobile(sendPath)
+        if (res.success) {
+          showToast(t("share_send_mobile_title"), "success")
+        } else {
+          showToast(res.error || t("share_active_fetch_error"), "error")
+        }
+      } else {
+        showToast(t("share_active_fetch_error"), "error")
+      }
+    } finally {
+      setSendBusy(null)
+    }
+  }
+
+  const handleQuickCopyLink = async () => {
+    if (!target || target.is_local_only || sendBusy) return
+    const qPath = target.raw_path || target.canonical_rel
+    if (!qPath) return
+    setSendBusy("quick")
+    try {
+      const res = await getCompanionApi().quickSharePath(qPath)
+      if (res.success || res.ok) {
+        showToast(res.toast_title || t("share_copied_toast"), "success")
+        void fetchShares(target)
+      } else {
+        showToast(res.toast_body || res.error || t("share_active_fetch_error"), "error")
+      }
+    } finally {
+      setSendBusy(null)
+    }
+  }
+
+  const handleCopyLocalViaMyServer = async () => {
+    if (!target || sendBusy) return
+    const cPath = target.raw_path || target.canonical_rel
+    if (!cPath) return
+    setSendBusy("copy")
+    try {
+      const api = getCompanionApi()
+      if (typeof api.copyPathViaMyServer === "function") {
+        const res = await api.copyPathViaMyServer(cPath)
+        if (res.success) {
+          showToast(t("share_copy_local_title"), "success")
+        } else {
+          showToast(res.error || t("share_active_fetch_error"), "error")
+        }
+      } else {
+        showToast(t("share_active_fetch_error"), "error")
+      }
+    } finally {
+      setSendBusy(null)
+    }
+  }
 
   return (
     <div
@@ -806,6 +875,102 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
               </Chip>
             </div>
 
+            {/* Unified Send File Actions (aligned with Android Share sheet) */}
+            <div className="space-y-2">
+              <SectionLabel>{t("share_send_file_section")}</SectionLabel>
+              <div className="grid grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  data-testid="share-btn-send-mobile"
+                  disabled={sendBusy !== null}
+                  onClick={() => void handleSendToMobile()}
+                  className="rounded-card border border-[var(--line)] bg-[var(--surface-elevated)] hover:bg-[var(--surface-hover)] disabled:opacity-60 p-3 flex flex-col items-start gap-2 text-left cursor-pointer transition-colors min-w-0"
+                >
+                  <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--accent-soft)] text-[var(--ink)] shrink-0">
+                    {sendBusy === "mobile" ? (
+                      <LoaderCircle className="size-4 animate-spin" aria-hidden />
+                    ) : (
+                      <Smartphone className="size-4" aria-hidden />
+                    )}
+                  </span>
+                  <span className="min-w-0 w-full">
+                    <span className="block text-caption font-semibold text-[var(--ink)] truncate">
+                      {t("share_send_mobile_title")}
+                    </span>
+                    <span className="block text-[11px] leading-tight text-[var(--ink-muted)] line-clamp-2">
+                      {t("share_send_mobile_sub")}
+                    </span>
+                  </span>
+                </button>
+                {target.is_local_only ? (
+                  <button
+                    type="button"
+                    data-testid="share-btn-copy-local"
+                    disabled={sendBusy !== null}
+                    onClick={() => void handleCopyLocalViaMyServer()}
+                    className="rounded-card border border-[var(--line)] bg-[var(--surface-elevated)] hover:bg-[var(--surface-hover)] disabled:opacity-60 p-3 flex flex-col items-start gap-2 text-left cursor-pointer transition-colors min-w-0"
+                  >
+                    <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--surface-muted)] text-[var(--ink)] shrink-0">
+                      {sendBusy === "copy" ? (
+                        <LoaderCircle className="size-4 animate-spin" aria-hidden />
+                      ) : (
+                        <Copy className="size-4" aria-hidden />
+                      )}
+                    </span>
+                    <span className="min-w-0 w-full">
+                      <span className="block text-caption font-semibold text-[var(--ink)] truncate">
+                        {t("share_copy_local_title")}
+                      </span>
+                      <span className="block text-[11px] leading-tight text-[var(--ink-muted)] line-clamp-2">
+                        {t("share_copy_local_sub")}
+                      </span>
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    data-testid="share-btn-quick-copy"
+                    disabled={sendBusy !== null}
+                    onClick={() => void handleQuickCopyLink()}
+                    className="rounded-card border border-[var(--line)] bg-[var(--surface-elevated)] hover:bg-[var(--surface-hover)] disabled:opacity-60 p-3 flex flex-col items-start gap-2 text-left cursor-pointer transition-colors min-w-0"
+                  >
+                    <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--surface-muted)] text-[var(--ink)] shrink-0">
+                      {sendBusy === "quick" ? (
+                        <LoaderCircle className="size-4 animate-spin" aria-hidden />
+                      ) : (
+                        <Zap className="size-4" aria-hidden />
+                      )}
+                    </span>
+                    <span className="min-w-0 w-full">
+                      <span className="block text-caption font-semibold text-[var(--ink)] truncate">
+                        {t("share_quick_link_title")}
+                      </span>
+                      <span className="block text-[11px] leading-tight text-[var(--ink-muted)] line-clamp-2">
+                        {t("share_quick_link_sub")}
+                      </span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {target.is_local_only ? (
+              <div
+                data-testid="share-local-only-notice"
+                className="rounded-card border border-[var(--line)] bg-[var(--surface-elevated)] p-3.5 text-caption text-[var(--ink-muted)] flex items-start gap-2.5"
+              >
+                <AlertTriangle className="size-4 shrink-0 mt-0.5 text-warning" aria-hidden />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-medium text-[var(--ink)]">{t("share_local_only_hint")}</p>
+                  {target.resolve_error_code && target.resolve_error_code !== "LOCAL_DRIVE" ? (
+                    <p className="text-[11px] text-[var(--ink-subtle)] break-words">
+                      {target.resolve_error_message || target.resolve_error_code}
+                    </p>
+                  ) : null}
+                </div>
+              </div>
+            ) : (
+              <>
             {/* E7 Dual-Tab Switcher: Public Link | Backend Accounts */}
             <div
               role="tablist"
@@ -1611,6 +1776,8 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
                   )}
                 </div>
               </div>
+            )}
+              </>
             )}
           </>
         )}

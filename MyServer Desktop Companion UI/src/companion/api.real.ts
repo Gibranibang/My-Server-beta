@@ -3019,6 +3019,49 @@ export function createRealApi(): CompanionApi {
       }
     },
 
+    async sendToMobile(path: string): Promise<{ success: boolean; error?: string; ui_action?: string }> {
+      try {
+        const res = await callCoreApi("mobile_share/send", { path })
+        if (res && typeof res === "object") {
+          const obj = res as Record<string, unknown>
+          if (obj.ui_action === "open_transfer_window") {
+            try {
+              const invoke = getTauriInvoke()
+              if (invoke) {
+                await invoke("open_transfer_window", { state: obj })
+              }
+            } catch {
+              // ignore if already open or invoked outside Tauri
+            }
+          }
+          return {
+            success: Boolean(obj.success),
+            error: typeof obj.error === "string" ? obj.error : undefined,
+            ui_action: typeof obj.ui_action === "string" ? obj.ui_action : undefined,
+          }
+        }
+      } catch (err) {
+        return { success: false, error: extractErrorMessage(err, "Failed to send to mobile.") }
+      }
+      return { success: false, error: "Core API unavailable" }
+    },
+
+    async copyPathViaMyServer(path: string): Promise<{ success: boolean; error?: string }> {
+      try {
+        const res = await callCoreApi("transfer/copy", { source: "context_menu", paths: [path] })
+        if (res && typeof res === "object") {
+          const obj = res as Record<string, unknown>
+          return {
+            success: Boolean(obj.success),
+            error: typeof obj.error === "string" ? obj.error : undefined,
+          }
+        }
+      } catch (err) {
+        return { success: false, error: extractErrorMessage(err, "Failed to copy via MyServer.") }
+      }
+      return { success: false, error: "Core API unavailable" }
+    },
+
     async revokeShare(token: string, serverId?: string): Promise<ShareRevokeResult> {
       try {
         const res = await callCoreApi("shares/revoke", { token, server_id: serverId })

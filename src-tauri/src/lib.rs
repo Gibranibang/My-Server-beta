@@ -967,6 +967,30 @@ async fn wait_for_core_service_ready(max_wait_ms: u64) -> bool {
     .unwrap_or(false)
 }
 
+fn build_local_share_fallback(path: &str, code: &str, message: &str) -> serde_json::Value {
+    let clean = path.trim().trim_matches('"');
+    let p = std::path::Path::new(clean);
+    let is_dir = p.is_dir();
+    let basename = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| clean.to_string());
+    serde_json::json!({
+        "server_id": "",
+        "server_name": "Local",
+        "disk_name": "",
+        "share_name": "",
+        "canonical_rel": clean,
+        "basename": basename,
+        "is_dir": is_dir,
+        "is_local_only": true,
+        "raw_path": clean,
+        "resolve_error_code": code,
+        "resolve_error_message": message,
+    })
+}
+
 async fn handle_share_cli_action(
     app: AppHandle,
     action: ShareCliAction,
@@ -976,6 +1000,14 @@ async fn handle_share_cli_action(
         let ready = wait_for_core_service_ready(15000).await;
         if !ready {
             trace_log("handle_share_cli_action: Core Service not ready within 15000ms");
+            if let ShareCliAction::Share(path) = action {
+                let fallback = build_local_share_fallback(
+                    &path,
+                    "CORE_NOT_READY",
+                    "MyServer Core Service did not respond in time.",
+                );
+                let _ = open_or_focus_share_window(&app, fallback);
+            }
             return;
         }
     }
@@ -985,7 +1017,7 @@ async fn handle_share_cli_action(
             trace_log(&format!("handle_share_cli_action: Share path={}", path));
             match call_core_api(
                 "shares/resolve".to_string(),
-                serde_json::json!({ "path": path, "notify_on_error": true }),
+                serde_json::json!({ "path": path, "notify_on_error": false }),
             )
             .await
             {
@@ -998,14 +1030,30 @@ async fn handle_share_cli_action(
                             }
                         } else {
                             trace_log("shares/resolve ok=true but target object missing");
+                            let fallback = build_local_share_fallback(
+                                &path,
+                                "INVALID_TARGET",
+                                "Share target metadata was missing.",
+                            );
+                            let _ = open_or_focus_share_window(&app, fallback);
                         }
                     } else {
-                        let code = res.get("code").and_then(|v| v.as_str()).unwrap_or("UNKNOWN");
-                        trace_log(&format!("shares/resolve rejected: code={}", code));
+                        let code = res.get("code").and_then(|v| v.as_str()).unwrap_or("LOCAL_DRIVE");
+                        let msg = res
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Only files on MyServer drives support share links.");
+                        trace_log(&format!("shares/resolve non-SMB ({}) -> opening unified ShareWindow", code));
+                        let fallback = build_local_share_fallback(&path, code, msg);
+                        if let Err(e) = open_or_focus_share_window(&app, fallback) {
+                            trace_log(&format!("open_or_focus_share_window fallback error: {}", e));
+                        }
                     }
                 }
                 Err(e) => {
                     trace_log(&format!("shares/resolve call_core_api error: {}", e));
+                    let fallback = build_local_share_fallback(&path, "BACKEND_OFFLINE", &e);
+                    let _ = open_or_focus_share_window(&app, fallback);
                 }
             }
         }
@@ -1170,16 +1218,32 @@ async fn handle_explorer_transfer_cli_action(
         ),
     };
 
+    let send_mobile_path = match &action {
+        ExplorerTransferCliAction::SendMobile(p) => Some(p.clone()),
+        _ => None,
+    };
     match call_core_api(endpoint.clone(), payload).await {
         Ok(res) => {
             if res.get("ui_action").and_then(|v| v.as_str()) == Some("open_transfer_window") {
                 if let Err(e) = open_or_focus_transfer_window(&app, res) {
                     trace_log(&format!("open_or_focus_transfer_window error: {}", e));
                 }
+            } else if let Some(path) = send_mobile_path {
+                let err_msg = res
+                    .get("error")
+                    .or_else(|| res.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Failed to send item to Mobile.");
+                let fallback = build_local_share_fallback(&path, "MOBILE_SHARE_FAILED", err_msg);
+                let _ = open_or_focus_share_window(&app, fallback);
             }
         }
         Err(e) => {
             trace_log(&format!("{} call_core_api error: {}", endpoint, e));
+            if let Some(path) = send_mobile_path {
+                let fallback = build_local_share_fallback(&path, "MOBILE_SHARE_FAILED", &e);
+                let _ = open_or_focus_share_window(&app, fallback);
+            }
         }
     }
 }

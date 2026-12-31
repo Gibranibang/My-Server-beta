@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.6.24"
+APP_VERSION_NUMBER = "5.6.25"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -2373,20 +2373,23 @@ def launch_elevated_gui_instance():
 
 _EXPLORER_CTX_SHELL_TARGETS = (
     (r"Software\Classes\*\shell\MyServerShare", "Share via MyServer", "--share", "%1"),
-    (r"Software\Classes\*\shell\MyServerQuickShare", "Quick Share via MyServer", "--quick-share", "%1"),
     (r"Software\Classes\Directory\shell\MyServerShare", "Share via MyServer", "--share", "%1"),
-    (r"Software\Classes\Directory\shell\MyServerQuickShare", "Quick Share via MyServer", "--quick-share", "%1"),
     (r"Software\Classes\*\shell\MyServerHttpCopy", "Copy via MyServer", "--explorer-copy", "%1"),
     (r"Software\Classes\Directory\shell\MyServerHttpCopy", "Copy via MyServer", "--explorer-copy", "%1"),
     (r"Software\Classes\Directory\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%1"),
     (r"Software\Classes\Directory\Background\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%V"),
-    (r"Software\Classes\*\shell\MyServerSendMobile", "Share to Mobile (MyServer)", "--send-mobile", "%1"),
-    (r"Software\Classes\Directory\shell\MyServerSendMobile", "Share to Mobile (MyServer)", "--send-mobile", "%1"),
+)
+
+_EXPLORER_CTX_LEGACY_KEYS = (
+    r"Software\Classes\*\shell\MyServerQuickShare",
+    r"Software\Classes\Directory\shell\MyServerQuickShare",
+    r"Software\Classes\*\shell\MyServerSendMobile",
+    r"Software\Classes\Directory\shell\MyServerSendMobile",
 )
 
 
 def is_explorer_context_menu_enabled() -> bool:
-    """Memeriksa apakah seluruh 8 entri menu klik kanan File Explorer terdaftar di HKCU."""
+    """Memeriksa apakah seluruh 6 entri menu klik kanan File Explorer terdaftar di HKCU."""
     if sys.platform != "win32":
         return False
     wreg = _get_winreg_module()
@@ -2412,7 +2415,7 @@ def is_explorer_context_menu_enabled() -> bool:
 
 
 def set_explorer_context_menu_enabled(enable: bool) -> tuple[bool, str]:
-    """Mendaftarkan atau menghapus 8 verb menu klik kanan Windows File Explorer di HKCU secara idempoten."""
+    """Mendaftarkan atau menghapus entri menu klik kanan Windows File Explorer di HKCU secara idempoten."""
     if sys.platform != "win32":
         return False, "Windows Explorer context menu is only supported on Windows."
     wreg = _get_winreg_module()
@@ -2450,6 +2453,16 @@ def set_explorer_context_menu_enabled(enable: bool) -> tuple[bool, str]:
                             wreg.CloseKey(cmd_key)
                         except Exception:
                             pass
+            # Clean up legacy duplicate Explorer verbs merged into Share via MyServer
+            for legacy_subkey in _EXPLORER_CTX_LEGACY_KEYS:
+                for target_key in (rf"{legacy_subkey}\command", legacy_subkey):
+                    try:
+                        wreg.DeleteKey(wreg.HKEY_CURRENT_USER, target_key)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) != 2:
+                            pass
             _ensure_toast_aumid_registered(icon_path=icon_path)
             if config_manager:
                 cfg = config_manager.load_or_create_config()
@@ -2460,7 +2473,8 @@ def set_explorer_context_menu_enabled(enable: bool) -> tuple[bool, str]:
             return False, str(exc)
     else:
         try:
-            for subkey, _display_name, _cli_flag, _arg_placeholder in _EXPLORER_CTX_SHELL_TARGETS:
+            all_keys = [row[0] for row in _EXPLORER_CTX_SHELL_TARGETS] + list(_EXPLORER_CTX_LEGACY_KEYS)
+            for subkey in all_keys:
                 for target_key in (rf"{subkey}\command", subkey):
                     try:
                         wreg.DeleteKey(wreg.HKEY_CURRENT_USER, target_key)

@@ -215,6 +215,33 @@ class TestScreenStreamFase1(unittest.TestCase):
             self.assertTrue(os.path.isfile(staged))
             self.assertEqual(os.path.basename(staged), "myserver-screen.exe")
 
+    def test_10_screen_stream_commands_registered_in_acl(self):
+        import json
+
+        lib_rs = _read("src-tauri/src/lib.rs")
+        build_rs = _read("src-tauri/build.rs")
+        backend_cap = json.loads(_read("src-tauri/capabilities/backend-window.json"))
+        default_cap = json.loads(_read("src-tauri/capabilities/default.json"))
+
+        handler_match = re.search(r"tauri::generate_handler!\[(.*?)\]", lib_rs, re.S)
+        self.assertIsNotNone(handler_match, "Missing tauri::generate_handler! in lib.rs")
+        cmds = sorted(
+            set(
+                c
+                for c in re.findall(r"\b([a-z0-9_]+)\b", handler_match.group(1))
+                if c.startswith("screen_host_") or c == "open_screen_viewer_window"
+            )
+        )
+        self.assertIn("screen_host_set_always_on", cmds)
+
+        backend_perms = set(backend_cap.get("permissions", []))
+        default_perms = set(default_cap.get("permissions", []))
+        for cmd in cmds:
+            self.assertIn(f'"{cmd}"', build_rs, f"Missing {cmd} in src-tauri/build.rs APP_COMMANDS")
+            perm = "allow-" + cmd.replace("_", "-")
+            self.assertIn(perm, backend_perms, f"Missing {perm} in capabilities/backend-window.json")
+            self.assertIn(perm, default_perms, f"Missing {perm} in capabilities/default.json")
+
 
 if __name__ == "__main__":
     unittest.main()

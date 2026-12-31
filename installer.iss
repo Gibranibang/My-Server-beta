@@ -3,7 +3,7 @@
 ; Industry Standard Windows Setup Engine
 
 #define MyAppName "My-Server by algitha BETA"
-#define MyAppVersion "5.6.24"
+#define MyAppVersion "5.6.25"
 #define MyAppPublisher "Algitha Project"
 #define MyAppURL "https://github.com/Gibranibang/My-Server-beta"
 #define MyAppExeName "MyServer-Beta.exe"
@@ -21,7 +21,7 @@ DefaultDirName={code:GetInstallDir}
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 OutputDir=dist
-OutputBaseFilename=MyServer-v5.6.24-Beta-Setup
+OutputBaseFilename=MyServer-v5.6.25-Beta-Setup
 SetupIconFile=app_icon.ico
 Compression=lzma2/max
 SolidCompression=yes
@@ -75,18 +75,10 @@ Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerShare"; ValueType: string;
 Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerShare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\app_icon.ico"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerShare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerShare\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --share ""%1"""; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerQuickShare"; ValueType: string; ValueName: ""; ValueData: "Quick Share via MyServer"; Flags: uninsdeletekey; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerQuickShare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\app_icon.ico"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerQuickShare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerQuickShare\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-share ""%1"""; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerShare"; ValueType: string; ValueName: ""; ValueData: "Share via MyServer"; Flags: uninsdeletekey; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerShare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\app_icon.ico"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerShare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerShare\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --share ""%1"""; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerQuickShare"; ValueType: string; ValueName: ""; ValueData: "Quick Share via MyServer"; Flags: uninsdeletekey; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerQuickShare"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\app_icon.ico"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerQuickShare"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerQuickShare\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-share ""%1"""; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerHttpCopy"; ValueType: string; ValueName: ""; ValueData: "Copy via MyServer"; Flags: uninsdeletekey; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerHttpCopy"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\app_icon.ico"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerHttpCopy"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
@@ -103,10 +95,10 @@ Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\MyServerHttpPas
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\MyServerHttpPaste"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\app_icon.ico"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\MyServerHttpPaste"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
 Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\MyServerHttpPaste\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --explorer-paste ""%V"""; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerSendMobile"; ValueType: string; ValueName: ""; ValueData: "Share to Mobile (MyServer)"; Flags: uninsdeletekey; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerSendMobile"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\app_icon.ico"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerSendMobile"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Single"; Tasks: explorercontextmenu
-Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerSendMobile\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --send-mobile ""%1"""; Tasks: explorercontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerQuickShare"; Flags: deletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerQuickShare"; Flags: deletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\*\shell\MyServerSendMobile"; Flags: deletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\MyServerSendMobile"; Flags: deletekey dontcreatekey
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\com.algithaproject.myserver.companion.beta"; ValueType: string; ValueName: "DisplayName"; ValueData: "MyServer"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\com.algithaproject.myserver.companion.beta"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\app_icon.ico"
 

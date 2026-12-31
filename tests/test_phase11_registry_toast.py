@@ -535,14 +535,11 @@ class TestExplorerRegistryAndInstaller(_BaseRegistryToastTestCase):
 
             expected = [
                 (r"Software\Classes\*\shell\MyServerShare", "Share via MyServer", "--share", "%1"),
-                (r"Software\Classes\*\shell\MyServerQuickShare", "Quick Share via MyServer", "--quick-share", "%1"),
                 (r"Software\Classes\Directory\shell\MyServerShare", "Share via MyServer", "--share", "%1"),
-                (r"Software\Classes\Directory\shell\MyServerQuickShare", "Quick Share via MyServer", "--quick-share", "%1"),
                 (r"Software\Classes\*\shell\MyServerHttpCopy", "Copy via MyServer", "--explorer-copy", "%1"),
                 (r"Software\Classes\Directory\shell\MyServerHttpCopy", "Copy via MyServer", "--explorer-copy", "%1"),
                 (r"Software\Classes\Directory\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%1"),
                 (r"Software\Classes\Directory\Background\shell\MyServerHttpPaste", "Paste via MyServer", "--explorer-paste", "%V"),
-                (r"Software\Classes\*\shell\MyServerSendMobile", "Share to Mobile (MyServer)", "--send-mobile", "%1"),
             ]
             for subkey, display_name, flag, arg_placeholder in expected:
                 self.assertEqual(hive.keys[subkey][""][1], display_name)
@@ -696,17 +693,21 @@ class TestExplorerRegistryAndInstaller(_BaseRegistryToastTestCase):
         self.assertIn("[Registry]", iss_text)
         for subkey in (
             r"Software\Classes\*\shell\MyServerShare",
-            r"Software\Classes\*\shell\MyServerQuickShare",
             r"Software\Classes\Directory\shell\MyServerShare",
-            r"Software\Classes\Directory\shell\MyServerQuickShare",
             r"Software\Classes\*\shell\MyServerHttpCopy",
             r"Software\Classes\Directory\shell\MyServerHttpCopy",
             r"Software\Classes\Directory\shell\MyServerHttpPaste",
             r"Software\Classes\Directory\Background\shell\MyServerHttpPaste",
-            r"Software\Classes\*\shell\MyServerSendMobile",
         ):
             self.assertIn(f'Root: HKCU; Subkey: "{subkey}"', iss_text)
             self.assertIn(f'Root: HKCU; Subkey: "{subkey}\\command"', iss_text)
+        for legacy_key in (
+            r"Software\Classes\*\shell\MyServerQuickShare",
+            r"Software\Classes\Directory\shell\MyServerQuickShare",
+            r"Software\Classes\*\shell\MyServerSendMobile",
+            r"Software\Classes\Directory\shell\MyServerSendMobile",
+        ):
+            self.assertIn(f'Root: HKCU; Subkey: "{legacy_key}"; Flags: deletekey dontcreatekey', iss_text)
         self.assertIn('ValueName: "MultiSelectModel"; ValueData: "Single"', iss_text)
         self.assertIn("Flags: uninsdeletekey", iss_text)
         self.assertIn(
@@ -714,11 +715,9 @@ class TestExplorerRegistryAndInstaller(_BaseRegistryToastTestCase):
             iss_text,
         )
         self.assertIn('--share ""%1""', iss_text)
-        self.assertIn('--quick-share ""%1""', iss_text)
         self.assertIn('--explorer-copy ""%1""', iss_text)
         self.assertIn('--explorer-paste ""%1""', iss_text)
         self.assertIn('--explorer-paste ""%V""', iss_text)
-        self.assertIn('--send-mobile ""%1""', iss_text)
 
 
 if __name__ == "__main__":

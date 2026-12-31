@@ -832,7 +832,7 @@ pub async fn screen_host_set_always_on(
     save_always_on_enabled(enabled)?;
     if enabled && !state.snapshot().running {
         let opts = options.unwrap_or_default();
-        if let Ok((base_url, token, device_id, device_name)) = resolve_backend_connection(
+        match resolve_backend_connection(
             &app,
             opts.backend_base_url.clone(),
             opts.bearer_token.clone(),
@@ -841,7 +841,16 @@ pub async fn screen_host_set_always_on(
         )
         .await
         {
-            let _ = state.start_host_with_config(&app, base_url, token, device_id, device_name, opts);
+            Ok((base_url, token, device_id, device_name)) => {
+                if let Err(err) = state.start_host_with_config(&app, base_url, token, device_id, device_name, opts) {
+                    let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.status.last_error = Some(err);
+                }
+            }
+            Err(err) => {
+                let mut guard = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.status.last_error = Some(err);
+            }
         }
     }
     Ok(state.snapshot())

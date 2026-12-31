@@ -47,6 +47,7 @@ interface ScreenHostStatus {
   secure_desktop_warning?: string | null
   uipi_warning?: string | null
   last_error?: string | null
+  always_on?: boolean
 }
 
 interface TrustedPeer {
@@ -144,7 +145,32 @@ export default function ScreenStreamView(_props: ViewProps) {
         notify(isId ? "Host sidecar aktif." : "Host sidecar started.", "success")
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : "Action failed", "danger")
+      notify(err instanceof Error ? err.message : String(err || "Action failed"), "danger")
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleToggleAlwaysOn = async (checked: boolean) => {
+    setBusy(true)
+    try {
+      const next = await invokeTauri<ScreenHostStatus>("screen_host_set_always_on", {
+        enabled: checked,
+        options: {},
+      })
+      setStatus(next)
+      notify(
+        checked
+          ? isId
+            ? "Always On aktif: host PC berjalan otomatis bersama My-Server."
+            : "Always On enabled: PC host auto-starts with My-Server."
+          : isId
+            ? "Always On dimatikan."
+            : "Always On disabled.",
+        "success"
+      )
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err || "Update failed"), "danger")
     } finally {
       setBusy(false)
     }
@@ -328,6 +354,32 @@ export default function ScreenStreamView(_props: ViewProps) {
                 {status.uipi_warning}
               </p>
             )}
+
+            {status?.last_error && (
+              <p className="mt-2 rounded-control bg-danger-soft px-2.5 py-1.5 text-micro text-danger-ink">
+                {status.last_error}
+              </p>
+            )}
+
+            <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-2 rounded-control bg-surface-sunken px-2.5 py-2">
+              <div className="min-w-0">
+                <p className="text-micro font-semibold text-ink">
+                  {isId ? "Selalu Aktif (Host Latar)" : "Always On (Background Host)"}
+                </p>
+                <p className="text-[11px] leading-snug text-ink-muted">
+                  {isId
+                    ? "Auto-start diam-diam di tray bersama My-Server."
+                    : "Auto-start silently in tray with My-Server."}
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                className="size-4 shrink-0 accent-[#4D7C0F]"
+                checked={Boolean(status?.always_on)}
+                disabled={busy}
+                onChange={(ev) => void handleToggleAlwaysOn(ev.target.checked)}
+              />
+            </label>
 
             <div className="mt-2.5 flex gap-2">
               <Button

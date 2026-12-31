@@ -32,6 +32,7 @@ const APP_COMMANDS: &[&str] = &[
   "open_desktop_folder",
   "screen_host_status",
   "screen_host_start",
+  "screen_host_set_always_on",
   "screen_host_stop",
   "screen_host_generate_pin",
   "screen_host_decide_session",

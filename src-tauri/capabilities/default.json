@@ -42,6 +42,7 @@
     "allow-open-desktop-folder",
     "allow-screen-host-status",
     "allow-screen-host-start",
+    "allow-screen-host-set-always-on",
     "allow-screen-host-stop",
     "allow-screen-host-generate-pin",
     "allow-screen-host-decide-session",

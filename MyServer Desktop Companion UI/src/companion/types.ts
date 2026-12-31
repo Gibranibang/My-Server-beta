@@ -583,6 +583,9 @@ export interface ShareTargetInfo {
   backend_url?: string
   smb_source?: "backend" | "zimaos"
   raw_path?: string
+  is_local_only?: boolean
+  resolve_error_code?: string
+  resolve_error_message?: string
 }
 
 export interface ShareResolveResult {

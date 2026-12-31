@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react"
 import {
   AlertTriangle,
+  ArrowLeft,
   Check,
   Copy,
   ExternalLink,
@@ -8,9 +9,12 @@ import {
   EyeOff,
   FileText,
   Folder,
+  Inbox,
   Link2,
   LoaderCircle,
   Lock,
+  Monitor,
+  RefreshCw,
   Smartphone,
   Trash2,
   UserPlus,
@@ -28,6 +32,7 @@ import type {
   PublicShareItem,
   PublicShareRole,
   ShareAccountCandidate,
+  ShareDeviceTarget,
   ShareErrorCode,
   ShareTargetInfo,
 } from "../types"
@@ -128,6 +133,13 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
 
   const [activeTab, setActiveTab] = useState<ShareTab>("public")
   const [sendBusy, setSendBusy] = useState<"mobile" | "quick" | "copy" | null>(null)
+  const [showDevicePicker, setShowDevicePicker] = useState<boolean>(false)
+  const [deviceTargetsLoading, setDeviceTargetsLoading] = useState<boolean>(false)
+  const [deviceTargetsOffline, setDeviceTargetsOffline] = useState<boolean>(false)
+  const [deviceTargetsError, setDeviceTargetsError] = useState<string | null>(null)
+  const [ownDevices, setOwnDevices] = useState<ShareDeviceTarget[]>([])
+  const [otherAccounts, setOtherAccounts] = useState<Array<{ username: string; devices: ShareDeviceTarget[] }>>([])
+  const [sendingDeviceKey, setSendingDeviceKey] = useState<string | null>(null)
 
   const [publicRole, setPublicRole] = useState<PublicShareRole>("viewer")
   const [maxSizeMode, setMaxSizeMode] = useState<MaxUploadMbPreset>("unlimited")
@@ -380,6 +392,8 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
       setRevokeConfirmToken(null)
       if (changed) {
         setActiveTab("public")
+        setShowDevicePicker(false)
+        setDeviceTargetsError(null)
         setPublicRole("viewer")
         setMaxSizeMode("unlimited")
         setCustomMaxMb("250")
@@ -402,16 +416,20 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
     }
   }, [])
 
-  // Escape closes ONLY share-window
+  // Escape closes inline device picker first, otherwise closes share-window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (showDevicePicker) {
+          setShowDevicePicker(false)
+          return
+        }
         void getCompanionApi().closeShareWindow().catch(() => undefined)
       }
     }
     window.addEventListener("keydown", onKeyDown)
     return () => window.removeEventListener("keydown", onKeyDown)
-  }, [])
+  }, [showDevicePicker])
 
   const handleHeaderMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (e.button !== 0) return
@@ -714,17 +732,82 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
       : `${target.server_name} · ${target.disk_name}`
     : ""
 
-  const handleSendToMobile = async () => {
-    if (!target || sendBusy) return
-    const sendPath = target.raw_path || target.canonical_rel
-    if (!sendPath) return
-    setSendBusy("mobile")
+  const loadDeviceTargets = useCallback(async (activeTarget: ShareTargetInfo | null) => {
+    setDeviceTargetsLoading(true)
+    setDeviceTargetsOffline(false)
+    setDeviceTargetsError(null)
     try {
       const api = getCompanionApi()
-      if (typeof api.sendToMobile === "function") {
-        const res = await api.sendToMobile(sendPath)
+      if (typeof api.listDeviceTargets !== "function") {
+        setOwnDevices([])
+        setOtherAccounts([])
+        setDeviceTargetsError(tRef.current("share_picker_offline"))
+        return
+      }
+      const res = await api.listDeviceTargets(activeTarget?.server_id)
+      if (res.success) {
+        setOwnDevices(Array.isArray(res.own_devices) ? res.own_devices : [])
+        setOtherAccounts(Array.isArray(res.other_accounts) ? res.other_accounts : [])
+        setDeviceTargetsOffline(false)
+        setDeviceTargetsError(null)
+      } else {
+        setOwnDevices([])
+        setOtherAccounts([])
+        setDeviceTargetsOffline(Boolean(res.offline))
+        setDeviceTargetsError(res.error || tRef.current("share_picker_offline"))
+      }
+    } catch (err) {
+      setOwnDevices([])
+      setOtherAccounts([])
+      setDeviceTargetsOffline(true)
+      setDeviceTargetsError(err instanceof Error ? err.message : tRef.current("share_picker_offline"))
+    } finally {
+      setDeviceTargetsLoading(false)
+    }
+  }, [])
+
+  const handleOpenDevicePicker = () => {
+    if (!target || sendBusy || sendingDeviceKey) return
+    setShowDevicePicker(true)
+    void loadDeviceTargets(target)
+  }
+
+  const handlePickDeviceTarget = async (device: ShareDeviceTarget) => {
+    if (!target || sendingDeviceKey) return
+    const key = device.is_inbox ? "__mobile_inbox__" : `${device.owner_username || "own"}:${device.device_id}`
+    const destName = device.is_inbox ? t("share_picker_inbox_title") : device.device_name || device.device_id
+    setSendingDeviceKey(key)
+    try {
+      const api = getCompanionApi()
+      if (typeof api.sendToDevice === "function") {
+        const res = await api.sendToDevice({
+          path: target.raw_path || target.canonical_rel,
+          canonical_rel: target.is_local_only ? undefined : target.canonical_rel,
+          is_dir: target.is_dir,
+          is_local_only: target.is_local_only,
+          target_device_id: device.is_inbox ? "" : device.device_id,
+          target_device_name: destName,
+          target_username: device.is_own_account === false ? device.owner_username : undefined,
+          platform: device.is_inbox ? "android" : device.platform,
+          is_inbox: Boolean(device.is_inbox),
+          server_id: target.server_id,
+        })
         if (res.success) {
-          showToast(t("share_send_mobile_title"), "success")
+          const msgKey = res.pending_approval
+            ? "share_picker_sent_approval"
+            : res.mode === "progress"
+              ? "share_picker_sent_queued"
+              : "share_picker_sent_ok"
+          showToast(t(msgKey).replace("{device}", res.target_device_name || destName), "success")
+          setShowDevicePicker(false)
+        } else {
+          showToast(res.error || t("share_active_fetch_error"), "error")
+        }
+      } else if (typeof api.sendToMobile === "function" && (device.is_inbox || device.platform !== "desktop")) {
+        const res = await api.sendToMobile(target.raw_path || target.canonical_rel)
+        if (res.success) {
+          showToast(t("share_picker_sent_queued").replace("{device}", destName), "success")
+          setShowDevicePicker(false)
         } else {
           showToast(res.error || t("share_active_fetch_error"), "error")
         }
@@ -732,7 +815,7 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
         showToast(t("share_active_fetch_error"), "error")
       }
     } finally {
-      setSendBusy(null)
+      setSendingDeviceKey(null)
     }
   }
 
@@ -875,30 +958,213 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
               </Chip>
             </div>
 
+            {/* Inline Any-to-Any Device Picker */}
+            {showDevicePicker ? (
+              <div
+                data-testid="share-device-picker"
+                className="rounded-card border border-[var(--line)] bg-[var(--surface-elevated)] backdrop-blur-xs p-3.5 space-y-3"
+              >
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--line)]">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      data-testid="share-picker-back"
+                      onClick={() => setShowDevicePicker(false)}
+                      className="inline-flex items-center justify-center size-7 rounded-control border border-[var(--line)] bg-[var(--surface-muted)] hover:bg-[var(--surface-hover)] text-[var(--ink)] cursor-pointer shrink-0"
+                      aria-label={t("share_picker_back")}
+                      title={t("share_picker_back")}
+                    >
+                      <ArrowLeft className="size-3.5" aria-hidden />
+                    </button>
+                    <span className="text-body font-semibold text-[var(--ink)] truncate">
+                      {t("share_picker_title")}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="share-picker-refresh"
+                    disabled={deviceTargetsLoading}
+                    onClick={() => void loadDeviceTargets(target)}
+                    className="inline-flex items-center justify-center size-7 rounded-control border border-[var(--line)] bg-[var(--surface-muted)] hover:bg-[var(--surface-hover)] disabled:opacity-50 text-[var(--ink-muted)] hover:text-[var(--ink)] cursor-pointer shrink-0"
+                    aria-label={t("share_picker_refresh")}
+                    title={t("share_picker_refresh")}
+                  >
+                    <RefreshCw className={cx("size-3.5", deviceTargetsLoading && "animate-spin")} aria-hidden />
+                  </button>
+                </div>
+
+                {deviceTargetsLoading ? (
+                  <div className="flex items-center justify-center gap-2 py-6 text-caption text-[var(--ink-muted)]">
+                    <LoaderCircle className="size-4 animate-spin shrink-0" aria-hidden />
+                    <span>{t("share_picker_loading")}</span>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {deviceTargetsError ? (
+                      <div
+                        role="note"
+                        className="rounded-control border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-2 text-caption text-[var(--warn-ink)]"
+                      >
+                        {deviceTargetsOffline ? t("share_picker_offline") : deviceTargetsError}
+                      </div>
+                    ) : null}
+
+                    {/* My Devices (PC + Phones) */}
+                    {ownDevices.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <SectionLabel trailing={String(ownDevices.length)}>
+                          {t("share_picker_my_devices")}
+                        </SectionLabel>
+                        <div className="space-y-1.5">
+                          {ownDevices.map((dev) => {
+                            const rowKey = `${dev.owner_username || "own"}:${dev.device_id}`
+                            const isBusy = sendingDeviceKey === rowKey
+                            const isDesktop = dev.platform === "desktop"
+                            return (
+                              <button
+                                key={rowKey}
+                                type="button"
+                                data-testid={`share-target-${dev.device_id}`}
+                                disabled={sendingDeviceKey !== null}
+                                onClick={() => void handlePickDeviceTarget(dev)}
+                                className="w-full rounded-tile border border-[var(--line)] bg-[var(--input-bg)] hover:bg-[var(--surface-hover)] disabled:opacity-60 px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition-colors"
+                              >
+                                <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--accent-soft)] text-[var(--ink)] shrink-0">
+                                  {isBusy ? (
+                                    <LoaderCircle className="size-4 animate-spin" aria-hidden />
+                                  ) : isDesktop ? (
+                                    <Monitor className="size-4" aria-hidden />
+                                  ) : (
+                                    <Smartphone className="size-4" aria-hidden />
+                                  )}
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="block text-body font-semibold text-[var(--ink)] truncate">
+                                    {dev.device_name}
+                                  </span>
+                                  <span className="block text-[11px] text-[var(--ink-subtle)] truncate">
+                                    {isDesktop ? t("share_picker_badge_pc") : t("share_picker_badge_phone")}
+                                  </span>
+                                </span>
+                                <Chip size="sm" tone={isDesktop ? "info" : "success"}>
+                                  {isDesktop ? t("share_picker_badge_pc") : t("share_picker_badge_phone")}
+                                </Chip>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {/* Other Accounts (cross-account PCs) */}
+                    {otherAccounts.map((grp) => (
+                      <div key={grp.username} className="space-y-1.5">
+                        <SectionLabel trailing={`@${grp.username}`}>
+                          {t("share_picker_other_accounts")}
+                        </SectionLabel>
+                        <div className="space-y-1.5">
+                          {grp.devices.map((dev) => {
+                            const rowKey = `${dev.owner_username || grp.username}:${dev.device_id}`
+                            const isBusy = sendingDeviceKey === rowKey
+                            return (
+                              <button
+                                key={rowKey}
+                                type="button"
+                                data-testid={`share-target-cross-${dev.device_id}`}
+                                disabled={sendingDeviceKey !== null}
+                                onClick={() => void handlePickDeviceTarget({ ...dev, owner_username: grp.username, is_own_account: false })}
+                                className="w-full rounded-tile border border-[var(--line)] bg-[var(--input-bg)] hover:bg-[var(--surface-hover)] disabled:opacity-60 px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition-colors"
+                              >
+                                <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--surface-muted)] text-[var(--ink)] shrink-0">
+                                  {isBusy ? (
+                                    <LoaderCircle className="size-4 animate-spin" aria-hidden />
+                                  ) : (
+                                    <Monitor className="size-4" aria-hidden />
+                                  )}
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="block text-body font-semibold text-[var(--ink)] truncate">
+                                    {dev.device_name}
+                                  </span>
+                                  <span className="block text-[11px] text-[var(--ink-subtle)] truncate">
+                                    {`@${grp.username} · ${t("share_picker_requires_approval")}`}
+                                  </span>
+                                </span>
+                                <Chip size="sm" tone="warning">
+                                  {t("share_picker_badge_pc")}
+                                </Chip>
+                              </button>
+                            )
+                          })}
+                        </div>
+                      </div>
+                    ))}
+
+                    {ownDevices.length === 0 && otherAccounts.length === 0 && !deviceTargetsError ? (
+                      <p className="text-caption text-[var(--ink-muted)] px-1">
+                        {t("share_picker_empty")}
+                      </p>
+                    ) : null}
+
+                    {/* Always-available Mobile Inbox fallback */}
+                    <div className="pt-1 border-t border-[var(--line)]">
+                      <button
+                        type="button"
+                        data-testid="share-target-mobile-inbox"
+                        disabled={sendingDeviceKey !== null}
+                        onClick={() =>
+                          void handlePickDeviceTarget({
+                            device_id: "__mobile_inbox__",
+                            device_name: t("share_picker_inbox_title"),
+                            platform: "android",
+                            is_own_account: true,
+                            is_inbox: true,
+                          })
+                        }
+                        className="w-full rounded-tile border border-[var(--accent-border)] bg-[var(--accent-soft)] hover:brightness-95 disabled:opacity-60 px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition-colors"
+                      >
+                        <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--surface-elevated)] text-[var(--ink)] shrink-0">
+                          {sendingDeviceKey === "__mobile_inbox__" ? (
+                            <LoaderCircle className="size-4 animate-spin" aria-hidden />
+                          ) : (
+                            <Inbox className="size-4" aria-hidden />
+                          )}
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-body font-semibold text-[var(--ink)] truncate">
+                            {t("share_picker_inbox_title")}
+                          </span>
+                          <span className="block text-[11px] text-[var(--ink-muted)] truncate">
+                            {t("share_picker_inbox_sub")}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            ) : (
+            <>
             {/* Unified Send File Actions (aligned with Android Share sheet) */}
             <div className="space-y-2">
               <SectionLabel>{t("share_send_file_section")}</SectionLabel>
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
-                  data-testid="share-btn-send-mobile"
-                  disabled={sendBusy !== null}
-                  onClick={() => void handleSendToMobile()}
+                  data-testid="share-btn-send-device"
+                  disabled={sendBusy !== null || sendingDeviceKey !== null}
+                  onClick={handleOpenDevicePicker}
                   className="rounded-card border border-[var(--line)] bg-[var(--surface-elevated)] hover:bg-[var(--surface-hover)] disabled:opacity-60 p-3 flex flex-col items-start gap-2 text-left cursor-pointer transition-colors min-w-0"
                 >
                   <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--accent-soft)] text-[var(--ink)] shrink-0">
-                    {sendBusy === "mobile" ? (
-                      <LoaderCircle className="size-4 animate-spin" aria-hidden />
-                    ) : (
-                      <Smartphone className="size-4" aria-hidden />
-                    )}
+                    <Smartphone className="size-4" aria-hidden />
                   </span>
                   <span className="min-w-0 w-full">
                     <span className="block text-caption font-semibold text-[var(--ink)] truncate">
-                      {t("share_send_mobile_title")}
+                      {t("share_send_device_title")}
                     </span>
                     <span className="block text-[11px] leading-tight text-[var(--ink-muted)] line-clamp-2">
-                      {t("share_send_mobile_sub")}
+                      {t("share_send_device_sub")}
                     </span>
                   </span>
                 </button>
@@ -1778,6 +2044,8 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
               </div>
             )}
               </>
+            )}
+            </>
             )}
           </>
         )}

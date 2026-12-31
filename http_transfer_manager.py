@@ -1492,6 +1492,8 @@ class HttpTransferManager:
         target_path: str,
         device_name: str = "Desktop",
         device_id: str = "",
+        target_device_id: str = "",
+        target_device_name: str = "",
     ) -> None:
         import mimetypes
         import tempfile
@@ -1565,6 +1567,8 @@ class HttpTransferManager:
                 item_entry["size"] = file_size
                 job.active_item = upload_name
 
+            clean_target_dev = str(target_device_id or "").strip()[:80]
+            dest_label = str(target_device_name or "").strip() or ("Phone" if clean_target_dev else "Mobile Inbox")
             init_payload = {
                 "filename": upload_name,
                 "original_name": orig_name,
@@ -1575,6 +1579,8 @@ class HttpTransferManager:
                 "device_id": str(device_id or "")[:64],
                 "chunk_size": chunk_size,
             }
+            if clean_target_dev:
+                init_payload["target_device_id"] = clean_target_dev
             st_init, init_data = self._api_json(
                 base_url.rstrip("/"),
                 token,
@@ -1648,7 +1654,7 @@ class HttpTransferManager:
 
             if callable(self.on_toast_fn):
                 try:
-                    self.on_toast_fn("Sent to Mobile", upload_name, "info")
+                    self.on_toast_fn(f"Sent to {dest_label}", upload_name, "info")
                 except Exception:
                     pass
         except InterruptedError:
@@ -1669,7 +1675,7 @@ class HttpTransferManager:
                 job.finished_monotonic = time.monotonic()
             if callable(self.on_toast_fn):
                 try:
-                    self.on_toast_fn("Failed to send to Mobile", f"{orig_name}: {msg}", "error")
+                    self.on_toast_fn("Failed to send to Device", f"{orig_name}: {msg}", "error")
                 except Exception:
                     pass
         finally:
@@ -1685,22 +1691,314 @@ class HttpTransferManager:
         device_name: str = "Desktop",
         device_id: str = "",
         server_id: str = "",
+        target_device_id: str = "",
+        target_device_name: str = "",
     ) -> Dict[str, Any]:
-        """Dispatch an independent multi-GB Share to Mobile transfer job in the Transfer Window."""
+        """Dispatch an independent multi-GB Send to Device (phone/inbox) transfer job in the Transfer Window."""
         clean_path = str(target_path or "").strip().strip('"')
         if not clean_path or not (os.path.isfile(clean_path) or os.path.isdir(clean_path)):
             return {"success": False, "error": "File or folder not found."}
         orig_name = os.path.basename(clean_path.rstrip("\\/")) or "shared_item"
+        clean_target_dev = str(target_device_id or "").strip()[:80]
+        dest_label = str(target_device_name or "").strip() or ("Send to Device" if clean_target_dev else "Mobile Inbox")
         job = TransferJobState(
             job_id=f"mob_{uuid.uuid4().hex[:10]}",
             direction="upload",
             server_id=str(server_id or ""),
-            server_name="Share to Mobile",
-            dest_display="Share to Mobile",
+            server_name=dest_label,
+            dest_display=dest_label,
             total_files=1,
             active_item=orig_name,
         )
-        self._spawn_job(job, self._run_mobile_share_job, clean_path, device_name, device_id)
+        self._spawn_job(
+            job,
+            self._run_mobile_share_job,
+            clean_path,
+            device_name,
+            device_id,
+            clean_target_dev,
+            dest_label,
+        )
+        st = self.get_status(job_id=job.job_id)
+        return {
+            **st,
+            "success": True,
+            "ui_action": "open_transfer_window",
+            "mode": "progress",
+            "direction": "upload",
+            "job_id": job.job_id,
+            "filename": orig_name,
+            "queued": True,
+        }
+
+    def _upload_share_relay_chunk(
+        self,
+        base_url: str,
+        token: str,
+        upload_id: str,
+        chunk_index: int,
+        total_chunks: int,
+        chunk_bytes: bytes,
+        filename: str,
+        timeout: float = 120.0,
+    ) -> None:
+        multipart_body, content_type = _build_multipart_payload(
+            fields={
+                "upload_id": upload_id,
+                "chunk_index": str(chunk_index),
+                "total_chunks": str(total_chunks),
+            },
+            file_field=("file", filename, chunk_bytes),
+        )
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": content_type,
+        }
+        url = f"{base_url.rstrip('/')}/api/v1/storage/share-relay/upload-chunk"
+        last_err = ""
+        for attempt in range(self.max_chunk_retries):
+            try:
+                status, raw = self._http_request(
+                    "POST",
+                    url,
+                    headers=headers,
+                    body_bytes=multipart_body,
+                    timeout=timeout,
+                )
+                if 200 <= status < 300:
+                    return
+                last_err = f"HTTP {status}: {raw[:160] if isinstance(raw, (str, bytes)) else raw}"
+            except Exception as exc:
+                last_err = str(exc)
+            if attempt + 1 < self.max_chunk_retries:
+                time.sleep(min(4.0, 0.8 * (attempt + 1)))
+        raise RuntimeError(f"Relay chunk {chunk_index} upload failed: {last_err}")
+
+    def _run_desktop_share_job(
+        self,
+        job: TransferJobState,
+        target_path: str,
+        target_device_id: str,
+        target_device_name: str = "",
+        target_username: str = "",
+    ) -> None:
+        import tempfile
+        import zipfile
+
+        tmp_zip = ""
+        clean_path = str(target_path or "").strip().strip('"')
+        orig_name = os.path.basename(clean_path.rstrip("\\/")) or "shared_item"
+        is_folder_archive = False
+        upload_path = clean_path
+        upload_name = orig_name
+        dest_label = str(target_device_name or target_device_id or "PC").strip()
+        item_entry: Dict[str, Any] = {
+            "name": orig_name,
+            "size": 0,
+            "bytes_done": 0,
+            "status": "running",
+            "error": "",
+        }
+
+        try:
+            if not clean_path or not (os.path.isfile(clean_path) or os.path.isdir(clean_path)):
+                raise RuntimeError("File or folder not found.")
+
+            with self._jobs_lock:
+                job.items = [item_entry]
+                job.total_files = 1
+                job.active_item = orig_name
+                job.active_workers = 1
+
+            _sid, _sname, base_url, token = self._resolve_session(job.server_id)
+            if not base_url or not token:
+                raise RuntimeError("My-Server Backend is not connected.")
+
+            if os.path.isdir(clean_path):
+                is_folder_archive = True
+                upload_name = f"{orig_name}.zip"
+                with self._jobs_lock:
+                    job.active_item = f"Compressing {orig_name}..."
+                fd, tmp_zip = tempfile.mkstemp(prefix="myserver_pcshare_", suffix=".zip")
+                os.close(fd)
+                parent_dir = os.path.dirname(clean_path.rstrip("\\/"))
+                with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                    for root, _dirs, files in os.walk(clean_path):
+                        for fn in files:
+                            if job.cancel_event.is_set():
+                                raise InterruptedError("cancelled")
+                            job.pause_gate.wait()
+                            if job.cancel_event.is_set():
+                                raise InterruptedError("cancelled")
+                            fp = os.path.join(root, fn)
+                            if not os.path.isfile(fp):
+                                continue
+                            rel = os.path.relpath(fp, parent_dir)
+                            zf.write(fp, arcname=rel)
+                upload_path = tmp_zip
+
+            file_size = os.path.getsize(upload_path)
+            if file_size <= 0:
+                raise RuntimeError("File or folder is empty.")
+
+            chunk_size = 4 * 1024 * 1024
+            total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
+            upload_id = f"rlyu_{uuid.uuid4().hex[:18]}"
+
+            with self._jobs_lock:
+                job.bytes_total = file_size
+                item_entry["size"] = file_size
+                job.active_item = upload_name
+
+            sent = 0
+            t0 = time.monotonic()
+            with open(upload_path, "rb") as fh:
+                for idx in range(total_chunks):
+                    if job.cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    job.pause_gate.wait()
+                    if job.cancel_event.is_set():
+                        raise InterruptedError("cancelled")
+                    data = fh.read(chunk_size)
+                    if not data:
+                        break
+                    self._upload_share_relay_chunk(
+                        base_url=base_url,
+                        token=token,
+                        upload_id=upload_id,
+                        chunk_index=idx,
+                        total_chunks=total_chunks,
+                        chunk_bytes=data,
+                        filename=upload_name,
+                    )
+                    sent += len(data)
+                    elapsed = max(0.05, time.monotonic() - t0)
+                    speed = sent / elapsed
+                    remaining = max(0, file_size - sent)
+                    with self._jobs_lock:
+                        job.bytes_done = sent
+                        item_entry["bytes_done"] = sent
+                        job.speed_bps = speed
+                        job.eta_seconds = (remaining / speed) if speed > 1 else None
+
+            q_uid = urllib.parse.quote(upload_id, safe="")
+            q_fname = urllib.parse.quote(upload_name, safe="")
+            st_commit, commit_data = self._api_json(
+                base_url.rstrip("/"),
+                token,
+                "POST",
+                f"/api/v1/storage/share-relay/upload-commit?upload_id={q_uid}&filename={q_fname}&total_chunks={total_chunks}",
+                {},
+                timeout=120.0,
+            )
+            if not (200 <= st_commit < 300) or not isinstance(commit_data, dict):
+                detail = commit_data.get("detail") if isinstance(commit_data, dict) else commit_data
+                raise RuntimeError(f"Failed to finalize relay upload (HTTP {st_commit}): {detail}")
+            relay_id = str(commit_data.get("relay_id") or "").strip()
+            if not relay_id:
+                raise RuntimeError("Backend did not return relay_id.")
+
+            dispatch_payload: Dict[str, Any] = {
+                "relay_id": relay_id,
+                "device_id": str(target_device_id or "").strip()[:80],
+                "is_folder_archive": is_folder_archive,
+            }
+            if target_username:
+                dispatch_payload["target_username"] = str(target_username).strip().lower()
+            st_disp, disp_data = self._api_json(
+                base_url.rstrip("/"),
+                token,
+                "POST",
+                "/api/v1/storage/share-to-desktop",
+                dispatch_payload,
+                timeout=30.0,
+            )
+            if not (200 <= st_disp < 300) or not isinstance(disp_data, dict):
+                detail = disp_data.get("detail") if isinstance(disp_data, dict) else disp_data
+                raise RuntimeError(f"Failed to dispatch to {dest_label} (HTTP {st_disp}): {detail}")
+            if not disp_data.get("pending_approval") and int(disp_data.get("delivered") or 0) <= 0:
+                raise RuntimeError(f"{dest_label} is offline or unreachable.")
+
+            with self._jobs_lock:
+                job.completed_files = 1
+                job.bytes_done = file_size
+                item_entry["bytes_done"] = file_size
+                item_entry["status"] = "completed"
+                job.status = "completed"
+                job.eta_seconds = 0.0
+                job.active_workers = 0
+                job.finished_monotonic = time.monotonic()
+
+            if callable(self.on_toast_fn):
+                try:
+                    if disp_data.get("pending_approval"):
+                        self.on_toast_fn(f"Waiting for approval ({dest_label})", upload_name, "info")
+                    else:
+                        self.on_toast_fn(f"Sent to {dest_label}", upload_name, "info")
+                except Exception:
+                    pass
+        except InterruptedError:
+            with self._jobs_lock:
+                item_entry["status"] = "cancelled"
+                job.status = "cancelled"
+                job.active_workers = 0
+                job.finished_monotonic = time.monotonic()
+        except Exception as exc:
+            msg = str(exc)
+            with self._jobs_lock:
+                job.failed_files = 1
+                item_entry["status"] = "failed"
+                item_entry["error"] = msg
+                job.error = msg
+                job.status = "failed"
+                job.active_workers = 0
+                job.finished_monotonic = time.monotonic()
+            if callable(self.on_toast_fn):
+                try:
+                    self.on_toast_fn(f"Failed to send to {dest_label}", f"{orig_name}: {msg}", "error")
+                except Exception:
+                    pass
+        finally:
+            if tmp_zip and os.path.isfile(tmp_zip):
+                try:
+                    os.remove(tmp_zip)
+                except OSError:
+                    pass
+
+    def dispatch_desktop_share(
+        self,
+        target_path: str,
+        target_device_id: str,
+        target_device_name: str = "",
+        target_username: str = "",
+        server_id: str = "",
+    ) -> Dict[str, Any]:
+        """Dispatch a local PC-to-PC Send to Device relay transfer job in the Transfer Window."""
+        clean_path = str(target_path or "").strip().strip('"')
+        if not clean_path or not (os.path.isfile(clean_path) or os.path.isdir(clean_path)):
+            return {"success": False, "error": "File or folder not found."}
+        clean_dev = str(target_device_id or "").strip()[:80]
+        if not clean_dev:
+            return {"success": False, "error": "Target device_id is required."}
+        orig_name = os.path.basename(clean_path.rstrip("\\/")) or "shared_item"
+        dest_label = str(target_device_name or clean_dev).strip()
+        job = TransferJobState(
+            job_id=f"dsh_{uuid.uuid4().hex[:10]}",
+            direction="upload",
+            server_id=str(server_id or ""),
+            server_name=dest_label,
+            dest_display=dest_label,
+            total_files=1,
+            active_item=orig_name,
+        )
+        self._spawn_job(
+            job,
+            self._run_desktop_share_job,
+            clean_path,
+            clean_dev,
+            dest_label,
+            str(target_username or "").strip().lower(),
+        )
         st = self.get_status(job_id=job.job_id)
         return {
             **st,

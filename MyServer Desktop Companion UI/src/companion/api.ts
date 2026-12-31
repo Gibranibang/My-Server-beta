@@ -45,6 +45,9 @@ import type {
   QuickPickerEntry,
   TransferQueueItem,
   IncomingCrossOpenRequest,
+  ShareDeviceTargetsResponse,
+  SendToDevicePayload,
+  SendToDeviceResult,
 } from "./types"
 
 import { APP_VERSION, APP_CHANNEL } from "./version"
@@ -564,6 +567,10 @@ export interface CompanionApi {
   quickSharePath(path: string): Promise<QuickShareResult>
 
   sendToMobile?(path: string): Promise<{ success: boolean; error?: string; ui_action?: string }>
+
+  listDeviceTargets?(serverId?: string): Promise<ShareDeviceTargetsResponse>
+
+  sendToDevice?(payload: SendToDevicePayload): Promise<SendToDeviceResult>
 
   copyPathViaMyServer?(path: string): Promise<{ success: boolean; error?: string }>
 

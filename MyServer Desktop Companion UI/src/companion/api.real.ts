@@ -40,6 +40,7 @@ import type {
   QuickPickerBrowseResponse,
   TransferPastePayload,
   IncomingCrossOpenRequest,
+  ShareDeviceTarget,
 } from "./types"
 
 
@@ -3041,7 +3042,75 @@ export function createRealApi(): CompanionApi {
           }
         }
       } catch (err) {
-        return { success: false, error: extractErrorMessage(err, "Failed to send to mobile.") }
+        return { success: false, error: extractErrorMessage(err, "Failed to send to device.") }
+      }
+      return { success: false, error: "Core API unavailable" }
+    },
+
+    async listDeviceTargets(serverId?: string) {
+      try {
+        const res = await callCoreApi("shares/device_targets", serverId ? { server_id: serverId } : {})
+        if (res && typeof res === "object") {
+          const obj = res as Record<string, unknown>
+          return {
+            success: Boolean(obj.success),
+            offline: Boolean(obj.offline),
+            self_device_id: typeof obj.self_device_id === "string" ? obj.self_device_id : undefined,
+            targets: Array.isArray(obj.targets) ? (obj.targets as ShareDeviceTarget[]) : [],
+            own_devices: Array.isArray(obj.own_devices) ? (obj.own_devices as ShareDeviceTarget[]) : [],
+            other_accounts: Array.isArray(obj.other_accounts)
+              ? (obj.other_accounts as Array<{ username: string; devices: ShareDeviceTarget[] }>)
+              : [],
+            error: typeof obj.error === "string" ? obj.error : undefined,
+          }
+        }
+      } catch (err) {
+        return {
+          success: false,
+          offline: true,
+          targets: [],
+          own_devices: [],
+          other_accounts: [],
+          error: extractErrorMessage(err, "Failed to load devices."),
+        }
+      }
+      return {
+        success: false,
+        offline: true,
+        targets: [],
+        own_devices: [],
+        other_accounts: [],
+        error: "Core API unavailable",
+      }
+    },
+
+    async sendToDevice(payload) {
+      try {
+        const res = await callCoreApi("shares/send_to_device", payload as unknown as Record<string, unknown>)
+        if (res && typeof res === "object") {
+          const obj = res as Record<string, unknown>
+          if (obj.ui_action === "open_transfer_window") {
+            try {
+              const invoke = getTauriInvoke()
+              if (invoke) {
+                await invoke("open_transfer_window", { state: obj })
+              }
+            } catch {
+              // ignore if already open or invoked outside Tauri
+            }
+          }
+          return {
+            success: Boolean(obj.success),
+            mode: typeof obj.mode === "string" ? obj.mode : undefined,
+            pending_approval: Boolean(obj.pending_approval),
+            delivered: typeof obj.delivered === "number" ? obj.delivered : undefined,
+            target_device_name: typeof obj.target_device_name === "string" ? obj.target_device_name : undefined,
+            ui_action: typeof obj.ui_action === "string" ? obj.ui_action : undefined,
+            error: typeof obj.error === "string" ? obj.error : undefined,
+          }
+        }
+      } catch (err) {
+        return { success: false, error: extractErrorMessage(err, "Failed to send to device.") }
       }
       return { success: false, error: "Core API unavailable" }
     },

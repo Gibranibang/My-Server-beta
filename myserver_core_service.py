@@ -422,7 +422,7 @@ try:
 except ImportError:
     instabox_manager = None
 
-APP_VERSION_NUMBER = "5.6.25"
+APP_VERSION_NUMBER = "5.6.26"
 
 CORE_VERSION = f"{APP_VERSION_NUMBER}-beta"
 
@@ -20015,6 +20015,190 @@ def _handle_share_accounts_revoke(body=None):
     return 200, {"success": True, "grant_id": clean_gid}
 
 
+def _handle_share_device_targets(body=None):
+    """Menangani POST /api/shares/device_targets (GET /api/v1/storage/device-targets)."""
+    payload = body if isinstance(body, dict) else {}
+    cfg, matched_srv, backend_url, err = _share_accounts_select_server(payload)
+    if err:
+        return 200, {
+            "success": False,
+            "offline": True,
+            "targets": [],
+            "own_devices": [],
+            "other_accounts": [],
+            "error": err[1].get("error") if isinstance(err[1], dict) else "Server unavailable.",
+        }
+
+    ident = _get_desktop_device_identity()
+    self_dev_id = str(ident.get("device_id") or "").strip()
+    excl_q = f"&exclude_device_id={urllib.parse.quote(self_dev_id, safe='')}" if self_dev_id else ""
+    ep = f"/api/v1/storage/device-targets?include_cross_account=1{excl_q}"
+    st_code, resp_data, _ = _backend_share_request(
+        matched_srv,
+        cfg,
+        ep,
+        method="GET",
+        backend_url=backend_url,
+    )
+    if st_code == 404:
+        st_code, resp_data, _ = _backend_share_request(
+            matched_srv,
+            cfg,
+            "/api/v1/storage/desktop-targets?include_cross_account=1",
+            method="GET",
+            backend_url=backend_url,
+        )
+    if st_code != 200 or not isinstance(resp_data, dict):
+        return 200, {
+            "success": False,
+            "offline": (st_code == 0 or st_code >= 500),
+            "targets": [],
+            "own_devices": [],
+            "other_accounts": [],
+            "error": (resp_data.get("detail") or resp_data.get("error") or f"HTTP {st_code}") if isinstance(resp_data, dict) else f"HTTP {st_code}",
+        }
+
+    targets = resp_data.get("targets") if isinstance(resp_data.get("targets"), list) else []
+    own_devices = resp_data.get("own_devices") if isinstance(resp_data.get("own_devices"), list) else [t for t in targets if isinstance(t, dict) and t.get("is_own_account", True)]
+    other_accounts = resp_data.get("other_accounts") if isinstance(resp_data.get("other_accounts"), list) else []
+    return 200, {
+        "success": True,
+        "offline": False,
+        "self_device_id": self_dev_id,
+        "targets": targets,
+        "own_devices": own_devices,
+        "other_accounts": other_accounts,
+    }
+
+
+def _handle_share_send_to_device(body=None):
+    """Unified Any-to-Any Send to Device dispatcher (PC->PC, PC->Phone, or Mobile Inbox fallback)."""
+    payload = body if isinstance(body, dict) else {}
+    file_path = str(payload.get("path") or "").strip().strip('"')
+    canonical_rel = _validate_share_target_path(payload.get("canonical_rel"))
+    platform = str(payload.get("platform") or "").strip().lower()
+    is_inbox = bool(payload.get("is_inbox", False))
+    target_device_id = str(payload.get("target_device_id") or "").strip()[:80]
+    target_device_name = str(payload.get("target_device_name") or "").strip()[:80]
+    target_username = str(payload.get("target_username") or "").strip().lower()[:80]
+    server_id = str(payload.get("server_id") or payload.get("serverId") or "").strip()
+    is_dir_flag = bool(payload.get("is_dir", False))
+    is_local_only = bool(payload.get("is_local_only", False))
+
+    ident = _get_desktop_device_identity()
+    sender_name = ident.get("device_name") or "Desktop"
+    sender_id = ident.get("device_id") or ""
+
+    # Determine whether this item is an SMB storage file eligible for zero-reupload backend staging
+    cfg = config_manager.load_or_create_config() if config_manager else {}
+    smb_rel = ""
+    matched_srv = None
+    backend_url = ""
+    if not is_local_only and not is_dir_flag:
+        if canonical_rel:
+            srv_cand = _select_target_server(cfg, target_server_id=(server_id or None), strict=bool(server_id))
+            if isinstance(srv_cand, dict):
+                b_url = _resolve_share_backend_url(cfg, srv_cand)
+                if b_url:
+                    smb_rel = canonical_rel
+                    matched_srv = srv_cand
+                    backend_url = b_url
+        elif file_path:
+            ok_smb, smb_info = _resolve_smb_share_target(file_path, cfg)
+            if ok_smb and isinstance(smb_info, dict) and not smb_info.get("is_dir") and smb_info.get("canonical_rel"):
+                srv_cand = _select_target_server(cfg, target_server_id=(smb_info.get("server_id") or server_id or None), strict=False)
+                if isinstance(srv_cand, dict):
+                    b_url = _resolve_share_backend_url(cfg, srv_cand)
+                    if b_url:
+                        smb_rel = str(smb_info["canonical_rel"])
+                        matched_srv = srv_cand
+                        backend_url = b_url
+
+    # Route 1: Mobile Inbox or Android/iOS phone
+    if is_inbox or platform in ("android", "ios"):
+        eff_target_dev = "" if is_inbox else target_device_id
+        dest_label = target_device_name or ("Mobile Inbox" if is_inbox else "Phone")
+        if smb_rel and matched_srv and backend_url:
+            st_code, resp_data, _ = _backend_share_request(
+                matched_srv,
+                cfg,
+                "/api/v1/mobile-share/from-storage",
+                method="POST",
+                json_body={
+                    "path": smb_rel,
+                    "target_device_id": eff_target_dev,
+                    "device_name": sender_name,
+                    "device_id": sender_id,
+                },
+                backend_url=backend_url,
+            )
+            if 200 <= st_code < 300 and isinstance(resp_data, dict):
+                return 200, {
+                    "success": True,
+                    "mode": "instant",
+                    "target_device_name": dest_label,
+                    "item": resp_data.get("item"),
+                }
+            if st_code != 404:
+                detail = (resp_data.get("detail") or resp_data.get("error") or f"HTTP {st_code}") if isinstance(resp_data, dict) else f"HTTP {st_code}"
+                return (st_code if 400 <= st_code < 600 else 502), {"success": False, "error": detail}
+        if not file_path or not (os.path.isfile(file_path) or os.path.isdir(file_path)):
+            return 400, {"success": False, "error": "File or folder not found."}
+        res = _transfer_manager.dispatch_mobile_share(
+            target_path=file_path,
+            device_name=sender_name,
+            device_id=sender_id,
+            server_id=server_id,
+            target_device_id=eff_target_dev,
+            target_device_name=dest_label,
+        )
+        return (200 if res.get("success") else 400), {**res, "max_workers": _transfer_manager.max_workers}
+
+    # Route 2: Desktop PC (PC -> PC)
+    if platform == "desktop":
+        if not target_device_id:
+            return 400, {"success": False, "error": "Target PC device_id is required."}
+        dest_label = target_device_name or target_device_id
+        if smb_rel and matched_srv and backend_url:
+            disp_body = {"path": smb_rel, "device_id": target_device_id}
+            if target_username:
+                disp_body["target_username"] = target_username
+            st_code, resp_data, _ = _backend_share_request(
+                matched_srv,
+                cfg,
+                "/api/v1/storage/share-to-desktop",
+                method="POST",
+                json_body=disp_body,
+                backend_url=backend_url,
+            )
+            if 200 <= st_code < 300 and isinstance(resp_data, dict):
+                pending = bool(resp_data.get("pending_approval"))
+                delivered = int(resp_data.get("delivered") or 0)
+                if not pending and delivered <= 0:
+                    return 404, {"success": False, "error": f"{dest_label} is offline or unreachable."}
+                return 200, {
+                    "success": True,
+                    "mode": "instant",
+                    "pending_approval": pending,
+                    "delivered": delivered,
+                    "target_device_name": dest_label,
+                }
+            detail = (resp_data.get("detail") or resp_data.get("error") or f"HTTP {st_code}") if isinstance(resp_data, dict) else f"HTTP {st_code}"
+            return (st_code if 400 <= st_code < 600 else 502), {"success": False, "error": detail}
+        if not file_path or not (os.path.isfile(file_path) or os.path.isdir(file_path)):
+            return 400, {"success": False, "error": "File or folder not found."}
+        res = _transfer_manager.dispatch_desktop_share(
+            target_path=file_path,
+            target_device_id=target_device_id,
+            target_device_name=dest_label,
+            target_username=target_username,
+            server_id=server_id,
+        )
+        return (200 if res.get("success") else 400), {**res, "max_workers": _transfer_manager.max_workers}
+
+    return 400, {"success": False, "error": "Unsupported target platform."}
+
+
 def _get_transfer_backend_session(server_id=None):
     """Memperoleh (server_id, server_name, backend_url, bearer_token) dengan isolasi kredensial SECH-03."""
     cfg = config_manager.load_or_create_config() if config_manager else {}
@@ -36738,6 +36922,16 @@ class CoreApiHandler(BaseHTTPRequestHandler):
             self._send_json(res, status=status_code)
             return
 
+        if path == "/api/shares/device_targets":
+            status_code, res = _handle_share_device_targets(body)
+            self._send_json(res, status=status_code)
+            return
+
+        if path == "/api/shares/send_to_device":
+            status_code, res = _handle_share_send_to_device(body)
+            self._send_json(res, status=status_code)
+            return
+
         if path == "/api/settings/explorer_context_menu":
             status_code, res = _handle_explorer_context_menu_setting(body)
             self._send_json(res, status=status_code)
@@ -36755,6 +36949,8 @@ class CoreApiHandler(BaseHTTPRequestHandler):
                     target_path=file_path,
                     device_name=ident.get("device_name") or "Desktop",
                     device_id=ident.get("device_id") or "",
+                    target_device_id=str((body or {}).get("target_device_id") or "").strip()[:80],
+                    target_device_name=str((body or {}).get("target_device_name") or "").strip()[:80],
                 )
                 status_code = 200 if res.get("success") else 400
                 self._send_json({**res, "max_workers": _transfer_manager.max_workers}, status=status_code)

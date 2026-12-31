@@ -835,6 +835,51 @@ export interface TransferPastePayload {
   dest_rel?: string
 }
 
+export interface ShareDeviceTarget {
+  device_id: string
+  device_name: string
+  platform: "desktop" | "android" | "ios"
+  channel?: string
+  owner_username?: string
+  is_own_account?: boolean
+  requires_approval?: boolean
+  allow_cross_open?: boolean
+  is_inbox?: boolean
+}
+
+export interface ShareDeviceTargetsResponse {
+  success: boolean
+  offline?: boolean
+  self_device_id?: string
+  targets: ShareDeviceTarget[]
+  own_devices: ShareDeviceTarget[]
+  other_accounts: Array<{ username: string; devices: ShareDeviceTarget[] }>
+  error?: string
+}
+
+export interface SendToDevicePayload {
+  path?: string
+  canonical_rel?: string
+  is_dir?: boolean
+  is_local_only?: boolean
+  target_device_id: string
+  target_device_name?: string
+  target_username?: string
+  platform: "desktop" | "android" | "ios"
+  is_inbox?: boolean
+  server_id?: string
+}
+
+export interface SendToDeviceResult {
+  success: boolean
+  mode?: "instant" | "progress" | string
+  pending_approval?: boolean
+  delivered?: number
+  target_device_name?: string
+  ui_action?: string
+  error?: string
+}
+
 export interface IncomingCrossOpenRequest {
   request_id: string
   sender_username: string

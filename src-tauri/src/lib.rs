@@ -1203,25 +1203,27 @@ async fn handle_explorer_transfer_cli_action(
         }
     }
 
-    let (endpoint, payload) = match action {
+    let (endpoint, payload, send_mobile_path) = match action {
         ExplorerTransferCliAction::Copy(path) => (
             "transfer/copy".to_string(),
             serde_json::json!({ "source": "context_menu", "paths": [path] }),
+            None,
         ),
         ExplorerTransferCliAction::Paste(path) => (
             "transfer/paste".to_string(),
             serde_json::json!({ "source": "context_menu", "dest_path": path }),
+            None,
         ),
-        ExplorerTransferCliAction::SendMobile(path) => (
-            "mobile_share/send".to_string(),
-            serde_json::json!({ "path": path }),
-        ),
+        ExplorerTransferCliAction::SendMobile(path) => {
+            let p_clone = path.clone();
+            (
+                "mobile_share/send".to_string(),
+                serde_json::json!({ "path": path }),
+                Some(p_clone),
+            )
+        }
     };
 
-    let send_mobile_path = match &action {
-        ExplorerTransferCliAction::SendMobile(p) => Some(p.clone()),
-        _ => None,
-    };
     match call_core_api(endpoint.clone(), payload).await {
         Ok(res) => {
             if res.get("ui_action").and_then(|v| v.as_str()) == Some("open_transfer_window") {

@@ -45,6 +45,64 @@ pub struct ScreenHostStatus {
     pub secure_desktop_warning: Option<String>,
     pub uipi_warning: Option<String>,
     pub last_error: Option<String>,
+    pub always_on: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ScreenHostPersistConfig {
+    #[serde(default)]
+    pub always_on: bool,
+}
+
+fn screen_host_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|p| PathBuf::from(p).join("MyServer").join("screen_host_config.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
+            return Some(
+                PathBuf::from(local_appdata)
+                    .join("MyServer")
+                    .join("screen_host_config.json"),
+            );
+        }
+        std::env::var("HOME").ok().map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("MyServer")
+                .join("screen_host_config.json")
+        })
+    }
+}
+
+pub fn is_always_on_enabled() -> bool {
+    let Some(path) = screen_host_config_path() else {
+        return false;
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    serde_json::from_str::<ScreenHostPersistConfig>(&raw)
+        .map(|c| c.always_on)
+        .unwrap_or(false)
+}
+
+fn save_always_on_enabled(enabled: bool) -> Result<(), String> {
+    let Some(path) = screen_host_config_path() else {
+        return Err("Unable to resolve screen host config path".to_string());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create config dir: {e}"))?;
+    }
+    let body = serde_json::to_string_pretty(&ScreenHostPersistConfig { always_on: enabled })
+        .map_err(|e| format!("Failed to serialize screen host config: {e}"))?;
+    std::fs::write(&path, body).map_err(|e| format!("Failed to save screen host config: {e}"))
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -274,6 +332,7 @@ impl ScreenSupervisorState {
                 guard.status.pending_confirm = None;
             }
         }
+        guard.status.always_on = is_always_on_enabled();
         guard.status.clone()
     }
 
@@ -420,6 +479,7 @@ impl ScreenSupervisorState {
                 pid: Some(pid),
                 device_id: device_id.clone(),
                 session_state: "starting".to_string(),
+                always_on: is_always_on_enabled(),
                 ..ScreenHostStatus::default()
             };
             guard.process = Some(SidecarHandle {
@@ -428,7 +488,8 @@ impl ScreenSupervisorState {
                 #[cfg(target_os = "windows")]
                 _job: job_guard,
             });
-            guard.status.clone()
+            guard.status.always_on = is_always_on_enabled();
+        guard.status.clone()
         };
 
         if let Some(out) = stdout {
@@ -760,6 +821,66 @@ pub async fn screen_host_start(
     )
     .await?;
     state.start_host_with_config(&app, base_url, token, device_id, device_name, opts)
+}
+
+pub async fn screen_host_set_always_on(
+    app: AppHandle,
+    state: tauri::State<'_, ScreenSupervisorState>,
+    enabled: bool,
+    options: Option<ScreenHostStartOptions>,
+) -> Result<ScreenHostStatus, String> {
+    save_always_on_enabled(enabled)?;
+    if enabled && !state.snapshot().running {
+        let opts = options.unwrap_or_default();
+        if let Ok((base_url, token, device_id, device_name)) = resolve_backend_connection(
+            &app,
+            opts.backend_base_url.clone(),
+            opts.bearer_token.clone(),
+            opts.device_id.clone(),
+            opts.device_name.clone(),
+        )
+        .await
+        {
+            let _ = state.start_host_with_config(&app, base_url, token, device_id, device_name, opts);
+        }
+    }
+    Ok(state.snapshot())
+}
+
+pub async fn try_autostart_host(app: &AppHandle) {
+    if !is_always_on_enabled() {
+        return;
+    }
+    let Some(state) = app.try_state::<ScreenSupervisorState>() else {
+        return;
+    };
+    if state.snapshot().running {
+        return;
+    }
+    for attempt in 0..3 {
+        if !is_always_on_enabled() || state.snapshot().running {
+            return;
+        }
+        if let Ok((base_url, token, device_id, device_name)) =
+            resolve_backend_connection(app, None, None, None, None).await
+        {
+            let res = state.start_host_with_config(
+                app,
+                base_url,
+                token,
+                device_id,
+                device_name,
+                ScreenHostStartOptions::default(),
+            );
+            if res.is_ok() {
+                crate::trace_log("screen_supervisor: Always On host auto-started silently");
+                return;
+            }
+        }
+        if attempt < 2 {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+    }
 }
 
 pub fn screen_host_stop(

@@ -2066,6 +2066,16 @@ async fn screen_host_start(
 }
 
 #[tauri::command]
+async fn screen_host_set_always_on(
+    app: AppHandle,
+    state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
+    enabled: bool,
+    options: Option<screen_supervisor::ScreenHostStartOptions>,
+) -> Result<screen_supervisor::ScreenHostStatus, String> {
+    screen_supervisor::screen_host_set_always_on(app, state, enabled, options).await
+}
+
+#[tauri::command]
 fn screen_host_stop(
     app: AppHandle,
     state: tauri::State<'_, screen_supervisor::ScreenSupervisorState>,
@@ -2366,6 +2376,16 @@ pub fn run() {
                 });
             }
 
+            if screen_supervisor::is_always_on_enabled() && !open_wizard {
+                let app_handle = app.handle().clone();
+                let proxy_clone = proxy_state.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = wait_for_core_service_ready(15000).await;
+                    let _ = proxy_clone.refresh_profiles_from_core().await;
+                    screen_supervisor::try_autostart_host(&app_handle).await;
+                });
+            }
+
             trace_log("setup hook finished successfully");
             Ok(())
         })
@@ -2498,6 +2518,7 @@ pub fn run() {
             open_desktop_folder,
             screen_host_status,
             screen_host_start,
+            screen_host_set_always_on,
             screen_host_stop,
             screen_host_generate_pin,
             screen_host_decide_session,

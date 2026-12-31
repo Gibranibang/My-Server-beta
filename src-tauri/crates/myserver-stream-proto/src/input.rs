@@ -99,6 +99,13 @@ pub enum AndroidNavAction {
     VolUp = 3,
     VolDown = 4,
     Power = 5,
+    Menu = 6,
+    ExpandNotifications = 7,
+    ExpandQuickSettings = 8,
+    CollapsePanels = 9,
+    RotateDevice = 10,
+    Mute = 11,
+    MediaPlayPause = 12,
 }
 
 impl AndroidNavAction {
@@ -110,6 +117,13 @@ impl AndroidNavAction {
             3 => Ok(Self::VolUp),
             4 => Ok(Self::VolDown),
             5 => Ok(Self::Power),
+            6 => Ok(Self::Menu),
+            7 => Ok(Self::ExpandNotifications),
+            8 => Ok(Self::ExpandQuickSettings),
+            9 => Ok(Self::CollapsePanels),
+            10 => Ok(Self::RotateDevice),
+            11 => Ok(Self::Mute),
+            12 => Ok(Self::MediaPlayPause),
             _ => Err(InputCodecError::InvalidEnumValue {
                 field: "android_nav_action",
                 value: v,

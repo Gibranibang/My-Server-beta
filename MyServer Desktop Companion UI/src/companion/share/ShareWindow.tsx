@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  ChevronDown,
   Copy,
   ExternalLink,
   Eye,
@@ -140,6 +141,7 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
   const [ownDevices, setOwnDevices] = useState<ShareDeviceTarget[]>([])
   const [otherAccounts, setOtherAccounts] = useState<Array<{ username: string; devices: ShareDeviceTarget[] }>>([])
   const [sendingDeviceKey, setSendingDeviceKey] = useState<string | null>(null)
+  const [collapsedOtherAccounts, setCollapsedOtherAccounts] = useState<Record<string, boolean>>({})
 
   const [publicRole, setPublicRole] = useState<PublicShareRole>("viewer")
   const [maxSizeMode, setMaxSizeMode] = useState<MaxUploadMbPreset>("unlimited")
@@ -1056,49 +1058,112 @@ export function ShareWindow({ initialTarget }: ShareWindowProps = {}) {
                       </div>
                     ) : null}
 
-                    {/* Other Accounts (cross-account PCs) */}
-                    {otherAccounts.map((grp) => (
-                      <div key={grp.username} className="space-y-1.5">
-                        <SectionLabel trailing={`@${grp.username}`}>
+                    {/* Other Accounts (grouped per account card with avatar, count & collapsible device list) */}
+                    {otherAccounts.length > 0 ? (
+                      <div className="space-y-1.5">
+                        <SectionLabel trailing={String(otherAccounts.length)}>
                           {t("share_picker_other_accounts")}
                         </SectionLabel>
-                        <div className="space-y-1.5">
-                          {grp.devices.map((dev) => {
-                            const rowKey = `${dev.owner_username || grp.username}:${dev.device_id}`
-                            const isBusy = sendingDeviceKey === rowKey
+                        <div className="space-y-2">
+                          {otherAccounts.map((grp) => {
+                            const uname = grp.username
+                            const isOpen = !collapsedOtherAccounts[uname]
+                            const devCountLabel =
+                              language === "id"
+                                ? `${grp.devices.length} perangkat · ${t("share_picker_requires_approval")}`
+                                : `${grp.devices.length} device${grp.devices.length === 1 ? "" : "s"} · ${t("share_picker_requires_approval")}`
                             return (
-                              <button
-                                key={rowKey}
-                                type="button"
-                                data-testid={`share-target-cross-${dev.device_id}`}
-                                disabled={sendingDeviceKey !== null}
-                                onClick={() => void handlePickDeviceTarget({ ...dev, owner_username: grp.username, is_own_account: false })}
-                                className="w-full rounded-tile border border-[var(--line)] bg-[var(--input-bg)] hover:bg-[var(--surface-hover)] disabled:opacity-60 px-3 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition-colors"
+                              <div
+                                key={uname}
+                                data-testid={`share-account-group-${uname}`}
+                                className="rounded-tile border border-[var(--line)] bg-[var(--input-bg)] overflow-hidden"
                               >
-                                <span className="inline-flex size-8 items-center justify-center rounded-[10px] bg-[var(--surface-muted)] text-[var(--ink)] shrink-0">
-                                  {isBusy ? (
-                                    <LoaderCircle className="size-4 animate-spin" aria-hidden />
-                                  ) : (
-                                    <Monitor className="size-4" aria-hidden />
-                                  )}
-                                </span>
-                                <span className="min-w-0 flex-1">
-                                  <span className="block text-body font-semibold text-[var(--ink)] truncate">
-                                    {dev.device_name}
+                                <button
+                                  type="button"
+                                  aria-expanded={isOpen}
+                                  onClick={() =>
+                                    setCollapsedOtherAccounts((prev) => ({ ...prev, [uname]: isOpen }))
+                                  }
+                                  className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-[var(--surface-hover)] cursor-pointer transition-colors"
+                                >
+                                  <span className="flex items-center gap-2.5 min-w-0 flex-1">
+                                    <span
+                                      aria-hidden="true"
+                                      className="inline-flex size-7 rounded-full bg-[var(--accent-soft)] border border-[var(--accent-border)] items-center justify-center text-caption font-bold text-[var(--ink)] shrink-0"
+                                    >
+                                      {uname.slice(0, 1).toUpperCase()}
+                                    </span>
+                                    <span className="min-w-0 flex-1">
+                                      <span className="block text-body font-semibold text-[var(--ink)] truncate">
+                                        {`@${uname}`}
+                                      </span>
+                                      <span className="block text-[11px] text-[var(--ink-subtle)] truncate">
+                                        {devCountLabel}
+                                      </span>
+                                    </span>
                                   </span>
-                                  <span className="block text-[11px] text-[var(--ink-subtle)] truncate">
-                                    {`@${grp.username} · ${t("share_picker_requires_approval")}`}
+                                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                                    <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-[var(--surface-muted)] text-[11px] font-semibold text-[var(--ink)] tabular-nums">
+                                      {grp.devices.length}
+                                    </span>
+                                    <ChevronDown
+                                      className={cx(
+                                        "size-4 text-[var(--ink-muted)] transition-transform",
+                                        isOpen && "rotate-180",
+                                      )}
+                                      aria-hidden
+                                    />
                                   </span>
-                                </span>
-                                <Chip size="sm" tone="warning">
-                                  {t("share_picker_badge_pc")}
-                                </Chip>
-                              </button>
+                                </button>
+                                {isOpen ? (
+                                  <div className="p-2 pt-2 border-t border-[var(--line)] space-y-1.5">
+                                    {grp.devices.map((dev) => {
+                                      const rowKey = `${dev.owner_username || uname}:${dev.device_id}`
+                                      const isBusy = sendingDeviceKey === rowKey
+                                      const isDesktop = dev.platform === "desktop"
+                                      return (
+                                        <button
+                                          key={rowKey}
+                                          type="button"
+                                          data-testid={`share-target-cross-${dev.device_id}`}
+                                          disabled={sendingDeviceKey !== null}
+                                          onClick={() =>
+                                            void handlePickDeviceTarget({
+                                              ...dev,
+                                              owner_username: uname,
+                                              is_own_account: false,
+                                            })
+                                          }
+                                          className="w-full rounded-control border border-[var(--line)] bg-[var(--surface-elevated)] hover:bg-[var(--surface-hover)] disabled:opacity-60 px-2.5 py-2 flex items-center gap-2.5 text-left cursor-pointer transition-colors"
+                                        >
+                                          <span className="relative inline-flex size-7 items-center justify-center rounded-[9px] bg-[var(--surface-muted)] text-[var(--ink)] shrink-0">
+                                            {isBusy ? (
+                                              <LoaderCircle className="size-3.5 animate-spin" aria-hidden />
+                                            ) : isDesktop ? (
+                                              <Monitor className="size-3.5" aria-hidden />
+                                            ) : (
+                                              <Smartphone className="size-3.5" aria-hidden />
+                                            )}
+                                          </span>
+                                          <span className="min-w-0 flex-1">
+                                            <span className="block text-caption font-semibold text-[var(--ink)] truncate">
+                                              {dev.device_name}
+                                            </span>
+                                          </span>
+                                          <Chip size="sm" tone="warning">
+                                            {isDesktop ? t("share_picker_badge_pc") : t("share_picker_badge_phone")}
+                                          </Chip>
+                                        </button>
+                                      )
+                                    })}
+                                  </div>
+                                ) : null}
+                              </div>
                             )
                           })}
                         </div>
                       </div>
-                    ))}
+                    ) : null}
 
                     {ownDevices.length === 0 && otherAccounts.length === 0 && !deviceTargetsError ? (
                       <p className="text-caption text-[var(--ink-muted)] px-1">

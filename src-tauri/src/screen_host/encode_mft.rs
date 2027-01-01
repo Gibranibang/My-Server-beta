@@ -199,8 +199,7 @@ pub fn bgra_to_nv12_bt709(
         let row1 = row0 + 1;
         let s0 = &bgra[row0 * s..row0 * s + w * 4];
         let s1 = &bgra[row1 * s..row1 * s + w * 4];
-        let y0 = &mut y_plane[row0 * w..row0 * w + w];
-        let y1 = &mut y_plane[row1 * w..row1 * w + w];
+        let (y0, y1) = y_plane[row0 * w..row0 * w + w * 2].split_at_mut(w);
         let uv_row = &mut uv_plane[pair * w..pair * w + w];
 
         for q in 0..(w / 2) {

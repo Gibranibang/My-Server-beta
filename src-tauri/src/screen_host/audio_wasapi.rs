@@ -37,6 +37,140 @@ pub struct EncodedAudioPacket {
     pub samples_per_channel: usize,
 }
 
+/// Stateful linear resampler preserving fractional phase across chunk boundaries
+/// to avoid clicks, pops, and drift when converting e.g. 44.1 kHz -> 48 kHz.
+#[derive(Debug, Clone)]
+pub struct ContinuousResampler {
+    phase: f64,
+    prev_l: f32,
+    prev_r: f32,
+    has_prev: bool,
+    last_src_rate: u32,
+    last_dst_rate: u32,
+}
+
+impl Default for ContinuousResampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContinuousResampler {
+    pub fn new() -> Self {
+        Self {
+            phase: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            has_prev: false,
+            last_src_rate: 0,
+            last_dst_rate: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = 0.0;
+        self.prev_l = 0.0;
+        self.prev_r = 0.0;
+        self.has_prev = false;
+        self.last_src_rate = 0;
+        self.last_dst_rate = 0;
+    }
+
+    pub fn process(
+        &mut self,
+        input: &[f32],
+        src_rate: u32,
+        src_channels: usize,
+        dst_rate: u32,
+    ) -> Vec<f32> {
+        if input.is_empty() || src_channels == 0 || src_rate == 0 || dst_rate == 0 {
+            return Vec::new();
+        }
+        let src_frames = input.len() / src_channels;
+        if src_frames == 0 {
+            return Vec::new();
+        }
+
+        if self.last_src_rate != src_rate || self.last_dst_rate != dst_rate {
+            self.reset();
+            self.last_src_rate = src_rate;
+            self.last_dst_rate = dst_rate;
+        }
+
+        let mut stereo = Vec::with_capacity(src_frames * 2);
+        for frame in 0..src_frames {
+            let base = frame * src_channels;
+            let l = input[base];
+            let r = if src_channels >= 2 { input[base + 1] } else { l };
+            stereo.push(l);
+            stereo.push(r);
+        }
+
+        if src_rate == dst_rate {
+            self.prev_l = stereo[(src_frames - 1) * 2];
+            self.prev_r = stereo[(src_frames - 1) * 2 + 1];
+            self.has_prev = true;
+            self.phase = 0.0;
+            return stereo;
+        }
+
+        let ratio = src_rate as f64 / dst_rate as f64;
+        let max_out = ((src_frames as f64) / ratio).ceil() as usize + 2;
+        let mut out = Vec::with_capacity(max_out * 2);
+        let mut pos = self.phase;
+
+        let sample_at = |idx: isize, prev_l: f32, prev_r: f32| -> (f32, f32) {
+            if idx < 0 {
+                (prev_l, prev_r)
+            } else {
+                let u = (idx as usize).min(src_frames - 1);
+                (stereo[u * 2], stereo[u * 2 + 1])
+            }
+        };
+
+        let limit = src_frames as f64;
+        while pos < limit {
+            let idx0 = pos.floor() as isize;
+            let frac = (pos - idx0 as f64) as f32;
+            let (l0, r0) = sample_at(idx0, self.prev_l, self.prev_r);
+            let (l1, r1) = if idx0 + 1 < src_frames as isize {
+                sample_at(idx0 + 1, self.prev_l, self.prev_r)
+            } else {
+                break;
+            };
+            out.push(l0 + (l1 - l0) * frac);
+            out.push(r0 + (r1 - r0) * frac);
+            pos += ratio;
+        }
+
+        self.phase = pos - limit;
+        if self.phase < -1.0 {
+            self.phase = 0.0;
+        }
+        self.prev_l = stereo[(src_frames - 1) * 2];
+        self.prev_r = stereo[(src_frames - 1) * 2 + 1];
+        self.has_prev = true;
+        out
+    }
+}
+
+/// Converts packed 24-bit little-endian signed PCM bytes into normalized `f32` samples.
+pub fn decode_pcm_i24_le(bytes: &[u8], out: &mut Vec<f32>) {
+    let samples = bytes.len() / 3;
+    out.clear();
+    out.reserve(samples);
+    for i in 0..samples {
+        let b0 = bytes[i * 3] as u32;
+        let b1 = bytes[i * 3 + 1] as u32;
+        let b2 = bytes[i * 3 + 2] as u32;
+        let mut v = (b0 | (b1 << 8) | (b2 << 16)) as i32;
+        if (v & 0x0080_0000) != 0 {
+            v |= !0x00FF_FFFF;
+        }
+        out.push((v as f32) / 8_388_608.0);
+    }
+}
+
 /// Resamples interleaved `f32` PCM from any device rate/channel count into 48 kHz stereo.
 pub fn resample_interleaved_f32(
     input: &[f32],
@@ -168,6 +302,14 @@ mod win {
     const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
     const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PcmSampleFormat {
+        Float32,
+        Int16,
+        Int24Packed,
+        Int32,
+    }
+
     pub struct WasapiLoopbackCapture {
         config: AudioConfig,
         audio_client: Option<IAudioClient>,
@@ -177,9 +319,13 @@ mod win {
         active_device_id: String,
         src_rate: u32,
         src_channels: usize,
-        is_float: bool,
+        sample_format: PcmSampleFormat,
+        resampler: ContinuousResampler,
+        pcm_scratch: Vec<f32>,
         opus: OpusFrameEncoder,
         last_device_check: std::time::Instant,
+        retry_attempt: u32,
+        next_retry_at: Option<std::time::Instant>,
     }
 
     impl WasapiLoopbackCapture {
@@ -197,12 +343,32 @@ mod win {
                 active_device_id: String::new(),
                 src_rate: OPUS_SAMPLE_RATE,
                 src_channels: OPUS_CHANNELS,
-                is_float: true,
+                sample_format: PcmSampleFormat::Float32,
+                resampler: ContinuousResampler::new(),
+                pcm_scratch: Vec::new(),
                 opus,
                 last_device_check: std::time::Instant::now(),
+                retry_attempt: 0,
+                next_retry_at: None,
             };
             cap.init_default_device()?;
             Ok(cap)
+        }
+
+        fn schedule_retry(&mut self) {
+            let steps_ms = [250u64, 500, 1000, 2000, 5000];
+            let idx = (self.retry_attempt as usize).min(steps_ms.len() - 1);
+            self.retry_attempt = self.retry_attempt.saturating_add(1);
+            self.next_retry_at = Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(steps_ms[idx]),
+            );
+        }
+
+        fn can_retry_now(&self) -> bool {
+            match self.next_retry_at {
+                Some(t) => std::time::Instant::now() >= t,
+                None => true,
+            }
         }
 
         fn device_id_string(device: &IMMDevice) -> String {
@@ -244,11 +410,20 @@ mod win {
             let mix_fmt: &WAVEFORMATEX = unsafe { &*mix_ptr };
             self.src_rate = mix_fmt.nSamplesPerSec.max(8_000);
             self.src_channels = (mix_fmt.nChannels as usize).max(1);
-            self.is_float = if mix_fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG {
+            let is_float = if mix_fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG {
                 let ext = unsafe { &*(mix_ptr as *const WAVEFORMATEXTENSIBLE) };
                 ext.SubFormat.data1 == 3 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT
             } else {
-                mix_fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG || mix_fmt.wBitsPerSample == 32
+                mix_fmt.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG
+            };
+            self.sample_format = if is_float {
+                PcmSampleFormat::Float32
+            } else if mix_fmt.wBitsPerSample == 24 {
+                PcmSampleFormat::Int24Packed
+            } else if mix_fmt.wBitsPerSample == 32 {
+                PcmSampleFormat::Int32
+            } else {
+                PcmSampleFormat::Int16
             };
 
             let buffer_duration_100ns = 1_000_000i64; // 100 ms
@@ -281,6 +456,9 @@ mod win {
             self.audio_client = Some(client);
             self.capture_client = Some(capture);
             self.opus.reset_buffer();
+            self.resampler.reset();
+            self.retry_attempt = 0;
+            self.next_retry_at = None;
             Ok(())
         }
 
@@ -322,16 +500,22 @@ mod win {
 
         pub fn poll_packets(&mut self) -> Result<Vec<EncodedAudioPacket>, String> {
             if self.check_device_changed() {
-                let _ = self.init_default_device();
+                if self.init_default_device().is_err() {
+                    self.schedule_retry();
+                }
+                return Ok(Vec::new());
+            }
+
+            if self.capture_client.is_none() {
+                if self.can_retry_now() && self.init_default_device().is_err() {
+                    self.schedule_retry();
+                }
                 return Ok(Vec::new());
             }
 
             let cap = match self.capture_client.as_ref() {
-                Some(c) => c,
-                None => {
-                    let _ = self.init_default_device();
-                    return Ok(Vec::new());
-                }
+                Some(c) => c.clone(),
+                None => return Ok(Vec::new()),
             };
 
             let mut out_packets = Vec::new();
@@ -341,7 +525,9 @@ mod win {
                     Err(e) => {
                         let code = e.code();
                         if code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING {
-                            let _ = self.init_default_device();
+                            if self.init_default_device().is_err() {
+                                self.schedule_retry();
+                            }
                             return Ok(out_packets);
                         }
                         return Err(format!("GetNextPacketSize failed: {e}"));
@@ -358,27 +544,60 @@ mod win {
                 if let Err(e) = buf_res {
                     let code = e.code();
                     if code == AUDCLNT_E_DEVICE_INVALIDATED || code == AUDCLNT_E_SERVICE_NOT_RUNNING {
-                        let _ = self.init_default_device();
+                        if self.init_default_device().is_err() {
+                            self.schedule_retry();
+                        }
                         return Ok(out_packets);
                     }
                     return Err(format!("GetBuffer failed: {e}"));
                 }
 
                 let sample_count = (num_frames as usize) * self.src_channels;
-                let pcm_f32: Vec<f32> = if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                    vec![0.0f32; sample_count]
-                } else if self.is_float {
-                    let slice = unsafe { core::slice::from_raw_parts(data_ptr as *const f32, sample_count) };
-                    slice.to_vec()
+                if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
+                    self.pcm_scratch.clear();
+                    self.pcm_scratch.resize(sample_count, 0.0f32);
                 } else {
-                    let slice = unsafe { core::slice::from_raw_parts(data_ptr as *const i16, sample_count) };
-                    slice.iter().map(|&s| (s as f32) / 32768.0).collect()
-                };
+                    match self.sample_format {
+                        PcmSampleFormat::Float32 => {
+                            let slice = unsafe {
+                                core::slice::from_raw_parts(data_ptr as *const f32, sample_count)
+                            };
+                            self.pcm_scratch.clear();
+                            self.pcm_scratch.extend_from_slice(slice);
+                        }
+                        PcmSampleFormat::Int16 => {
+                            let slice = unsafe {
+                                core::slice::from_raw_parts(data_ptr as *const i16, sample_count)
+                            };
+                            self.pcm_scratch.clear();
+                            self.pcm_scratch
+                                .extend(slice.iter().map(|&s| (s as f32) / 32768.0));
+                        }
+                        PcmSampleFormat::Int24Packed => {
+                            let bytes = unsafe {
+                                core::slice::from_raw_parts(data_ptr, sample_count * 3)
+                            };
+                            decode_pcm_i24_le(bytes, &mut self.pcm_scratch);
+                        }
+                        PcmSampleFormat::Int32 => {
+                            let slice = unsafe {
+                                core::slice::from_raw_parts(data_ptr as *const i32, sample_count)
+                            };
+                            self.pcm_scratch.clear();
+                            self.pcm_scratch
+                                .extend(slice.iter().map(|&s| (s as f32) / 2_147_483_648.0));
+                        }
+                    }
+                }
 
                 let _ = unsafe { cap.ReleaseBuffer(num_frames) };
 
-                let resampled =
-                    resample_interleaved_f32(&pcm_f32, self.src_rate, self.src_channels, OPUS_SAMPLE_RATE);
+                let resampled = self.resampler.process(
+                    &self.pcm_scratch,
+                    self.src_rate,
+                    self.src_channels,
+                    OPUS_SAMPLE_RATE,
+                );
                 if !resampled.is_empty() {
                     let encoded = self.opus.push_pcm_stereo_48khz(&resampled)?;
                     out_packets.extend(encoded);
@@ -452,5 +671,30 @@ mod tests {
         assert_eq!(pkts.len(), 1);
         assert_eq!(pkts[0].pts_48khz, 0);
         assert!(!pkts[0].data.is_empty());
+    }
+
+    #[test]
+    fn continuous_resampler_preserves_phase_across_chunks() {
+        let mut r = ContinuousResampler::new();
+        let a: Vec<f32> = (0..441).map(|i| (i as f32) / 441.0).collect();
+        let b: Vec<f32> = (441..882).map(|i| (i as f32) / 441.0).collect();
+        let out_a = r.process(&a, 44_100, 1, 48_000);
+        let out_b = r.process(&b, 44_100, 1, 48_000);
+        assert!(!out_a.is_empty());
+        assert!(!out_b.is_empty());
+        let last_a = out_a[out_a.len() - 2];
+        let first_b = out_b[0];
+        assert!(first_b >= last_a && (first_b - last_a) < 0.05);
+    }
+
+    #[test]
+    fn decode_pcm_i24_le_handles_pos_and_neg_samples() {
+        let mut out = Vec::new();
+        // 0x000000 = 0.0, 0x400000 = +0.5, 0xC00000 = -0.5
+        decode_pcm_i24_le(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0xC0], &mut out);
+        assert_eq!(out.len(), 3);
+        assert!((out[0] - 0.0).abs() < 1e-5);
+        assert!((out[1] - 0.5).abs() < 1e-5);
+        assert!((out[2] + 0.5).abs() < 1e-5);
     }
 }

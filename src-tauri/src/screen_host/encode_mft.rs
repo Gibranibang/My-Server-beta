@@ -10,9 +10,11 @@
 
 use super::capture_dxgi::CapturedFrame;
 use myserver_stream_proto::telemetry::RouteTier;
+use std::collections::VecDeque;
 use std::time::Instant;
 
 pub const DEFAULT_KEYFRAME_COOLDOWN_MS: u64 = 250;
+const MAX_PENDING_ENCODER_OUTPUTS: usize = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareVendor {
@@ -97,6 +99,7 @@ pub struct BitrateController {
     current_kbps: u32,
     min_kbps: u32,
     max_kbps: u32,
+    user_cap_kbps: Option<u32>,
 }
 
 impl BitrateController {
@@ -107,6 +110,7 @@ impl BitrateController {
             current_kbps: start_kbps,
             min_kbps,
             max_kbps,
+            user_cap_kbps: None,
         }
     }
 
@@ -115,8 +119,24 @@ impl BitrateController {
         let (min_kbps, max_kbps, start_kbps) = tier_bounds(tier);
         self.min_kbps = min_kbps;
         self.max_kbps = max_kbps;
-        self.current_kbps = start_kbps;
+        let eff_max = self.effective_max_kbps();
+        self.current_kbps = start_kbps.clamp(self.min_kbps.min(eff_max), eff_max);
         self.current_kbps
+    }
+
+    pub fn set_max_cap_kbps(&mut self, cap_kbps: u32) -> u32 {
+        let clamped = cap_kbps.clamp(400, 50_000);
+        self.user_cap_kbps = Some(clamped);
+        let eff_max = self.effective_max_kbps();
+        self.current_kbps = self.current_kbps.min(eff_max).max(self.min_kbps.min(eff_max));
+        self.current_kbps
+    }
+
+    fn effective_max_kbps(&self) -> u32 {
+        match self.user_cap_kbps {
+            Some(cap) => self.max_kbps.min(cap).max(400),
+            None => self.max_kbps,
+        }
     }
 
     pub fn current_kbps(&self) -> u32 {
@@ -128,15 +148,17 @@ impl BitrateController {
     }
 
     pub fn on_network_sample(&mut self, packet_loss_pct: f32, net_rtt_ms: f32) -> u32 {
+        let eff_max = self.effective_max_kbps();
+        let eff_min = self.min_kbps.min(eff_max);
         if packet_loss_pct >= 5.0 || net_rtt_ms >= 250.0 {
             let reduced = ((self.current_kbps as f32) * 0.75).round() as u32;
-            self.current_kbps = reduced.clamp(self.min_kbps, self.max_kbps);
+            self.current_kbps = reduced.clamp(eff_min, eff_max);
         } else if packet_loss_pct >= 1.5 || net_rtt_ms >= 140.0 {
             let reduced = ((self.current_kbps as f32) * 0.90).round() as u32;
-            self.current_kbps = reduced.clamp(self.min_kbps, self.max_kbps);
+            self.current_kbps = reduced.clamp(eff_min, eff_max);
         } else if packet_loss_pct < 0.5 && net_rtt_ms < 80.0 {
-            let step = (self.max_kbps / 20).max(150);
-            self.current_kbps = self.current_kbps.saturating_add(step).min(self.max_kbps);
+            let step = (eff_max / 20).max(150);
+            self.current_kbps = self.current_kbps.saturating_add(step).min(eff_max);
         }
         self.current_kbps
     }
@@ -171,40 +193,47 @@ pub fn bgra_to_nv12_bt709(
 
     let (y_plane, uv_plane) = out_nv12.split_at_mut(y_plane_len);
 
-    for row in 0..h {
-        let src_row = row * s;
-        let dst_row = row * w;
-        for col in 0..w {
-            let px = src_row + col * 4;
-            let b = bgra[px] as i32;
-            let g = bgra[px + 1] as i32;
-            let r = bgra[px + 2] as i32;
+    // Single-pass 2x2 quad loop halves memory reads and eliminates repeated stride multiplies.
+    for pair in 0..(h / 2) {
+        let row0 = pair * 2;
+        let row1 = row0 + 1;
+        let s0 = &bgra[row0 * s..row0 * s + w * 4];
+        let s1 = &bgra[row1 * s..row1 * s + w * 4];
+        let y0 = &mut y_plane[row0 * w..row0 * w + w];
+        let y1 = &mut y_plane[row1 * w..row1 * w + w];
+        let uv_row = &mut uv_plane[pair * w..pair * w + w];
+
+        for q in 0..(w / 2) {
+            let cx = q * 2;
+            let px = q * 8;
+
+            let b00 = s0[px] as i32;
+            let g00 = s0[px + 1] as i32;
+            let r00 = s0[px + 2] as i32;
+            let b01 = s0[px + 4] as i32;
+            let g01 = s0[px + 5] as i32;
+            let r01 = s0[px + 6] as i32;
+
+            let b10 = s1[px] as i32;
+            let g10 = s1[px + 1] as i32;
+            let r10 = s1[px + 2] as i32;
+            let b11 = s1[px + 4] as i32;
+            let g11 = s1[px + 5] as i32;
+            let r11 = s1[px + 6] as i32;
+
             // BT.709 limited-range luma: Y = 16 + (47*R + 157*G + 16*B + 128) >> 8
-            let y = 16 + ((47 * r + 157 * g + 16 * b + 128) >> 8);
-            y_plane[dst_row + col] = y.clamp(16, 235) as u8;
-        }
-    }
+            y0[cx] = (16 + ((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8)).clamp(16, 235) as u8;
+            y0[cx + 1] = (16 + ((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8)).clamp(16, 235) as u8;
+            y1[cx] = (16 + ((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8)).clamp(16, 235) as u8;
+            y1[cx + 1] = (16 + ((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8)).clamp(16, 235) as u8;
 
-    let mut uv_idx = 0usize;
-    for row in (0..h).step_by(2) {
-        let src_row0 = row * s;
-        let src_row1 = (row + 1) * s;
-        for col in (0..w).step_by(2) {
-            let p00 = src_row0 + col * 4;
-            let p01 = p00 + 4;
-            let p10 = src_row1 + col * 4;
-            let p11 = p10 + 4;
-
-            let b = (bgra[p00] as i32 + bgra[p01] as i32 + bgra[p10] as i32 + bgra[p11] as i32 + 2) >> 2;
-            let g = (bgra[p00 + 1] as i32 + bgra[p01 + 1] as i32 + bgra[p10 + 1] as i32 + bgra[p11 + 1] as i32 + 2) >> 2;
-            let r = (bgra[p00 + 2] as i32 + bgra[p01 + 2] as i32 + bgra[p10 + 2] as i32 + bgra[p11 + 2] as i32 + 2) >> 2;
+            let b = (b00 + b01 + b10 + b11 + 2) >> 2;
+            let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let r = (r00 + r01 + r10 + r11 + 2) >> 2;
 
             // BT.709 limited-range chroma
-            let u = 128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8);
-            let v = 128 + ((112 * r - 102 * g - 10 * b + 128) >> 8);
-            uv_plane[uv_idx] = u.clamp(16, 240) as u8;
-            uv_plane[uv_idx + 1] = v.clamp(16, 240) as u8;
-            uv_idx += 2;
+            uv_row[cx] = (128 + ((-26 * r - 87 * g + 112 * b + 128) >> 8)).clamp(16, 240) as u8;
+            uv_row[cx + 1] = (128 + ((112 * r - 102 * g - 10 * b + 128) >> 8)).clamp(16, 240) as u8;
         }
     }
 
@@ -247,15 +276,110 @@ pub fn split_annex_b_nals(bitstream: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Returns true if an Annex-B H.264 access unit contains an IDR slice (5), SPS (7), or PPS (8).
+/// Returns true if an Annex-B H.264 access unit contains an actual IDR slice (NAL type 5).
 pub fn is_idr_access_unit(bitstream: &[u8]) -> bool {
-    split_annex_b_nals(bitstream).iter().any(|nal| {
-        if nal.is_empty() {
-            return false;
+    split_annex_b_nals(bitstream)
+        .iter()
+        .any(|nal| !nal.is_empty() && (nal[0] & 0x1F) == 5)
+}
+
+/// Returns true if an Annex-B H.264 access unit contains at least one coded slice NAL (1..=5).
+pub fn has_slice_nal(bitstream: &[u8]) -> bool {
+    split_annex_b_nals(bitstream)
+        .iter()
+        .any(|nal| !nal.is_empty() && matches!(nal[0] & 0x1F, 1..=5))
+}
+
+/// Extracts `profile_idc` from the first SPS NAL (type 7) in an Annex-B H.264 bitstream.
+pub fn extract_sps_profile_idc(bitstream: &[u8]) -> Option<u8> {
+    for nal in split_annex_b_nals(bitstream) {
+        if nal.len() >= 2 && (nal[0] & 0x1F) == 7 {
+            return Some(nal[1]);
         }
-        let nal_type = nal[0] & 0x1F;
-        matches!(nal_type, 5 | 7 | 8)
-    })
+    }
+    None
+}
+
+/// Caches SPS (type 7) and PPS (type 8) independently so partial config units never clobber each other.
+pub fn update_cached_sps_pps(
+    cached_sps: &mut Vec<u8>,
+    cached_pps: &mut Vec<u8>,
+    bitstream: &[u8],
+) {
+    for nal in split_annex_b_nals(bitstream) {
+        if nal.is_empty() {
+            continue;
+        }
+        match nal[0] & 0x1F {
+            7 => {
+                cached_sps.clear();
+                cached_sps.extend_from_slice(&[0, 0, 0, 1]);
+                cached_sps.extend_from_slice(nal);
+            }
+            8 => {
+                cached_pps.clear();
+                cached_pps.extend_from_slice(&[0, 0, 0, 1]);
+                cached_pps.extend_from_slice(nal);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ensures an IDR access unit carries inline SPS+PPS NALs ahead of the slice (required by WebKit/VideoToolbox).
+pub fn ensure_sps_pps_on_idr(
+    data: Vec<u8>,
+    cached_sps: &[u8],
+    cached_pps: &[u8],
+) -> Vec<u8> {
+    if !is_idr_access_unit(&data) {
+        return data;
+    }
+    let mut has_sps = false;
+    let mut has_pps = false;
+    for nal in split_annex_b_nals(&data) {
+        if nal.is_empty() {
+            continue;
+        }
+        match nal[0] & 0x1F {
+            7 => has_sps = true,
+            8 => has_pps = true,
+            _ => {}
+        }
+    }
+    let need_sps = !has_sps && !cached_sps.is_empty();
+    let need_pps = !has_pps && !cached_pps.is_empty();
+    if !need_sps && !need_pps {
+        return data;
+    }
+    let prefix_len =
+        (if need_sps { cached_sps.len() } else { 0 }) + (if need_pps { cached_pps.len() } else { 0 });
+    let mut merged = Vec::with_capacity(prefix_len + data.len());
+    if need_sps {
+        merged.extend_from_slice(cached_sps);
+    }
+    if need_pps {
+        merged.extend_from_slice(cached_pps);
+    }
+    merged.extend_from_slice(&data);
+    merged
+}
+
+/// Computes strictly monotonic 90 kHz PTS aligned to real wall-clock time so RTP/RTCP SR never drifts.
+pub fn compute_monotonic_pts_90khz(
+    stream_start_ms: &mut Option<u64>,
+    last_pts_90khz: &mut Option<u64>,
+    now_ms: u64,
+) -> u64 {
+    let start = *stream_start_ms.get_or_insert(now_ms);
+    let mut pts = now_ms.saturating_sub(start).saturating_mul(90);
+    if let Some(prev) = *last_pts_90khz {
+        if pts <= prev {
+            pts = prev.saturating_add(90); // +1 ms guard keeps timestamps strictly monotonic
+        }
+    }
+    *last_pts_90khz = Some(pts);
+    pts
 }
 
 pub fn classify_encoder_vendor(friendly_name: &str) -> HardwareVendor {
@@ -305,6 +429,8 @@ mod win {
     const MF_STARTUP_NOSOCKET: u32 = 0x1;
     const MFT_FRIENDLY_NAME_ATTRIBUTE: GUID = GUID::from_u128(0x314ffbae_5b41_4c95_9c19_4e7d586face3);
     const MF_E_TRANSFORM_STREAM_CHANGE_CODE: i32 = 0xC00D_6D61u32 as i32;
+    const MF_E_NOTACCEPTING_CODE: i32 = 0xC00D_36B5u32 as i32;
+    const MF_E_NO_EVENTS_AVAILABLE_CODE: i32 = 0xC00D_3E80u32 as i32;
     const ME_TRANSFORM_NEED_INPUT: u32 = 601;
     const ME_TRANSFORM_HAVE_OUTPUT: u32 = 602;
     use windows::Win32::System::Com::{
@@ -347,37 +473,55 @@ mod win {
         vendor: HardwareVendor,
         gpu_name: String,
         nv12_buf: Vec<u8>,
-        cached_sps_pps: Vec<u8>,
+        cached_sps: Vec<u8>,
+        cached_pps: Vec<u8>,
+        pending_need_input: u32,
+        pending_pts_queue: VecDeque<u64>,
+        pending_outputs: VecDeque<(Vec<u8>, u64)>,
+        pending_idr: bool,
         keyframe_gate: KeyframeGate,
-        frame_index: u64,
+        stream_start_ms: Option<u64>,
+        last_pts_90khz: Option<u64>,
         mf_started: bool,
     }
 
-    fn extract_sps_pps_prefix(bitstream: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for nal in split_annex_b_nals(bitstream) {
-            if nal.is_empty() {
-                continue;
-            }
-            let nt = nal[0] & 0x1F;
-            if nt == 7 || nt == 8 {
-                out.extend_from_slice(&[0, 0, 0, 1]);
-                out.extend_from_slice(nal);
+    fn apply_low_latency_codec_api(codec_api: &Option<ICodecAPI>, bitrate_kbps: u32) {
+        if let Some(api) = codec_api {
+            let low_lat = VARIANT::from(true);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat) };
+            let zero_b = VARIANT::from(0u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &zero_b) };
+            let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &cbr) };
+            let bitrate = VARIANT::from(bitrate_kbps.saturating_mul(1000));
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &bitrate) };
+        }
+    }
+
+    fn build_h264_output_type(
+        w: u32,
+        h: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        profile: Option<u32>,
+    ) -> Result<IMFMediaType, String> {
+        let out_mt: IMFMediaType = unsafe { MFCreateMediaType() }
+            .map_err(|e| format!("MFCreateMediaType out failed: {e}"))?;
+        unsafe {
+            out_mt
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .and_then(|_| out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264))
+                .and_then(|_| out_mt.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_kbps.saturating_mul(1000)))
+                .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h)))
+                .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
+                .and_then(|_| out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)))
+                .and_then(|_| out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))
+                .map_err(|e| format!("Set out_mt core attrs failed: {e}"))?;
+            if let Some(p) = profile {
+                let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, p);
             }
         }
-        out
-    }
-
-    fn has_sps_pps(bitstream: &[u8]) -> bool {
-        split_annex_b_nals(bitstream).iter().any(|nal| {
-            !nal.is_empty() && matches!(nal[0] & 0x1F, 7 | 8)
-        })
-    }
-
-    fn has_idr_slice(bitstream: &[u8]) -> bool {
-        split_annex_b_nals(bitstream).iter().any(|nal| {
-            !nal.is_empty() && (nal[0] & 0x1F) == 5
-        })
+        Ok(out_mt)
     }
 
     fn configure_candidate_mft(
@@ -414,34 +558,18 @@ mod win {
         let h = config.height.max(16) & !1;
         let fps = config.fps.clamp(15, 240);
 
-        if let Some(api) = &codec_api {
-            let low_lat = VARIANT::from(true);
-            let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat) };
-            let zero_b = VARIANT::from(0u32);
-            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &zero_b) };
-            let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
-            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &cbr) };
-            let bitrate = VARIANT::from(config.bitrate_kbps.saturating_mul(1000));
-            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &bitrate) };
-        }
+        // Apply low-latency hints best-effort BEFORE media types (older QSV/AMF).
+        apply_low_latency_codec_api(&codec_api, config.bitrate_kbps);
 
-        // Output media type: H.264 (strict core attrs, optional profile fallback)
-        let out_mt: IMFMediaType = unsafe { MFCreateMediaType() }
-            .map_err(|e| format!("MFCreateMediaType out failed: {e}"))?;
-        unsafe {
-            out_mt
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .and_then(|_| out_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264))
-                .and_then(|_| out_mt.SetUINT32(&MF_MT_AVG_BITRATE, config.bitrate_kbps.saturating_mul(1000)))
-                .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h)))
-                .and_then(|_| out_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
-                .and_then(|_| out_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)))
-                .and_then(|_| out_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))
-                .map_err(|e| format!("Set out_mt core attrs failed: {e}"))?;
-            let _ = out_mt.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
-            transform
-                .SetOutputType(0, &out_mt, 0)
-                .map_err(|e| format!("SetOutputType H.264 failed for {gpu_name}: {e}"))?;
+        // Output media type: prefer Baseline (widest WebKit/iPad + Android HW compatibility),
+        // then fall back to driver default profile if SetOutputType rejects Baseline.
+        let out_base = build_h264_output_type(w, h, fps, config.bitrate_kbps, Some(eAVEncH264VProfile_Base.0 as u32))?;
+        let base_res = unsafe { transform.SetOutputType(0, &out_base, 0) };
+        if let Err(first_err) = base_res {
+            let out_default = build_h264_output_type(w, h, fps, config.bitrate_kbps, None)?;
+            unsafe { transform.SetOutputType(0, &out_default, 0) }.map_err(|e| {
+                format!("SetOutputType H.264 failed for {gpu_name} (base: {first_err}, default: {e})")
+            })?;
         }
 
         // Input media type: NV12 (optional color metadata never breaks init)
@@ -464,6 +592,9 @@ mod win {
                 .SetInputType(0, &in_mt, 0)
                 .map_err(|e| format!("SetInputType NV12 failed for {gpu_name}: {e}"))?;
         }
+
+        // Re-apply low-latency hints AFTER media type negotiation (NVENC / MS MFT respect post-type values).
+        apply_low_latency_codec_api(&codec_api, config.bitrate_kbps);
 
         unsafe {
             let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -539,8 +670,14 @@ mod win {
                             vendor,
                             gpu_name,
                             nv12_buf: Vec::new(),
-                            cached_sps_pps: Vec::new(),
-                            frame_index: 0,
+                            cached_sps: Vec::new(),
+                            cached_pps: Vec::new(),
+                            pending_need_input: 0,
+                            pending_pts_queue: VecDeque::with_capacity(16),
+                            pending_outputs: VecDeque::with_capacity(MAX_PENDING_ENCODER_OUTPUTS),
+                            pending_idr: true,
+                            stream_start_ms: None,
+                            last_pts_90khz: None,
                             mf_started: true,
                         });
                     }
@@ -584,11 +721,93 @@ mod win {
             if !self.keyframe_gate.allow_idr(now_ms) {
                 return false;
             }
+            self.pending_idr = true;
             if let Some(api) = &self.codec_api {
                 let force = VARIANT::from(1u32);
                 return unsafe { api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &force) }.is_ok();
             }
             false
+        }
+
+        pub fn has_pending_idr(&self) -> bool {
+            self.pending_idr
+        }
+
+        fn push_pending_output(&mut self, bytes: Vec<u8>, pts_90khz: u64) {
+            if bytes.is_empty() {
+                return;
+            }
+            while self.pending_outputs.len() >= MAX_PENDING_ENCODER_OUTPUTS {
+                if let Some(pos) = self.pending_outputs.iter().position(|(b, _)| !is_idr_access_unit(b)) {
+                    self.pending_outputs.remove(pos);
+                } else {
+                    self.pending_outputs.pop_front();
+                }
+            }
+            self.pending_outputs.push_back((bytes, pts_90khz));
+        }
+
+        fn drain_async_events(&mut self, fallback_now_ms: u64) {
+            if !self.is_async {
+                return;
+            }
+            let Some(eg) = self.event_gen.clone() else {
+                return;
+            };
+            for _ in 0..64 {
+                let ev = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if err.code().0 == MF_E_NO_EVENTS_AVAILABLE_CODE {
+                            break;
+                        }
+                        break;
+                    }
+                };
+                let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
+                if ev_type == ME_TRANSFORM_NEED_INPUT {
+                    // Never drop async input-credit tokens or the HW encoder can starve permanently.
+                    self.pending_need_input = self.pending_need_input.saturating_add(1);
+                } else if ev_type == ME_TRANSFORM_HAVE_OUTPUT {
+                    if let Some(bytes) = self.drain_one_output() {
+                        let pts = self.pending_pts_queue.pop_front().unwrap_or_else(|| {
+                            compute_monotonic_pts_90khz(
+                                &mut self.stream_start_ms,
+                                &mut self.last_pts_90khz,
+                                fallback_now_ms,
+                            )
+                        });
+                        self.push_pending_output(bytes, pts);
+                    }
+                }
+            }
+        }
+
+        fn finalize_access_unit(&mut self, raw: Vec<u8>, pts_90khz: u64, encode_ms: f32) -> Option<EncodedAccessUnit> {
+            update_cached_sps_pps(&mut self.cached_sps, &mut self.cached_pps, &raw);
+            if !has_slice_nal(&raw) {
+                return None;
+            }
+            let data = ensure_sps_pps_on_idr(raw, &self.cached_sps, &self.cached_pps);
+            let is_keyframe = is_idr_access_unit(&data);
+            Some(EncodedAccessUnit {
+                data,
+                is_keyframe,
+                pts_90khz,
+                encode_ms,
+            })
+        }
+
+        pub fn drain_outputs(&mut self, now_ms: u64) -> Vec<EncodedAccessUnit> {
+            let started = Instant::now();
+            self.drain_async_events(now_ms);
+            let mut out = Vec::with_capacity(self.pending_outputs.len());
+            while let Some((raw, pts)) = self.pending_outputs.pop_front() {
+                if let Some(au) = self.finalize_access_unit(raw, pts, started.elapsed().as_secs_f32() * 1000.0) {
+                    out.push(au);
+                }
+            }
+            out
         }
 
         fn drain_one_output(&mut self) -> Option<Vec<u8>> {
@@ -598,7 +817,7 @@ mod win {
                     return None;
                 }
                 let s = unsafe { MFCreateSample() }.ok()?;
-                let cap = sz.max(128 * 1024);
+                let cap = sz.max(256 * 1024);
                 let b = unsafe { MFCreateMemoryBuffer(cap) }.ok()?;
                 unsafe {
                     let _ = s.AddBuffer(&b);
@@ -606,7 +825,7 @@ mod win {
                 Some(s)
             };
 
-            for retry in 0..2 {
+            for retry in 0..3 {
                 let out_sample = make_out_sample(stream_info.cbSize, stream_info.dwFlags);
                 let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
                     dwStreamID: 0,
@@ -642,7 +861,7 @@ mod win {
                             None
                         }
                     }
-                    Err(e) if e.code().0 == MF_E_TRANSFORM_STREAM_CHANGE_CODE && retry == 0 => {
+                    Err(e) if e.code().0 == MF_E_TRANSFORM_STREAM_CHANGE_CODE && retry < 2 => {
                         stream_changed = true;
                         None
                     }
@@ -665,11 +884,11 @@ mod win {
             None
         }
 
-        pub fn encode_bgra(
+        pub fn encode_bgra_multi(
             &mut self,
             frame: &CapturedFrame,
-            _now_ms: u64,
-        ) -> Result<Option<EncodedAccessUnit>, String> {
+            now_ms: u64,
+        ) -> Result<Vec<EncodedAccessUnit>, String> {
             let started = Instant::now();
             let fw = frame.width.max(16) & !1;
             let fh = frame.height.max(16) & !1;
@@ -677,99 +896,115 @@ mod win {
                 let mut new_cfg = self.config.clone();
                 new_cfg.width = fw;
                 new_cfg.height = fh;
-                if let Ok(rebuilt) = Self::new(new_cfg) {
-                    *self = rebuilt;
-                }
+                let rebuilt = Self::new(new_cfg)
+                    .map_err(|e| format!("MFT encoder rebuild for {fw}x{fh} failed: {e}"))?;
+                *self = rebuilt;
             }
 
-            bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, frame.stride, &mut self.nv12_buf);
-
-            let sample: IMFSample = unsafe { MFCreateSample() }
-                .map_err(|e| format!("MFCreateSample failed: {e}"))?;
-            let mem_buf = unsafe { MFCreateMemoryBuffer(self.nv12_buf.len() as u32) }
-                .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
-
-            unsafe {
-                let mut ptr: *mut u8 = core::ptr::null_mut();
-                mem_buf.Lock(&mut ptr, None, None)
-                    .map_err(|e| format!("IMFMediaBuffer::Lock failed: {e}"))?;
-                core::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), ptr, self.nv12_buf.len());
-                mem_buf.Unlock().map_err(|e| format!("IMFMediaBuffer::Unlock failed: {e}"))?;
-                mem_buf.SetCurrentLength(self.nv12_buf.len() as u32)
-                    .map_err(|e| format!("SetCurrentLength failed: {e}"))?;
-                sample.AddBuffer(&mem_buf)
-                    .map_err(|e| format!("AddBuffer failed: {e}"))?;
-            }
-
+            let pts_90khz = compute_monotonic_pts_90khz(
+                &mut self.stream_start_ms,
+                &mut self.last_pts_90khz,
+                now_ms,
+            );
+            let pts_100ns = (pts_90khz.saturating_mul(10_000_000)) / 90_000;
             let dur_100ns = (10_000_000u64) / (self.config.fps.max(1) as u64);
-            let pts_100ns = self.frame_index.saturating_mul(dur_100ns);
-            let pts_90khz = (pts_100ns.saturating_mul(90_000)) / 10_000_000;
-            self.frame_index = self.frame_index.saturating_add(1);
 
-            unsafe {
-                let _ = sample.SetSampleTime(pts_100ns as i64);
-                let _ = sample.SetSampleDuration(dur_100ns as i64);
-            }
-
-            let mut produced: Option<Vec<u8>> = None;
+            // Always drain pending async events first so input-credit tokens and finished frames stay current.
             if self.is_async {
-                if let Some(eg) = self.event_gen.clone() {
-                    let mut input_fed = false;
-                    for _ in 0..8 {
-                        let ev = match unsafe { eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
-                            Ok(e) => e,
-                            Err(_) => break,
-                        };
-                        let ev_type = unsafe { ev.GetType() }.unwrap_or(0);
-                        if ev_type == ME_TRANSFORM_NEED_INPUT && !input_fed {
-                            if unsafe { self.transform.ProcessInput(0, &sample, 0) }.is_ok() {
-                                input_fed = true;
-                            }
-                        } else if ev_type == ME_TRANSFORM_HAVE_OUTPUT {
-                            if let Some(bytes) = self.drain_one_output() {
-                                if !bytes.is_empty() {
-                                    produced = Some(bytes);
-                                }
-                            }
-                        }
-                    }
-                    if !input_fed {
-                        let _ = unsafe { self.transform.ProcessInput(0, &sample, 0) };
-                    }
-                    if produced.is_none() {
-                        if let Some(bytes) = self.drain_one_output() {
-                            if !bytes.is_empty() {
-                                produced = Some(bytes);
-                            }
-                        }
-                    }
-                }
-            } else {
-                if let Err(e) = unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-                    return Err(format!("MFT ProcessInput failed: {e}"));
-                }
-                produced = self.drain_one_output();
+                self.drain_async_events(now_ms);
             }
 
-            match produced {
-                Some(mut data) if !data.is_empty() => {
-                    if has_sps_pps(&data) {
-                        self.cached_sps_pps = extract_sps_pps_prefix(&data);
-                    } else if has_idr_slice(&data) && !self.cached_sps_pps.is_empty() {
-                        let mut merged = Vec::with_capacity(self.cached_sps_pps.len() + data.len());
-                        merged.extend_from_slice(&self.cached_sps_pps);
-                        merged.extend_from_slice(&data);
-                        data = merged;
-                    }
-                    Ok(Some(EncodedAccessUnit {
-                        is_keyframe: is_idr_access_unit(&data),
-                        data,
-                        pts_90khz,
-                        encode_ms: started.elapsed().as_secs_f32() * 1000.0,
-                    }))
+            let can_feed = !self.is_async || self.pending_need_input > 0;
+            if can_feed {
+                bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, frame.stride, &mut self.nv12_buf);
+
+                let sample: IMFSample = unsafe { MFCreateSample() }
+                    .map_err(|e| format!("MFCreateSample failed: {e}"))?;
+                let mem_buf = unsafe { MFCreateMemoryBuffer(self.nv12_buf.len() as u32) }
+                    .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
+
+                unsafe {
+                    let mut ptr: *mut u8 = core::ptr::null_mut();
+                    mem_buf.Lock(&mut ptr, None, None)
+                        .map_err(|e| format!("IMFMediaBuffer::Lock failed: {e}"))?;
+                    core::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), ptr, self.nv12_buf.len());
+                    mem_buf.Unlock().map_err(|e| format!("IMFMediaBuffer::Unlock failed: {e}"))?;
+                    mem_buf.SetCurrentLength(self.nv12_buf.len() as u32)
+                        .map_err(|e| format!("SetCurrentLength failed: {e}"))?;
+                    sample.AddBuffer(&mem_buf)
+                        .map_err(|e| format!("AddBuffer failed: {e}"))?;
+                    let _ = sample.SetSampleTime(pts_100ns as i64);
+                    let _ = sample.SetSampleDuration(dur_100ns as i64);
                 }
-                _ => Ok(None),
+
+                if self.pending_idr {
+                    if let Some(api) = &self.codec_api {
+                        let force = VARIANT::from(1u32);
+                        let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &force) };
+                    }
+                }
+
+                if self.is_async {
+                    match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+                        Ok(()) => {
+                            self.pending_need_input = self.pending_need_input.saturating_sub(1);
+                            self.pending_idr = false;
+                            if self.pending_pts_queue.len() >= MAX_PENDING_ENCODER_OUTPUTS {
+                                self.pending_pts_queue.pop_front();
+                            }
+                            self.pending_pts_queue.push_back(pts_90khz);
+                        }
+                        Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {
+                            self.pending_need_input = 0;
+                        }
+                        Err(e) => {
+                            return Err(format!("Async MFT ProcessInput failed: {e}"));
+                        }
+                    }
+                    self.drain_async_events(now_ms);
+                } else {
+                    match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+                        Ok(()) => {
+                            self.pending_idr = false;
+                        }
+                        Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {}
+                        Err(e) => {
+                            return Err(format!("MFT ProcessInput failed: {e}"));
+                        }
+                    }
+                    for _ in 0..4 {
+                        if let Some(bytes) = self.drain_one_output() {
+                            self.push_pending_output(bytes, pts_90khz);
+                        } else {
+                            break;
+                        }
+                    }
+                }
             }
+
+            let encode_ms = started.elapsed().as_secs_f32() * 1000.0;
+            let mut out = Vec::with_capacity(self.pending_outputs.len());
+            while let Some((raw, au_pts)) = self.pending_outputs.pop_front() {
+                if let Some(au) = self.finalize_access_unit(raw, au_pts, encode_ms) {
+                    out.push(au);
+                }
+            }
+            Ok(out)
+        }
+
+        pub fn encode_bgra(
+            &mut self,
+            frame: &CapturedFrame,
+            now_ms: u64,
+        ) -> Result<Option<EncodedAccessUnit>, String> {
+            let mut aus = self.encode_bgra_multi(frame, now_ms)?;
+            if aus.len() > 1 {
+                // Prefer preserving any IDR frame if caller only consumes one AU.
+                if let Some(idx) = aus.iter().position(|a| a.is_keyframe) {
+                    return Ok(Some(aus.swap_remove(idx)));
+                }
+            }
+            Ok(aus.pop())
         }
     }
 
@@ -794,7 +1029,8 @@ mod win {
         config: EncoderConfig,
         keyframe_gate: KeyframeGate,
         force_next_idr: bool,
-        frame_index: u64,
+        stream_start_ms: Option<u64>,
+        last_pts_90khz: Option<u64>,
         nv12_buf: Vec<u8>,
     }
 
@@ -804,7 +1040,8 @@ mod win {
                 keyframe_gate: KeyframeGate::new(config.keyframe_cooldown_ms),
                 config,
                 force_next_idr: true,
-                frame_index: 0,
+                stream_start_ms: None,
+                last_pts_90khz: None,
                 nv12_buf: Vec::new(),
             })
         }
@@ -830,10 +1067,26 @@ mod win {
             }
         }
 
+        pub fn has_pending_idr(&self) -> bool {
+            self.force_next_idr
+        }
+
+        pub fn drain_outputs(&mut self, _now_ms: u64) -> Vec<EncodedAccessUnit> {
+            Vec::new()
+        }
+
+        pub fn encode_bgra_multi(
+            &mut self,
+            frame: &CapturedFrame,
+            now_ms: u64,
+        ) -> Result<Vec<EncodedAccessUnit>, String> {
+            Ok(self.encode_bgra(frame, now_ms)?.into_iter().collect())
+        }
+
         pub fn encode_bgra(
             &mut self,
             frame: &CapturedFrame,
-            _now_ms: u64,
+            now_ms: u64,
         ) -> Result<Option<EncodedAccessUnit>, String> {
             let started = Instant::now();
             bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, frame.stride, &mut self.nv12_buf);
@@ -841,10 +1094,11 @@ mod win {
             self.force_next_idr = false;
             let nal_type = if is_idr { 0x65 } else { 0x41 };
             let data = vec![0x00, 0x00, 0x00, 0x01, nal_type, 0x88];
-            let pts_90khz = self
-                .frame_index
-                .saturating_mul((90_000u64) / (self.config.fps.max(1) as u64));
-            self.frame_index = self.frame_index.saturating_add(1);
+            let pts_90khz = compute_monotonic_pts_90khz(
+                &mut self.stream_start_ms,
+                &mut self.last_pts_90khz,
+                now_ms,
+            );
             Ok(Some(EncodedAccessUnit {
                 data,
                 is_keyframe: is_idr,
@@ -877,9 +1131,41 @@ mod tests {
         let nals = split_annex_b_nals(&idr);
         assert_eq!(nals.len(), 3);
         assert!(is_idr_access_unit(&idr));
+        assert!(has_slice_nal(&idr));
+        assert_eq!(extract_sps_profile_idc(&idr), Some(0x42));
+
+        let sps_pps_only = [0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE];
+        assert!(!is_idr_access_unit(&sps_pps_only));
+        assert!(!has_slice_nal(&sps_pps_only));
 
         let p_frame = [0, 0, 0, 1, 0x41, 0x9A];
         assert!(!is_idr_access_unit(&p_frame));
+        assert!(has_slice_nal(&p_frame));
+    }
+
+    #[test]
+    fn sps_pps_cache_preserves_independent_nal_units_and_prepends_on_idr() {
+        let mut sps = Vec::new();
+        let mut pps = Vec::new();
+        update_cached_sps_pps(&mut sps, &mut pps, &[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F]);
+        update_cached_sps_pps(&mut sps, &mut pps, &[0, 0, 0, 1, 0x68, 0xCE]);
+        assert!(!sps.is_empty());
+        assert!(!pps.is_empty());
+
+        let bare_idr = vec![0, 0, 0, 1, 0x65, 0x88];
+        let merged = ensure_sps_pps_on_idr(bare_idr, &sps, &pps);
+        assert_eq!(split_annex_b_nals(&merged).len(), 3);
+        assert!(is_idr_access_unit(&merged));
+    }
+
+    #[test]
+    fn monotonic_pts_90khz_tracks_wallclock_and_prevents_backward_steps() {
+        let mut start = None;
+        let mut last = None;
+        assert_eq!(compute_monotonic_pts_90khz(&mut start, &mut last, 1000), 0);
+        assert_eq!(compute_monotonic_pts_90khz(&mut start, &mut last, 1016), 1440);
+        assert_eq!(compute_monotonic_pts_90khz(&mut start, &mut last, 1016), 1530);
+        assert_eq!(compute_monotonic_pts_90khz(&mut start, &mut last, 3000), 180_000);
     }
 
     #[test]
@@ -896,6 +1182,9 @@ mod tests {
         let mut bc = BitrateController::for_tier(RouteTier::Lan);
         assert_eq!(bc.current_kbps(), 18_000);
         assert!(bc.on_network_sample(6.0, 20.0) < 18_000);
+        bc.set_max_cap_kbps(6_000);
+        assert_eq!(bc.current_kbps(), 6_000);
+        assert_eq!(bc.on_network_sample(6.0, 20.0), 4_500);
         assert_eq!(bc.set_tier(RouteTier::Relay), 2_000);
         assert!(bc.on_network_sample(8.0, 300.0) <= 2_000);
     }

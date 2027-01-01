@@ -8,8 +8,14 @@
 //! - `RouteTier::Relay`: optional TURN relay fallback
 
 use super::audio_wasapi::{AudioConfig, WasapiLoopbackCapture};
-use super::capture_dxgi::{CaptureConfig, CaptureEvent, CapturedFrame, DesktopCapturer};
-use super::encode_mft::{BitrateController, EncoderConfig, MftH264Encoder};
+use super::capture_dxgi::{
+    enumerate_monitors, pick_monitor, CaptureConfig, CaptureEvent, CapturedFrame, DesktopCapturer,
+    VirtualDesktopBounds,
+};
+use super::encode_mft::{
+    extract_sps_profile_idc, has_slice_nal, BitrateController, EncodedAccessUnit, EncoderConfig,
+    HardwareVendor, MftH264Encoder,
+};
 use super::input_win32::{InputInjectorConfig, Win32InputInjector};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -23,10 +29,10 @@ use myserver_stream_proto::signaling::{
 use myserver_stream_proto::telemetry::{RouteTier, StreamStatsSnapshot};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use str0m::change::SdpOffer;
 use str0m::channel::ChannelId;
@@ -607,6 +613,622 @@ fn build_signaling_ws_url(cfg: &WebRtcSessionConfig) -> Result<String, String> {
     Ok(url.to_string())
 }
 
+fn pick_h264_pt_for_writer(rtc: &mut Rtc, mid: Mid, preferred_profile_idc: Option<u8>) -> Option<Pt> {
+    let writer = rtc.writer(mid)?;
+    let mut best_pm1_exact: Option<Pt> = None;
+    let mut best_pm1_cb: Option<Pt> = None;
+    let mut best_pm1_any: Option<Pt> = None;
+    let mut best_any: Option<Pt> = None;
+    for p in writer.payload_params() {
+        let spec = p.spec();
+        if spec.codec != str0m::format::Codec::H264 {
+            continue;
+        }
+        if best_any.is_none() {
+            best_any = Some(p.pt());
+        }
+        if spec.format.packetization_mode == Some(1) {
+            if best_pm1_any.is_none() {
+                best_pm1_any = Some(p.pt());
+            }
+            if let Some(plid) = spec.format.profile_level_id {
+                let prof = ((plid >> 16) & 0xFF) as u8;
+                if let Some(want) = preferred_profile_idc {
+                    if prof == want && best_pm1_exact.is_none() {
+                        best_pm1_exact = Some(p.pt());
+                    }
+                }
+                if plid == 0x42e01f && best_pm1_cb.is_none() {
+                    best_pm1_cb = Some(p.pt());
+                }
+            }
+        }
+    }
+    best_pm1_exact
+        .or(best_pm1_cb)
+        .or(best_pm1_any)
+        .or(best_any)
+}
+
+const MAX_ENCODED_QUEUE_LEN: usize = 12;
+const MAX_RECYCLE_BGRA_BUFS: usize = 3;
+
+#[cfg(target_os = "windows")]
+fn ensure_mta_com() {
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_mta_com() {}
+
+/// Parses an ICE candidate SDP line and returns its endpoint IP if it is a TURN `relay` candidate.
+pub fn extract_relay_candidate_ip(raw_candidate: &str) -> Option<IpAddr> {
+    let trimmed = raw_candidate.trim();
+    let body = trimmed
+        .strip_prefix("a=candidate:")
+        .or_else(|| trimmed.strip_prefix("candidate:"))
+        .unwrap_or(trimmed);
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    // RFC 8445: foundation component transport priority address port typ <type>
+    if tokens.len() < 8 {
+        return None;
+    }
+    if !tokens[6].eq_ignore_ascii_case("typ") || !tokens[7].eq_ignore_ascii_case("relay") {
+        return None;
+    }
+    tokens[4].parse::<IpAddr>().ok()
+}
+
+pub fn collect_relay_ips_from_sdp(sdp: &str, out: &mut HashSet<IpAddr>) {
+    for line in sdp.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("a=candidate:") {
+            if let Some(ip) = extract_relay_candidate_ip(trimmed) {
+                out.insert(ip);
+            }
+        }
+    }
+}
+
+struct EncodedPipelineItem {
+    au: EncodedAccessUnit,
+    capture_ms: f32,
+}
+
+enum PipelineWorkerEvent {
+    Monitors {
+        monitors: Vec<MonitorInfo>,
+        active_monitor: MonitorInfo,
+        virtual_bounds: VirtualDesktopBounds,
+    },
+    SecureDesktopWarning {
+        active: bool,
+        reason: String,
+    },
+    EncoderInfo {
+        vendor: HardwareVendor,
+        gpu_name: String,
+    },
+    ResetKeyframeState,
+    Error(String),
+}
+
+struct MailboxState {
+    latest_frame: Option<CapturedFrame>,
+    recycle_bufs: Vec<Vec<u8>>,
+    active: bool,
+    stopped: bool,
+    pending_idr: bool,
+    request_gdi_snapshot: bool,
+    pending_bitrate_kbps: Option<u32>,
+    pending_monitor_id: Option<String>,
+    pending_encoder_reconfigure: Option<(u32, u32)>,
+}
+
+struct MediaPipeline {
+    mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
+    encoded_queue: Arc<Mutex<VecDeque<EncodedPipelineItem>>>,
+    notify: Arc<tokio::sync::Notify>,
+    event_rx: mpsc::UnboundedReceiver<PipelineWorkerEvent>,
+    capture_thread: Option<std::thread::JoinHandle<()>>,
+    encode_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MediaPipeline {
+    fn start(
+        cfg: &WebRtcSessionConfig,
+        initial_monitor: MonitorInfo,
+        init_bitrate_kbps: u32,
+    ) -> Self {
+        let mailbox = Arc::new((
+            Mutex::new(MailboxState {
+                latest_frame: None,
+                recycle_bufs: Vec::with_capacity(MAX_RECYCLE_BGRA_BUFS),
+                active: false,
+                stopped: false,
+                pending_idr: true,
+                request_gdi_snapshot: false,
+                pending_bitrate_kbps: None,
+                pending_monitor_id: None,
+                pending_encoder_reconfigure: None,
+            }),
+            Condvar::new(),
+        ));
+        let encoded_queue = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ENCODED_QUEUE_LEN)));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let target_fps = cfg.target_fps.clamp(15, 120);
+        let cap_monitor_id = cfg.monitor_id.clone();
+        let cap_mailbox = Arc::clone(&mailbox);
+        let cap_events = event_tx.clone();
+        let capture_thread = std::thread::Builder::new()
+            .name("myserver-ss-cap".to_string())
+            .spawn(move || {
+                run_capture_worker(cap_monitor_id, target_fps, cap_mailbox, cap_events);
+            })
+            .ok();
+
+        let enc_mailbox = Arc::clone(&mailbox);
+        let enc_queue = Arc::clone(&encoded_queue);
+        let enc_notify = Arc::clone(&notify);
+        let enc_events = event_tx;
+        let encode_thread = std::thread::Builder::new()
+            .name("myserver-ss-enc".to_string())
+            .spawn(move || {
+                run_encode_worker(
+                    initial_monitor.width,
+                    initial_monitor.height,
+                    target_fps,
+                    init_bitrate_kbps,
+                    enc_mailbox,
+                    enc_queue,
+                    enc_notify,
+                    enc_events,
+                );
+            })
+            .ok();
+
+        Self {
+            mailbox,
+            encoded_queue,
+            notify,
+            event_rx,
+            capture_thread,
+            encode_thread,
+        }
+    }
+
+    fn set_active(&self, active: bool) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut st) = lock.lock() {
+            st.active = active;
+            cvar.notify_all();
+        }
+    }
+
+    fn request_idr(&self) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut st) = lock.lock() {
+            st.pending_idr = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn set_bitrate_kbps(&self, kbps: u32) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut st) = lock.lock() {
+            st.pending_bitrate_kbps = Some(kbps);
+            cvar.notify_all();
+        }
+    }
+
+    fn select_monitor(&self, monitor_id: &str) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut st) = lock.lock() {
+            st.pending_monitor_id = Some(monitor_id.to_string());
+            st.pending_idr = true;
+            cvar.notify_all();
+        }
+    }
+
+    fn drain_encoded(&self) -> Vec<EncodedPipelineItem> {
+        let Ok(mut q) = self.encoded_queue.lock() else {
+            return Vec::new();
+        };
+        q.drain(..).collect()
+    }
+
+    fn stop(&mut self) {
+        let (lock, cvar) = &*self.mailbox;
+        if let Ok(mut st) = lock.lock() {
+            st.stopped = true;
+            st.active = false;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.capture_thread.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.encode_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for MediaPipeline {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn push_encoded_item(
+    queue: &Arc<Mutex<VecDeque<EncodedPipelineItem>>>,
+    notify: &Arc<tokio::sync::Notify>,
+    item: EncodedPipelineItem,
+) {
+    if let Ok(mut q) = queue.lock() {
+        while q.len() >= MAX_ENCODED_QUEUE_LEN {
+            if let Some(pos) = q.iter().position(|it| !it.au.is_keyframe) {
+                q.remove(pos);
+            } else {
+                q.pop_front();
+            }
+        }
+        q.push_back(item);
+    }
+    notify.notify_one();
+}
+
+fn return_bgra_buf(state: &mut MailboxState, mut buf: Vec<u8>) {
+    if buf.capacity() == 0 || state.recycle_bufs.len() >= MAX_RECYCLE_BGRA_BUFS {
+        return;
+    }
+    buf.clear();
+    state.recycle_bufs.push(buf);
+}
+
+fn run_capture_worker(
+    monitor_id: Option<String>,
+    target_fps: u32,
+    mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
+    event_tx: mpsc::UnboundedSender<PipelineWorkerEvent>,
+) {
+    ensure_mta_com();
+    let mut capturer = match DesktopCapturer::new(CaptureConfig {
+        monitor_id,
+        target_fps,
+        idle_keepalive_ms: 500,
+    }) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = event_tx.send(PipelineWorkerEvent::Error(format!(
+                "DesktopCapturer init failed: {e}"
+            )));
+            return;
+        }
+    };
+
+    let init_mon = capturer.active_monitor().clone();
+    let mut last_active_size = (init_mon.width, init_mon.height);
+    let _ = event_tx.send(PipelineWorkerEvent::Monitors {
+        monitors: capturer.monitors().to_vec(),
+        active_monitor: init_mon,
+        virtual_bounds: capturer.virtual_bounds(),
+    });
+
+    let frame_pace = Duration::from_millis((1000 / target_fps.max(15)) as u64);
+    let mut last_tick = Instant::now();
+
+    loop {
+        let (stopped, active, req_mon, req_gdi, recycle_buf) = {
+            let (lock, cvar) = &*mailbox;
+            let Ok(mut st) = lock.lock() else { break };
+            if !st.active && !st.stopped && st.pending_monitor_id.is_none() {
+                if let Ok((guard, _)) = cvar.wait_timeout(st, Duration::from_millis(50)) {
+                    st = guard;
+                } else {
+                    break;
+                }
+            }
+            let buf = if st.active { st.recycle_bufs.pop() } else { None };
+            let gdi = st.request_gdi_snapshot;
+            st.request_gdi_snapshot = false;
+            (st.stopped, st.active, st.pending_monitor_id.take(), gdi, buf)
+        };
+
+        if stopped {
+            break;
+        }
+
+        if let Some(mon_id) = req_mon {
+            match capturer.select_monitor(&mon_id) {
+                Ok(picked) => {
+                    let _ = event_tx.send(PipelineWorkerEvent::Monitors {
+                        monitors: capturer.monitors().to_vec(),
+                        active_monitor: picked.clone(),
+                        virtual_bounds: capturer.virtual_bounds(),
+                    });
+                    last_active_size = (picked.width, picked.height);
+                    let (lock, cvar) = &*mailbox;
+                    if let Ok(mut st) = lock.lock() {
+                        st.pending_encoder_reconfigure = Some((picked.width, picked.height));
+                        st.latest_frame = None;
+                        st.pending_idr = true;
+                        cvar.notify_all();
+                    }
+                }
+                Err(e) => {
+                    let _ = event_tx.send(PipelineWorkerEvent::Error(format!(
+                        "select_monitor failed: {e}"
+                    )));
+                }
+            }
+            continue;
+        }
+
+        if !active {
+            continue;
+        }
+
+        let now_ms = now_unix_ms();
+        if req_gdi {
+            if let Ok(frame) = capturer.capture_one_gdi_fallback(now_ms) {
+                let (lock, cvar) = &*mailbox;
+                if let Ok(mut st) = lock.lock() {
+                    if let Some(old) = st.latest_frame.take() {
+                        return_bgra_buf(&mut st, old.bgra);
+                    }
+                    st.latest_frame = Some(frame);
+                    cvar.notify_one();
+                }
+            }
+            continue;
+        }
+
+        let wait_ms = frame_pace.as_millis().clamp(4, 16) as u32;
+        match capturer.capture_next_into(wait_ms, now_ms, recycle_buf) {
+            Ok(CaptureEvent::Frame(frame)) => {
+                let (lock, cvar) = &*mailbox;
+                if let Ok(mut st) = lock.lock() {
+                    if let Some(old) = st.latest_frame.take() {
+                        return_bgra_buf(&mut st, old.bgra);
+                    }
+                    st.latest_frame = Some(frame);
+                    cvar.notify_one();
+                }
+                let elapsed = last_tick.elapsed();
+                if elapsed < frame_pace {
+                    let remain = frame_pace - elapsed;
+                    if remain > Duration::from_millis(1) {
+                        std::thread::sleep(remain);
+                    }
+                }
+                last_tick = Instant::now();
+            }
+            Ok(CaptureEvent::SecureDesktopWarning { active, reason }) => {
+                let _ = event_tx.send(PipelineWorkerEvent::SecureDesktopWarning { active, reason });
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(CaptureEvent::MonitorsChanged(monitors)) => {
+                let active_mon = capturer.active_monitor().clone();
+                let new_size = (active_mon.width, active_mon.height);
+                let _ = event_tx.send(PipelineWorkerEvent::Monitors {
+                    monitors,
+                    active_monitor: active_mon,
+                    virtual_bounds: capturer.virtual_bounds(),
+                });
+                if new_size != last_active_size {
+                    last_active_size = new_size;
+                    let (lock, cvar) = &*mailbox;
+                    if let Ok(mut st) = lock.lock() {
+                        st.pending_encoder_reconfigure = Some(new_size);
+                        st.latest_frame = None;
+                        st.pending_idr = true;
+                        cvar.notify_all();
+                    }
+                }
+            }
+            Ok(CaptureEvent::NoChange | CaptureEvent::IdleKeepalive | CaptureEvent::DeviceLostRecovering { .. }) => {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_encode_worker(
+    init_w: u32,
+    init_h: u32,
+    target_fps: u32,
+    init_bitrate_kbps: u32,
+    mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
+    encoded_queue: Arc<Mutex<VecDeque<EncodedPipelineItem>>>,
+    notify: Arc<tokio::sync::Notify>,
+    event_tx: mpsc::UnboundedSender<PipelineWorkerEvent>,
+) {
+    ensure_mta_com();
+    let mut current_bitrate = init_bitrate_kbps;
+    let mut encoder = match MftH264Encoder::new(EncoderConfig {
+        width: init_w,
+        height: init_h,
+        fps: target_fps,
+        bitrate_kbps: init_bitrate_kbps,
+        keyframe_cooldown_ms: 250,
+    }) {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = event_tx.send(PipelineWorkerEvent::Error(format!(
+                "MftH264Encoder init failed: {e}"
+            )));
+            return;
+        }
+    };
+
+    let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
+        vendor: encoder.active_vendor(),
+        gpu_name: encoder.active_gpu_name().to_string(),
+    });
+
+    let mut last_frame: Option<CapturedFrame> = None;
+    let mut last_idr_retry_ms: u64 = 0;
+
+    loop {
+        let (stopped, active, reconfig, new_bitrate, want_idr, frame_opt) = {
+            let (lock, cvar) = &*mailbox;
+            let Ok(mut st) = lock.lock() else { break };
+            let can_handle_idr = st.active && st.pending_idr;
+            if !st.stopped
+                && st.latest_frame.is_none()
+                && st.pending_encoder_reconfigure.is_none()
+                && st.pending_bitrate_kbps.is_none()
+                && !can_handle_idr
+            {
+                if let Ok((guard, _)) = cvar.wait_timeout(st, Duration::from_millis(16)) {
+                    st = guard;
+                } else {
+                    break;
+                }
+            }
+            let want_idr = st.pending_idr;
+            if want_idr && st.active {
+                st.pending_idr = false;
+            }
+            (
+                st.stopped,
+                st.active,
+                st.pending_encoder_reconfigure.take(),
+                st.pending_bitrate_kbps.take(),
+                want_idr,
+                st.latest_frame.take(),
+            )
+        };
+
+        if stopped {
+            break;
+        }
+
+        if let Some((w, h)) = reconfig {
+            match MftH264Encoder::new(EncoderConfig {
+                width: w,
+                height: h,
+                fps: target_fps,
+                bitrate_kbps: current_bitrate,
+                keyframe_cooldown_ms: 250,
+            }) {
+                Ok(rebuilt) => {
+                    let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
+                        vendor: rebuilt.active_vendor(),
+                        gpu_name: rebuilt.active_gpu_name().to_string(),
+                    });
+                    encoder = rebuilt;
+                }
+                Err(e) => {
+                    let _ = event_tx.send(PipelineWorkerEvent::Error(format!(
+                        "Monitor switch encoder rebuild failed: {e}"
+                    )));
+                }
+            }
+            if let Some(prev) = last_frame.take() {
+                if let Ok(mut st) = mailbox.0.lock() {
+                    return_bgra_buf(&mut st, prev.bgra);
+                }
+            }
+            last_idr_retry_ms = 0;
+            let _ = event_tx.send(PipelineWorkerEvent::ResetKeyframeState);
+        }
+
+        if let Some(kbps) = new_bitrate {
+            current_bitrate = kbps;
+            encoder.set_bitrate_kbps(kbps);
+        }
+
+        if !active {
+            if let Some(unused) = frame_opt {
+                if let Ok(mut st) = mailbox.0.lock() {
+                    return_bgra_buf(&mut st, unused.bgra);
+                }
+            }
+            continue;
+        }
+
+        let now_ms = now_unix_ms();
+        if want_idr {
+            let _ = encoder.request_idr(now_ms);
+        }
+
+        if let Some(frame) = frame_opt {
+            let cap_ms = frame.capture_ms;
+            match encoder.encode_bgra_multi(&frame, now_ms) {
+                Ok(aus) => {
+                    for au in aus {
+                        push_encoded_item(
+                            &encoded_queue,
+                            &notify,
+                            EncodedPipelineItem {
+                                au,
+                                capture_ms: cap_ms,
+                            },
+                        );
+                    }
+                }
+                Err(e) => {
+                    let _ = event_tx.send(PipelineWorkerEvent::Error(e));
+                }
+            }
+            if let Some(prev) = last_frame.replace(frame) {
+                if let Ok(mut st) = mailbox.0.lock() {
+                    return_bgra_buf(&mut st, prev.bgra);
+                }
+            }
+        } else {
+            let drained = encoder.drain_outputs(now_ms);
+            for au in drained {
+                push_encoded_item(
+                    &encoded_queue,
+                    &notify,
+                    EncodedPipelineItem {
+                        au,
+                        capture_ms: 0.0,
+                    },
+                );
+            }
+
+            if (want_idr || encoder.has_pending_idr())
+                && now_ms.saturating_sub(last_idr_retry_ms) >= 260
+            {
+                last_idr_retry_ms = now_ms;
+                if let Some(cached) = last_frame.as_ref() {
+                    let _ = encoder.request_idr(now_ms);
+                    match encoder.encode_bgra_multi(cached, now_ms) {
+                        Ok(aus) => {
+                            for au in aus {
+                                push_encoded_item(
+                                    &encoded_queue,
+                                    &notify,
+                                    EncodedPipelineItem {
+                                        au,
+                                        capture_ms: cached.capture_ms,
+                                    },
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            let _ = event_tx.send(PipelineWorkerEvent::Error(e));
+                        }
+                    }
+                } else if let Ok(mut st) = mailbox.0.lock() {
+                    st.request_gdi_snapshot = true;
+                    mailbox.1.notify_all();
+                }
+            }
+        }
+    }
+}
+
 struct ActiveWebRtcSession {
     session_id: String,
     peer_name: String,
@@ -614,14 +1236,19 @@ struct ActiveWebRtcSession {
     rtc: Rtc,
     udp: TokioUdpSocket,
     local_candidate_addrs: Vec<SocketAddr>,
+    remote_relay_ips: HashSet<IpAddr>,
     video_mid: Option<Mid>,
     audio_mid: Option<Mid>,
     video_pt: Option<Pt>,
     audio_pt: Option<Pt>,
     input_channel: Option<ChannelId>,
+    input_reliable_channel: Option<ChannelId>,
     telemetry_channel: Option<ChannelId>,
-    capturer: DesktopCapturer,
-    encoder: MftH264Encoder,
+    pipeline: MediaPipeline,
+    monitors: Vec<MonitorInfo>,
+    active_monitor: MonitorInfo,
+    encoder_vendor: HardwareVendor,
+    encoder_gpu_name: String,
     audio: Option<WasapiLoopbackCapture>,
     injector: Win32InputInjector,
     bitrate: BitrateController,
@@ -629,8 +1256,8 @@ struct ActiveWebRtcSession {
     route_tier: RouteTier,
     connected: bool,
     dtls_connected: bool,
+    ever_connected: bool,
     privacy_paused: bool,
-    last_frame: Option<CapturedFrame>,
     has_sent_keyframe: bool,
     needs_idr_resend: bool,
     last_rtt_ms: f32,
@@ -646,6 +1273,7 @@ struct ActiveWebRtcSession {
 
 impl ActiveWebRtcSession {
     fn shutdown_cleanly(&mut self) {
+        self.pipeline.stop();
         self.injector.release_all_inputs(now_unix_ms());
         if let Some(audio) = &mut self.audio {
             audio.restore_local_mute();
@@ -680,10 +1308,12 @@ impl ActiveWebRtcSession {
         let now_ms = now_unix_ms();
         match event {
             Event::Connected => {
+                self.ever_connected = true;
                 self.connected = true;
                 self.dtls_connected = true;
                 self.needs_idr_resend = true;
-                let _ = self.encoder.request_idr(now_ms);
+                self.pipeline.set_active(!self.privacy_paused);
+                self.pipeline.request_idr();
                 emit_sidecar_event(&SidecarEvent::SessionState {
                     session_id: Some(self.session_id.clone()),
                     state: "streaming".to_string(),
@@ -695,19 +1325,32 @@ impl ActiveWebRtcSession {
             Event::IceConnectionStateChange(state) => match state {
                 IceConnectionState::Connected | IceConnectionState::Completed => {
                     self.connected = true;
-                    self.needs_idr_resend = true;
-                    let _ = self.encoder.request_idr(now_ms);
-                    emit_sidecar_event(&SidecarEvent::SessionState {
-                        session_id: Some(self.session_id.clone()),
-                        state: "streaming".to_string(),
-                        peer_name: Some(self.peer_name.clone()),
-                        mode: Some(self.mode),
-                        reason: None,
-                    });
+                    if self.ever_connected {
+                        self.dtls_connected = true;
+                        self.needs_idr_resend = true;
+                        self.pipeline.set_active(!self.privacy_paused);
+                        self.pipeline.request_idr();
+                        emit_sidecar_event(&SidecarEvent::SessionState {
+                            session_id: Some(self.session_id.clone()),
+                            state: "streaming".to_string(),
+                            peer_name: Some(self.peer_name.clone()),
+                            mode: Some(self.mode),
+                            reason: None,
+                        });
+                    } else {
+                        emit_sidecar_event(&SidecarEvent::SessionState {
+                            session_id: Some(self.session_id.clone()),
+                            state: "connecting".to_string(),
+                            peer_name: Some(self.peer_name.clone()),
+                            mode: Some(self.mode),
+                            reason: None,
+                        });
+                    }
                 }
                 IceConnectionState::Disconnected => {
                     self.connected = false;
                     self.dtls_connected = false;
+                    self.pipeline.set_active(false);
                     self.injector.release_all_inputs(now_ms);
                     emit_sidecar_event(&SidecarEvent::SessionState {
                         session_id: Some(self.session_id.clone()),
@@ -730,17 +1373,22 @@ impl ActiveWebRtcSession {
             }
             Event::KeyframeRequest(_) => {
                 self.needs_idr_resend = true;
-                let _ = self.encoder.request_idr(now_ms);
+                self.pipeline.request_idr();
             }
             Event::ChannelOpen(cid, label) => {
                 if label.eq_ignore_ascii_case("input") {
                     self.input_channel = Some(cid);
+                } else if label.eq_ignore_ascii_case("input_reliable") {
+                    self.input_reliable_channel = Some(cid);
                 } else if label.eq_ignore_ascii_case("telemetry") || label.eq_ignore_ascii_case("stats") {
                     self.telemetry_channel = Some(cid);
                 }
             }
             Event::ChannelData(data) => {
-                if Some(data.id) == self.input_channel || data.binary {
+                if Some(data.id) == self.input_channel
+                    || Some(data.id) == self.input_reliable_channel
+                    || data.binary
+                {
                     if let Ok(pkt) = InputPacket::decode(&data.data) {
                         let outcome = self.injector.dispatch(pkt.event, now_ms);
                         if outcome.uipi_blocked {
@@ -755,6 +1403,12 @@ impl ActiveWebRtcSession {
             Event::ChannelClose(cid) => {
                 if self.input_channel == Some(cid) {
                     self.input_channel = None;
+                    if self.input_reliable_channel.is_none() {
+                        self.injector.release_all_inputs(now_ms);
+                    }
+                }
+                if self.input_reliable_channel == Some(cid) {
+                    self.input_reliable_channel = None;
                     self.injector.release_all_inputs(now_ms);
                 }
                 if self.telemetry_channel == Some(cid) {
@@ -768,7 +1422,7 @@ impl ActiveWebRtcSession {
                 let next_kbps = self.bitrate.on_network_sample(self.last_loss_pct, self.last_rtt_ms);
                 let cap = self.quality_cap_kbps.min(cfg.max_bitrate_kbps.max(800));
                 let capped = next_kbps.min(cap);
-                self.encoder.set_bitrate_kbps(capped);
+                self.pipeline.set_bitrate_kbps(capped);
             }
             Event::MediaEgressStats(egress) => {
                 if let Some(loss) = egress.loss {
@@ -783,11 +1437,92 @@ impl ActiveWebRtcSession {
     }
 
     fn pick_video_pt(&mut self, mid: Mid) -> Option<Pt> {
-        let writer = self.rtc.writer(mid)?;
-        writer
-            .payload_params()
-            .find(|p| p.spec().codec == str0m::format::Codec::H264)
-            .map(|p| p.pt())
+        pick_h264_pt_for_writer(&mut self.rtc, mid, None)
+    }
+
+    async fn send_encoded_video_au(&mut self, au: EncodedAccessUnit, cfg: &WebRtcSessionConfig) {
+        if !has_slice_nal(&au.data) {
+            return;
+        }
+        self.last_encode_ms = au.encode_ms;
+        if au.is_keyframe {
+            if let (Some(mid), Some(prof_idc)) = (self.video_mid, extract_sps_profile_idc(&au.data)) {
+                if let Some(matched_pt) = pick_h264_pt_for_writer(&mut self.rtc, mid, Some(prof_idc)) {
+                    self.video_pt = Some(matched_pt);
+                }
+            }
+        }
+        if let (Some(mid), Some(pt)) = (self.video_mid, self.video_pt) {
+            let is_keyframe = au.is_keyframe;
+            let wrote = if let Some(writer) = self.rtc.writer(mid) {
+                let media_time = MediaTime::new(au.pts_90khz, Frequency::NINETY_KHZ);
+                writer.write(pt, Instant::now(), media_time, au.data).is_ok()
+            } else {
+                false
+            };
+            if wrote {
+                self.frame_counter += 1;
+                if is_keyframe {
+                    self.has_sent_keyframe = true;
+                    self.needs_idr_resend = false;
+                }
+            }
+            let _ = self.drain_rtc_outputs(cfg).await;
+        }
+    }
+
+    async fn drain_pipeline_outputs(&mut self, cfg: &WebRtcSessionConfig) {
+        if !self.dtls_connected || self.privacy_paused {
+            return;
+        }
+        let items = self.pipeline.drain_encoded();
+        for item in items {
+            if item.capture_ms > 0.0 {
+                self.last_capture_ms = item.capture_ms;
+            }
+            self.send_encoded_video_au(item.au, cfg).await;
+        }
+    }
+
+    fn drain_pipeline_events(&mut self) -> Option<SignalingMessage> {
+        let mut outbound = None;
+        while let Ok(ev) = self.pipeline.event_rx.try_recv() {
+            match ev {
+                PipelineWorkerEvent::Monitors {
+                    monitors,
+                    active_monitor,
+                    virtual_bounds,
+                } => {
+                    self.injector
+                        .update_display_geometry(active_monitor.clone(), virtual_bounds);
+                    self.active_monitor = active_monitor.clone();
+                    self.monitors = monitors.clone();
+                    emit_sidecar_event(&SidecarEvent::Monitors {
+                        monitors: monitors.clone(),
+                        active_monitor_id: active_monitor.id,
+                    });
+                    outbound = Some(SignalingMessage::MonitorList {
+                        session_id: self.session_id.clone(),
+                        monitors,
+                    });
+                }
+                PipelineWorkerEvent::SecureDesktopWarning { active, reason } => {
+                    emit_sidecar_event(&SidecarEvent::SecureDesktopWarning { active, reason });
+                }
+                PipelineWorkerEvent::EncoderInfo { vendor, gpu_name } => {
+                    self.encoder_vendor = vendor;
+                    self.encoder_gpu_name = gpu_name;
+                }
+                PipelineWorkerEvent::ResetKeyframeState => {
+                    self.has_sent_keyframe = false;
+                    self.needs_idr_resend = true;
+                }
+                PipelineWorkerEvent::Error(message) => {
+                    emit_sidecar_event(&SidecarEvent::Error { message });
+                }
+            }
+        }
+        outbound
     }
 
     fn pick_audio_pt(&mut self, mid: Mid) -> Option<Pt> {
@@ -816,8 +1551,8 @@ impl ActiveWebRtcSession {
             fps,
             bitrate_kbps: self.bitrate.current_kbps(),
             dropped_frames: 0,
-            active_codec: format!("H.264/{}", self.encoder.active_vendor().as_str()),
-            active_gpu: self.encoder.active_gpu_name().to_string(),
+            active_codec: format!("H.264/{}", self.encoder_vendor.as_str()),
+            active_gpu: self.encoder_gpu_name.clone(),
             timestamp_ms: now_ms,
         };
 
@@ -893,30 +1628,23 @@ async fn create_webrtc_session_from_offer(
         .accept_offer(offer)
         .map_err(|e| format!("accept_offer failed: {e}"))?;
 
-    let capturer = DesktopCapturer::new(CaptureConfig {
-        monitor_id: cfg.monitor_id.clone(),
-        target_fps: cfg.target_fps.clamp(15, 120),
-        idle_keepalive_ms: 500,
-    })
-    .map_err(|e| format!("DesktopCapturer init failed: {e}"))?;
+    let mut remote_relay_ips: HashSet<IpAddr> = HashSet::new();
+    collect_relay_ips_from_sdp(offer_sdp, &mut remote_relay_ips);
 
-    let mon = capturer.active_monitor().clone();
-    let vbounds = capturer.virtual_bounds();
+    let monitors = enumerate_monitors();
+    let mon = pick_monitor(&monitors, cfg.monitor_id.as_deref());
+    let vbounds = super::capture_dxgi::compute_virtual_bounds(&monitors);
 
     emit_sidecar_event(&SidecarEvent::Monitors {
-        monitors: capturer.monitors().to_vec(),
+        monitors: monitors.clone(),
         active_monitor_id: mon.id.clone(),
     });
 
-    let bitrate = BitrateController::for_tier(RouteTier::Lan);
-    let init_kbps = bitrate.current_kbps().min(cfg.max_bitrate_kbps.max(800));
-    let encoder = MftH264Encoder::new(EncoderConfig {
-        width: mon.width,
-        height: mon.height,
-        fps: cfg.target_fps.clamp(15, 120),
-        bitrate_kbps: init_kbps,
-        keyframe_cooldown_ms: 250,
-    })?;
+    let mut bitrate = BitrateController::for_tier(RouteTier::Lan);
+    let quality_cap_kbps = cfg.max_bitrate_kbps.max(800);
+    let init_kbps = bitrate.set_max_cap_kbps(quality_cap_kbps);
+
+    let pipeline = MediaPipeline::start(cfg, mon.clone(), init_kbps);
 
     let audio = if cfg.audio_enabled {
         WasapiLoopbackCapture::new(AudioConfig {
@@ -933,7 +1661,7 @@ async fn create_webrtc_session_from_offer(
             permission_mode: mode,
             dead_man_timeout_ms: 300,
         },
-        mon,
+        mon.clone(),
         vbounds,
     );
 
@@ -944,23 +1672,28 @@ async fn create_webrtc_session_from_offer(
         rtc,
         udp,
         local_candidate_addrs,
+        remote_relay_ips,
         video_mid: None,
         audio_mid: None,
         video_pt: None,
         audio_pt: None,
         input_channel: None,
+        input_reliable_channel: None,
         telemetry_channel: None,
-        capturer,
-        encoder,
+        pipeline,
+        monitors,
+        active_monitor: mon,
+        encoder_vendor: HardwareVendor::FallbackStub,
+        encoder_gpu_name: String::new(),
         audio,
         injector,
         bitrate,
-        quality_cap_kbps: cfg.max_bitrate_kbps.max(800),
+        quality_cap_kbps,
         route_tier: RouteTier::Unknown,
         connected: false,
         dtls_connected: false,
+        ever_connected: false,
         privacy_paused: false,
-        last_frame: None,
         has_sent_keyframe: false,
         needs_idr_resend: true,
         last_rtt_ms: 0.0,
@@ -996,7 +1729,7 @@ pub async fn run_webrtc_host_loop(
     });
 
     let ws_url = build_signaling_ws_url(&cfg)?;
-    let ice_servers = fetch_ice_servers(&cfg.http_base_url, &cfg.bearer_token).await;
+    let mut ice_servers = fetch_ice_servers(&cfg.http_base_url, &cfg.bearer_token).await;
 
     let mut guard = SelfMirrorGuard::new();
     let mut active_session: Option<ActiveWebRtcSession> = None;
@@ -1004,6 +1737,7 @@ pub async fn run_webrtc_host_loop(
     let mut pending_ice_candidates: HashMap<String, Vec<String>> = HashMap::new();
     let frame_interval = Duration::from_millis((1000 / cfg.target_fps.clamp(15, 120)) as u64);
     let mut media_tick = tokio::time::interval(frame_interval);
+    media_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut udp_buf = vec![0u8; 2048];
     let mut reconnect_delay_secs: u64 = 1;
     let mut should_exit_permanently = false;
@@ -1120,40 +1854,17 @@ pub async fn run_webrtc_host_loop(
                     }
                     SidecarCommand::SelectMonitor { monitor_id } => {
                         if let Some(sess) = &mut active_session {
-                            if let Ok(picked) = sess.capturer.select_monitor(&monitor_id) {
-                                let bounds = sess.capturer.virtual_bounds();
-                                sess.injector.update_display_geometry(picked.clone(), bounds);
-                                if let Ok(rebuilt) = MftH264Encoder::new(EncoderConfig {
-                                    width: picked.width,
-                                    height: picked.height,
-                                    fps: cfg.target_fps.clamp(15, 120),
-                                    bitrate_kbps: sess.bitrate.current_kbps().min(sess.quality_cap_kbps),
-                                    keyframe_cooldown_ms: 250,
-                                }) {
-                                    sess.encoder = rebuilt;
-                                }
-                                sess.last_frame = None;
-                                sess.needs_idr_resend = true;
-                                let mons = sess.capturer.monitors().to_vec();
-                                emit_sidecar_event(&SidecarEvent::Monitors {
-                                    monitors: mons.clone(),
-                                    active_monitor_id: picked.id,
-                                });
-                                let ml = SignalingMessage::MonitorList {
-                                    session_id: sess.session_id.clone(),
-                                    monitors: mons,
-                                };
-                                if let Ok(j) = ml.to_json() {
-                                    let _ = ws_write.send(WsMessage::Text(j.into())).await;
-                                }
-                            }
+                            sess.pipeline.select_monitor(&monitor_id);
                         }
                     }
                     SidecarCommand::PrivacyPause { paused } => {
                         if let Some(sess) = &mut active_session {
                             sess.privacy_paused = paused;
+                            sess.pipeline.set_active(!paused && sess.dtls_connected);
                             if paused {
                                 sess.injector.release_all_inputs(now_ms);
+                            } else {
+                                sess.pipeline.request_idr();
                             }
                         }
                     }
@@ -1166,7 +1877,7 @@ pub async fn run_webrtc_host_loop(
                     }
                     SidecarCommand::RequestIdr => {
                         if let Some(sess) = &mut active_session {
-                            let _ = sess.encoder.request_idr(now_ms);
+                            sess.pipeline.request_idr();
                         }
                     }
                 }
@@ -1351,6 +2062,16 @@ pub async fn run_webrtc_host_loop(
                                 }
                             }
                             SignalingMessage::SdpOffer { session_id, sdp } => {
+                                if let Some(mut old) = active_session.take() {
+                                    let old_sid = old.session_id.clone();
+                                    old.shutdown_cleanly();
+                                    guard.remove_session(&old_sid);
+                                    pending_ice_candidates.remove(&old_sid);
+                                }
+                                let fresh_ice = fetch_ice_servers(&cfg.http_base_url, &cfg.bearer_token).await;
+                                if !fresh_ice.is_empty() {
+                                    ice_servers = fresh_ice;
+                                }
                                 let (peer_name, mode) = pending_peer
                                     .as_ref()
                                     .filter(|p| p.0 == session_id)
@@ -1374,13 +2095,16 @@ pub async fn run_webrtc_host_loop(
                                         }
                                         let ml = SignalingMessage::MonitorList {
                                             session_id: session_id.clone(),
-                                            monitors: sess.capturer.monitors().to_vec(),
+                                            monitors: sess.monitors.clone(),
                                         };
                                         if let Ok(j) = ml.to_json() {
                                             let _ = ws_write.send(WsMessage::Text(j.into())).await;
                                         }
                                         if let Some(queued) = pending_ice_candidates.remove(&session_id) {
                                             for cand_str in queued {
+                                                if let Some(ip) = extract_relay_candidate_ip(&cand_str) {
+                                                    sess.remote_relay_ips.insert(ip);
+                                                }
                                                 if let Ok(cand) = Candidate::from_sdp_string(&cand_str) {
                                                     sess.rtc.add_remote_candidate(cand);
                                                 }
@@ -1413,6 +2137,9 @@ pub async fn run_webrtc_host_loop(
                             SignalingMessage::IceCandidate { session_id, candidate, .. } => {
                                 if let Some(sess) = &mut active_session {
                                     if sess.session_id == session_id {
+                                        if let Some(ip) = extract_relay_candidate_ip(&candidate) {
+                                            sess.remote_relay_ips.insert(ip);
+                                        }
                                         if let Ok(cand) = Candidate::from_sdp_string(&candidate) {
                                             sess.rtc.add_remote_candidate(cand);
                                             let _ = sess.drain_rtc_outputs(&cfg).await;
@@ -1425,36 +2152,36 @@ pub async fn run_webrtc_host_loop(
                                         .push(candidate);
                                 }
                             }
+                            SignalingMessage::IceRestart { session_id, reason } => {
+                                let matches_active = active_session
+                                    .as_ref()
+                                    .map(|s| s.session_id.as_str())
+                                    == Some(session_id.as_str());
+                                if matches_active {
+                                    if let Some(sess) = &mut active_session {
+                                        sess.injector.release_all_inputs(now_ms);
+                                        sess.needs_idr_resend = true;
+                                        sess.pipeline.request_idr();
+                                    }
+                                    let fresh_ice = fetch_ice_servers(&cfg.http_base_url, &cfg.bearer_token).await;
+                                    if !fresh_ice.is_empty() {
+                                        ice_servers = fresh_ice;
+                                    }
+                                    if let Some(sess) = &active_session {
+                                        emit_sidecar_event(&SidecarEvent::SessionState {
+                                            session_id: Some(session_id),
+                                            state: "recovering".to_string(),
+                                            peer_name: Some(sess.peer_name.clone()),
+                                            mode: Some(sess.mode),
+                                            reason: reason.or_else(|| Some("ice_restart".to_string())),
+                                        });
+                                    }
+                                }
+                            }
                             SignalingMessage::MonitorSelect { session_id, monitor_id } => {
                                 if let Some(sess) = &mut active_session {
                                     if sess.session_id == session_id {
-                                        if let Ok(picked) = sess.capturer.select_monitor(&monitor_id) {
-                                            let bounds = sess.capturer.virtual_bounds();
-                                            sess.injector.update_display_geometry(picked.clone(), bounds);
-                                            if let Ok(rebuilt) = MftH264Encoder::new(EncoderConfig {
-                                                width: picked.width,
-                                                height: picked.height,
-                                                fps: cfg.target_fps.clamp(15, 120),
-                                                bitrate_kbps: sess.bitrate.current_kbps().min(sess.quality_cap_kbps),
-                                                keyframe_cooldown_ms: 250,
-                                            }) {
-                                                sess.encoder = rebuilt;
-                                            }
-                                            sess.last_frame = None;
-                                            sess.needs_idr_resend = true;
-                                            let mons = sess.capturer.monitors().to_vec();
-                                            emit_sidecar_event(&SidecarEvent::Monitors {
-                                                monitors: mons.clone(),
-                                                active_monitor_id: picked.id,
-                                            });
-                                            let ml = SignalingMessage::MonitorList {
-                                                session_id: sess.session_id.clone(),
-                                                monitors: mons,
-                                            };
-                                            if let Ok(j) = ml.to_json() {
-                                                let _ = ws_write.send(WsMessage::Text(j.into())).await;
-                                            }
-                                        }
+                                        sess.pipeline.select_monitor(&monitor_id);
                                     }
                                 }
                             }
@@ -1468,8 +2195,10 @@ pub async fn run_webrtc_host_loop(
                                             _ => cfg.max_bitrate_kbps.max(800),
                                         };
                                         sess.quality_cap_kbps = cap;
-                                        sess.encoder.set_bitrate_kbps(sess.bitrate.current_kbps().min(cap));
+                                        let clamped = sess.bitrate.set_max_cap_kbps(cap);
+                                        sess.pipeline.set_bitrate_kbps(clamped);
                                         sess.needs_idr_resend = true;
+                                        sess.pipeline.request_idr();
                                     }
                                 }
                             }
@@ -1477,14 +2206,21 @@ pub async fn run_webrtc_host_loop(
                                 if let Some(sess) = &mut active_session {
                                     if sess.session_id == session_id {
                                         sess.privacy_paused = paused;
+                                        sess.pipeline.set_active(!paused && sess.dtls_connected);
                                         if paused {
                                             sess.injector.release_all_inputs(now_ms);
+                                        } else {
+                                            sess.pipeline.request_idr();
                                         }
                                     }
                                 }
                             }
                             SignalingMessage::SessionKick { session_id, reason } => {
                                 guard.remove_session(&session_id);
+                                pending_ice_candidates.remove(&session_id);
+                                if pending_peer.as_ref().map(|p| p.0.as_str()) == Some(session_id.as_str()) {
+                                    pending_peer = None;
+                                }
                                 if active_session.as_ref().map(|s| s.session_id.as_str()) == Some(session_id.as_str()) {
                                     active_session = None;
                                     emit_sidecar_event(&SidecarEvent::SessionState {
@@ -1496,17 +2232,37 @@ pub async fn run_webrtc_host_loop(
                                     });
                                 }
                             }
-                            SignalingMessage::SessionRevoked { reason, .. } => {
-                                active_session = None;
-                                emit_sidecar_event(&SidecarEvent::SessionState {
-                                    session_id: None,
-                                    state: "revoked".to_string(),
-                                    peer_name: None,
-                                    mode: None,
-                                    reason: Some(reason),
-                                });
-                                should_exit_permanently = true;
-                                break;
+                            SignalingMessage::SessionRevoked { session_id, reason } => {
+                                if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+                                    guard.remove_session(&sid);
+                                    pending_ice_candidates.remove(&sid);
+                                    if pending_peer.as_ref().map(|p| p.0.as_str()) == Some(sid.as_str()) {
+                                        pending_peer = None;
+                                    }
+                                    if active_session.as_ref().map(|s| s.session_id.as_str()) == Some(sid.as_str()) {
+                                        active_session = None;
+                                        emit_sidecar_event(&SidecarEvent::SessionState {
+                                            session_id: None,
+                                            state: "idle".to_string(),
+                                            peer_name: None,
+                                            mode: None,
+                                            reason: Some(reason),
+                                        });
+                                    }
+                                } else {
+                                    active_session = None;
+                                    pending_peer = None;
+                                    pending_ice_candidates.clear();
+                                    emit_sidecar_event(&SidecarEvent::SessionState {
+                                        session_id: None,
+                                        state: "revoked".to_string(),
+                                        peer_name: None,
+                                        mode: None,
+                                        reason: Some(reason),
+                                    });
+                                    should_exit_permanently = true;
+                                    break;
+                                }
                             }
                             _ => {}
                         }
@@ -1516,82 +2272,56 @@ pub async fn run_webrtc_host_loop(
                 }
             }
 
+            _ = async {
+                match &active_session {
+                    Some(sess) => {
+                        let now_std = Instant::now();
+                        let target = sess.next_deadline.clamp(
+                            now_std + Duration::from_millis(5),
+                            now_std + Duration::from_millis(500),
+                        );
+                        tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;
+                    }
+                    None => std::future::pending().await,
+                }
+            }, if active_session.is_some() => {
+                if let Some(sess) = &mut active_session {
+                    let _ = sess.drain_rtc_outputs(&cfg).await;
+                }
+            }
+
+            _ = async {
+                match &active_session {
+                    Some(sess) => sess.pipeline.notify.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if active_session.is_some() => {
+                if let Some(sess) = &mut active_session {
+                    if let Some(ml) = sess.drain_pipeline_events() {
+                        if let Ok(j) = ml.to_json() {
+                            let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                        }
+                    }
+                    sess.drain_pipeline_outputs(&cfg).await;
+                }
+            }
+
             _ = media_tick.tick(), if active_session.is_some() => {
                 if let Some(sess) = &mut active_session {
+                    let tick_now_ms = now_unix_ms();
                     // Enforce 300ms dead-man switch even when no input packets arrive.
-                    let _ = sess.injector.poll_dead_man(now_ms);
+                    let _ = sess.injector.poll_dead_man(tick_now_ms);
+
+                    if let Some(ml) = sess.drain_pipeline_events() {
+                        if let Ok(j) = ml.to_json() {
+                            let _ = ws_write.send(WsMessage::Text(j.into())).await;
+                        }
+                    }
 
                     let _ = sess.drain_rtc_outputs(&cfg).await;
 
                     if sess.dtls_connected && !sess.privacy_paused {
-                        if let Ok(ev) = sess.capturer.capture_next(4, now_ms) {
-                            match ev {
-                                CaptureEvent::Frame(frame) => {
-                                    sess.last_capture_ms = frame.capture_ms;
-                                    sess.last_frame = Some(frame.clone());
-                                    if let Ok(Some(au)) = sess.encoder.encode_bgra(&frame, now_ms) {
-                                        sess.last_encode_ms = au.encode_ms;
-                                        sess.frame_counter += 1;
-                                        if au.is_keyframe {
-                                            sess.has_sent_keyframe = true;
-                                            sess.needs_idr_resend = false;
-                                        }
-                                        if let (Some(mid), Some(pt)) = (sess.video_mid, sess.video_pt) {
-                                            if let Some(writer) = sess.rtc.writer(mid) {
-                                                let media_time = MediaTime::new(au.pts_90khz, Frequency::NINETY_KHZ);
-                                                let _ = writer.write(pt, Instant::now(), media_time, au.data);
-                                            }
-                                            let _ = sess.drain_rtc_outputs(&cfg).await;
-                                        }
-                                    }
-                                }
-                                CaptureEvent::IdleKeepalive => {
-                                    if !sess.has_sent_keyframe || sess.needs_idr_resend {
-                                        if sess.last_frame.is_none() {
-                                            if let Ok(gdi_frame) = sess.capturer.capture_one_gdi_fallback(now_ms) {
-                                                sess.last_frame = Some(gdi_frame);
-                                            }
-                                        }
-                                        if let Some(cached) = sess.last_frame.clone() {
-                                            let _ = sess.encoder.request_idr(now_ms);
-                                            if let Ok(Some(au)) = sess.encoder.encode_bgra(&cached, now_ms) {
-                                                sess.last_encode_ms = au.encode_ms;
-                                                sess.frame_counter += 1;
-                                                if au.is_keyframe {
-                                                    sess.has_sent_keyframe = true;
-                                                    sess.needs_idr_resend = false;
-                                                }
-                                                if let (Some(mid), Some(pt)) = (sess.video_mid, sess.video_pt) {
-                                                    if let Some(writer) = sess.rtc.writer(mid) {
-                                                        let media_time = MediaTime::new(au.pts_90khz, Frequency::NINETY_KHZ);
-                                                        let _ = writer.write(pt, Instant::now(), media_time, au.data);
-                                                    }
-                                                    let _ = sess.drain_rtc_outputs(&cfg).await;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                CaptureEvent::SecureDesktopWarning { active, reason } => {
-                                    emit_sidecar_event(&SidecarEvent::SecureDesktopWarning { active, reason });
-                                }
-                                CaptureEvent::MonitorsChanged(monitors) => {
-                                    let active_id = sess.capturer.active_monitor().id.clone();
-                                    emit_sidecar_event(&SidecarEvent::Monitors {
-                                        monitors: monitors.clone(),
-                                        active_monitor_id: active_id,
-                                    });
-                                    let ml = SignalingMessage::MonitorList {
-                                        session_id: sess.session_id.clone(),
-                                        monitors,
-                                    };
-                                    if let Ok(j) = ml.to_json() {
-                                        let _ = ws_write.send(WsMessage::Text(j.into())).await;
-                                    }
-                                }
-                                CaptureEvent::NoChange | CaptureEvent::DeviceLostRecovering { .. } => {}
-                            }
-                        }
+                        sess.drain_pipeline_outputs(&cfg).await;
 
                         if let Some(audio) = &mut sess.audio {
                             if let Ok(pkts) = audio.poll_packets() {
@@ -1608,8 +2338,8 @@ pub async fn run_webrtc_host_loop(
                         }
                     }
 
-                    if now_ms.saturating_sub(sess.last_stats_emit_ms) >= STATS_INTERVAL_MS {
-                        sess.emit_telemetry_snapshot(now_ms);
+                    if tick_now_ms.saturating_sub(sess.last_stats_emit_ms) >= STATS_INTERVAL_MS {
+                        sess.emit_telemetry_snapshot(tick_now_ms);
                     }
                     let _ = sess.started_at.elapsed();
                 }
@@ -1623,7 +2353,14 @@ pub async fn run_webrtc_host_loop(
             } => {
                 if let (Ok((n, src)), Some(sess)) = (udp_res, &mut active_session) {
                     let dst = pick_matching_local_addr(&sess.local_candidate_addrs, src.ip());
-                    sess.route_tier = classify_route_tier(dst.ip(), src.ip(), false);
+                    let is_relayed = sess.remote_relay_ips.contains(&src.ip());
+                    let next_tier = classify_route_tier(dst.ip(), src.ip(), is_relayed);
+                    if next_tier != sess.route_tier && next_tier != RouteTier::Unknown {
+                        sess.route_tier = next_tier;
+                        let tier_kbps = sess.bitrate.set_tier(next_tier);
+                        let capped = tier_kbps.min(sess.quality_cap_kbps);
+                        sess.pipeline.set_bitrate_kbps(capped);
+                    }
                     if let Ok(receive) = Receive::new(Protocol::Udp, src, dst, &udp_buf[..n]) {
                         let _ = sess.rtc.handle_input(Input::Receive(Instant::now(), receive));
                         let _ = sess.drain_rtc_outputs(&cfg).await;
@@ -1634,6 +2371,22 @@ pub async fn run_webrtc_host_loop(
         } // end inner select loop
 
         if !should_exit_permanently {
+            if let Some(mut old) = active_session.take() {
+                let old_sid = old.session_id.clone();
+                old.shutdown_cleanly();
+                guard.remove_session(&old_sid);
+                emit_sidecar_event(&SidecarEvent::SessionState {
+                    session_id: None,
+                    state: "idle".to_string(),
+                    peer_name: None,
+                    mode: None,
+                    reason: Some("signaling_disconnected".to_string()),
+                });
+            }
+            if let Some((pid, _, _)) = pending_peer.take() {
+                guard.remove_session(&pid);
+            }
+            pending_ice_candidates.clear();
             emit_sidecar_event(&SidecarEvent::SignalingState {
                 connected: false,
                 detail: format!("reconnecting:{reconnect_delay_secs}s"),
@@ -1719,5 +2472,16 @@ mod tests {
         let id = HostIdentity::generate_new();
         assert_eq!(BASE64_STD.decode(&id.private_key_b64).unwrap().len(), 32);
         assert_eq!(BASE64_STD.decode(&id.public_key_b64).unwrap().len(), 32);
+    }
+
+    #[test]
+    fn extract_relay_candidate_ip_detects_turn_relay_only() {
+        let relay = "a=candidate:1 1 udp 16777215 203.0.113.50 55123 typ relay raddr 192.168.1.5 rport 5000";
+        let host = "a=candidate:2 1 udp 2122260223 192.168.1.5 5000 typ host";
+        assert_eq!(
+            extract_relay_candidate_ip(relay),
+            Some("203.0.113.50".parse().unwrap())
+        );
+        assert_eq!(extract_relay_candidate_ip(host), None);
     }
 }

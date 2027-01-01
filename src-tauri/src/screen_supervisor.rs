@@ -13,6 +13,7 @@ use myserver_stream_proto::signaling::MonitorInfo;
 use myserver_stream_proto::telemetry::StreamStatsSnapshot;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -26,6 +27,8 @@ pub struct PendingConfirmInfo {
     pub client_name: String,
     pub mode: PermissionMode,
 }
+
+const MAX_SIDECAR_LOG_LINES: usize = 120;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScreenHostStatus {
@@ -46,6 +49,8 @@ pub struct ScreenHostStatus {
     pub uipi_warning: Option<String>,
     pub last_error: Option<String>,
     pub always_on: bool,
+    #[serde(default)]
+    pub recent_logs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -188,6 +193,28 @@ struct SidecarHandle {
 struct SupervisorInner {
     process: Option<SidecarHandle>,
     status: ScreenHostStatus,
+    recent_logs: VecDeque<String>,
+    intentional_stop: bool,
+    restart_attempts: u32,
+    last_start_opts: ScreenHostStartOptions,
+}
+
+fn push_sidecar_log(inner: &Arc<Mutex<SupervisorInner>>, level: &str, message: &str) {
+    let ts_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let clean: String = message.trim().chars().take(240).collect();
+    if clean.is_empty() {
+        return;
+    }
+    let line = format!("[{ts_sec}] [{level}] {clean}");
+    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.recent_logs.len() >= MAX_SIDECAR_LOG_LINES {
+        guard.recent_logs.pop_front();
+    }
+    guard.recent_logs.push_back(line);
+    guard.status.recent_logs = guard.recent_logs.iter().cloned().collect();
 }
 
 #[derive(Clone, Default)]
@@ -352,8 +379,13 @@ impl ScreenSupervisorState {
     }
 
     pub fn stop_host(&self, app: Option<&AppHandle>, reason: &str) {
+        let is_restart = reason == "restart";
         let handle_opt = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if !is_restart {
+                guard.intentional_stop = true;
+                guard.restart_attempts = 0;
+            }
             let taken = guard.process.take();
             guard.status.running = false;
             guard.status.pid = None;
@@ -369,6 +401,9 @@ impl ScreenSupervisorState {
             }
             taken
         };
+        if !is_restart {
+            push_sidecar_log(&self.inner, "INFO", &format!("stop_host ({reason})"));
+        }
 
         if let Some(mut handle) = handle_opt {
             if let Some(mut stdin) = handle.stdin.take() {
@@ -474,12 +509,19 @@ impl ScreenSupervisorState {
 
         let status_snapshot = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut saved_opts = opts.clone();
+            // Never cache bearer tokens across restarts; resolve fresh tokens from BackendProxyState.
+            saved_opts.bearer_token = None;
+            guard.last_start_opts = saved_opts;
+            guard.intentional_stop = false;
+            let preserved_logs = guard.recent_logs.iter().cloned().collect();
             guard.status = ScreenHostStatus {
                 running: true,
                 pid: Some(pid),
                 device_id: device_id.clone(),
                 session_state: "starting".to_string(),
                 always_on: is_always_on_enabled(),
+                recent_logs: preserved_logs,
                 ..ScreenHostStatus::default()
             };
             guard.process = Some(SidecarHandle {
@@ -489,8 +531,9 @@ impl ScreenSupervisorState {
                 _job: job_guard,
             });
             guard.status.always_on = is_always_on_enabled();
-        guard.status.clone()
+            guard.status.clone()
         };
+        push_sidecar_log(&self.inner, "INFO", &format!("started myserver-screen PID {pid}"));
 
         if let Some(out) = stdout {
             let inner_ref = self.inner.clone();
@@ -508,17 +551,138 @@ impl ScreenSupervisorState {
                             continue;
                         }
                         if let Ok(ev) = serde_json::from_str::<SidecarEvent>(trimmed) {
+                            match &ev {
+                                SidecarEvent::Error { message } => {
+                                    push_sidecar_log(&inner_ref, "ERROR", message);
+                                }
+                                SidecarEvent::SignalingState { connected, detail } => {
+                                    push_sidecar_log(
+                                        &inner_ref,
+                                        "SIG",
+                                        &format!("connected={connected} detail={detail}"),
+                                    );
+                                }
+                                SidecarEvent::SessionState { state, reason, .. } => {
+                                    push_sidecar_log(
+                                        &inner_ref,
+                                        "SESS",
+                                        &format!(
+                                            "state={state} reason={}",
+                                            reason.as_deref().unwrap_or("-")
+                                        ),
+                                    );
+                                }
+                                SidecarEvent::SecureDesktopWarning { active, reason } => {
+                                    push_sidecar_log(
+                                        &inner_ref,
+                                        "WARN",
+                                        &format!("secure_desktop={active} {reason}"),
+                                    );
+                                }
+                                SidecarEvent::UipiWarning { active, message } => {
+                                    push_sidecar_log(
+                                        &inner_ref,
+                                        "WARN",
+                                        &format!("uipi={active} {message}"),
+                                    );
+                                }
+                                _ => {}
+                            }
                             apply_sidecar_event(&inner_ref, &ev);
                             if let Ok(val) = serde_json::to_value(&ev) {
                                 emit_backend_event(&app_clone, "myserver:screen-host-event", &val);
                             }
+                        } else {
+                            push_sidecar_log(&inner_ref, "STDOUT", trimmed);
                         }
                     }
-                    let mut guard = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.status.running = false;
-                    guard.status.pid = None;
-                    guard.status.signaling_connected = false;
-                    guard.status.pending_confirm = None;
+                    let schedule_restart = {
+                        let mut guard = inner_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        let was_same_pid = guard.status.pid == Some(pid);
+                        if was_same_pid {
+                            guard.process = None;
+                            guard.status.running = false;
+                            guard.status.pid = None;
+                            guard.status.signaling_connected = false;
+                            guard.status.pending_confirm = None;
+                        }
+                        if was_same_pid
+                            && !guard.intentional_stop
+                            && guard.status.session_state != "revoked"
+                            && is_always_on_enabled()
+                            && guard.restart_attempts < 6
+                        {
+                            let steps_secs = [2u64, 4, 8, 15, 30, 30];
+                            let idx = (guard.restart_attempts as usize).min(steps_secs.len() - 1);
+                            guard.restart_attempts = guard.restart_attempts.saturating_add(1);
+                            Some((
+                                steps_secs[idx],
+                                guard.restart_attempts,
+                                guard.last_start_opts.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((delay_secs, attempt, retry_opts)) = schedule_restart {
+                        push_sidecar_log(
+                            &inner_ref,
+                            "WARN",
+                            &format!(
+                                "myserver-screen PID {pid} exited unexpectedly; auto-restarting in {delay_secs}s (attempt {attempt}/6)"
+                            ),
+                        );
+                        let inner_restart = inner_ref.clone();
+                        let app_restart = app_clone.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(delay_secs)).await;
+                            let should_proceed = {
+                                let guard = inner_restart.lock().unwrap_or_else(|e| e.into_inner());
+                                !guard.intentional_stop
+                                    && !guard.status.running
+                                    && is_always_on_enabled()
+                            };
+                            if !should_proceed {
+                                return;
+                            }
+                            let Some(sup) = app_restart.try_state::<ScreenSupervisorState>() else {
+                                return;
+                            };
+                            match resolve_backend_connection(
+                                &app_restart,
+                                retry_opts.backend_base_url.clone(),
+                                None,
+                                retry_opts.device_id.clone(),
+                                retry_opts.device_name.clone(),
+                            )
+                            .await
+                            {
+                                Ok((base_url, token, dev_id, dev_name)) => {
+                                    if let Err(err) = sup.start_host_with_config(
+                                        &app_restart,
+                                        base_url,
+                                        token,
+                                        dev_id,
+                                        dev_name,
+                                        retry_opts,
+                                    ) {
+                                        push_sidecar_log(
+                                            &inner_restart,
+                                            "ERROR",
+                                            &format!("auto-restart failed: {err}"),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    push_sidecar_log(
+                                        &inner_restart,
+                                        "ERROR",
+                                        &format!("auto-restart token refresh failed: {err}"),
+                                    );
+                                }
+                            }
+                        });
+                    }
                 })
                 .ok();
         }
@@ -539,6 +703,7 @@ impl ScreenSupervisorState {
                             continue;
                         }
                         crate::trace_log(&format!("myserver-screen stderr: {trimmed}"));
+                        push_sidecar_log(&inner_ref, "STDERR", trimmed);
                         let msg = trimmed.chars().take(240).collect::<String>();
                         let ev = SidecarEvent::Error {
                             message: msg.clone(),
@@ -572,6 +737,9 @@ fn apply_sidecar_event(inner: &Arc<Mutex<SupervisorInner>>, ev: &SidecarEvent) {
         }
         SidecarEvent::SignalingState { connected, detail } => {
             guard.status.signaling_connected = *connected;
+            if *connected {
+                guard.restart_attempts = 0;
+            }
             if !connected && detail == "stopped" {
                 guard.status.session_state = "idle".to_string();
             }
@@ -1053,12 +1221,8 @@ pub async fn screen_host_revoke_trusted_peer(
             .unwrap_or("Revoke failed");
         return Err(format!("HTTP {}: {msg}", status.as_u16()));
     }
-    if let Some(active_sid) = state.snapshot().active_session_id {
-        let _ = state.send_command(&SidecarCommand::KickSession {
-            session_id: active_sid,
-            reason: Some("trusted_peer_revoked".to_string()),
-        });
-    }
+    // Backend `_kick_sessions_for_pair` emits targeted `session_kick` only for the revoked peer.
+    let _ = state;
     Ok(val)
 }
 
@@ -1110,5 +1274,17 @@ mod tests {
             },
         );
         assert!(inner.lock().unwrap().status.pending_confirm.is_none());
+    }
+
+    #[test]
+    fn push_sidecar_log_caps_at_max_lines() {
+        let inner = Arc::new(Mutex::new(SupervisorInner::default()));
+        for i in 0..(MAX_SIDECAR_LOG_LINES + 25) {
+            push_sidecar_log(&inner, "INFO", &format!("line {i}"));
+        }
+        let guard = inner.lock().unwrap();
+        assert_eq!(guard.recent_logs.len(), MAX_SIDECAR_LOG_LINES);
+        assert_eq!(guard.status.recent_logs.len(), MAX_SIDECAR_LOG_LINES);
+        assert!(guard.status.recent_logs.last().unwrap().contains(&format!("line {}", MAX_SIDECAR_LOG_LINES + 24)));
     }
 }

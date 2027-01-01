@@ -16202,8 +16202,9 @@
       display: flex;
       flex-direction: column;
       gap: 6px;
-      padding: 10px 10px 10px;
+      padding: 0 10px 10px;
       border-top: 1px solid var(--line);
+      padding-top: 10px;
     }
     #desktopTargetPickerModal .dtp-account-devices .dtp-device-btn {
       border-radius: 13px !important;
@@ -16593,10 +16594,10 @@
       color: var(--ink-muted);
     }
   </style>
-  <link rel="stylesheet" href="./static/vendor/music-player.css?v=3.8.12">
-  <link rel="stylesheet" href="./static/vendor/doc-scanner.css?v=3.8.27">
-  <link rel="stylesheet" href="./static/vendor/video-player.css?v=3.8.12">
-  <link rel="stylesheet" href="./static/vendor/screen-stream.css?v=3.8.27">
+  <link rel="stylesheet" href="./static/vendor/music-player.css?v=3.8.28">
+  <link rel="stylesheet" href="./static/vendor/doc-scanner.css?v=3.8.28">
+  <link rel="stylesheet" href="./static/vendor/video-player.css?v=3.8.28">
+  <link rel="stylesheet" href="./static/vendor/screen-stream.css?v=3.8.28">
   <script>window.__MYSERVER_DESKTOP_SHELL__ = true;</script>
   <link rel="stylesheet" href="./desktop-modules.css">
   <script src="./desktop-bridge.js"></script>
@@ -18145,11 +18146,11 @@
                   <h2 id="hdrSetUpdates" class="t-heading" style="margin:0; font-size:15px;">Updates</h2>
                 </div>
               </div>
-              <span class="status-pill neutral mono" id="settingsBackendVersionChip">v3.8.12</span>
+              <span class="status-pill neutral mono" id="settingsBackendVersionChip">v3.8.28</span>
             </div>
             <div class="sheet-field-group">
               <div class="sheet-field-head">
-                <div class="switch-info"><strong>My-Server Backend</strong><span id="v3SettingsVerText">v3.8.12 · Running live</span></div>
+                <div class="switch-info"><strong>My-Server Backend</strong><span id="v3SettingsVerText">v3.8.28 · Running live</span></div>
               </div>
               <div id="settingsBackendUpdateBtns" class="settings-btn-flex-row">
                 <button type="button" class="btn-sm primary" id="btnSettingsCheckBackendUpdate" onclick="settingsCheckBackendUpdate()">Check Update</button>
@@ -35605,7 +35606,7 @@
         : '';
       const srvVer = (typeof dashboardSummary !== 'undefined' && dashboardSummary && dashboardSummary.version)
         ? String(dashboardSummary.version)
-        : (document.getElementById('settingsBackendVersionChip')?.textContent || '3.8.12').replace(/^v/i, '');
+        : (document.getElementById('settingsBackendVersionChip')?.textContent || '3.8.28').replace(/^v/i, '');
       return {
         device_id: devId,
         device_name: desktopName || osLabel,
@@ -44153,7 +44154,7 @@
           if (res.status === 401) return;
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const data = await res.json();
-          const curVer = data.current_version || (dashboardSummary && dashboardSummary.version) || '3.8.12';
+          const curVer = data.current_version || (dashboardSummary && dashboardSummary.version) || '3.8.28';
           if (chip) chip.textContent = `v${curVer}`;
           if (data.status !== 'ok') {
             if (!silent && detail) detail.textContent = `v${curVer} · Offline / check failed`;
@@ -44181,7 +44182,7 @@
         } else if (!silent) {
           const res = await authFetch(`${backendOrigin}/api/v1/dashboard/summary`);
           const data = res.ok ? await res.json() : null;
-          const curVer = (data && data.version) || (dashboardSummary && dashboardSummary.version) || '3.8.12';
+          const curVer = (data && data.version) || (dashboardSummary && dashboardSummary.version) || '3.8.28';
           if (chip) chip.textContent = `v${curVer}`;
           if (detail) detail.textContent = `v${curVer} · Running live (admin required for OTA)`;
           if (updBtn) updBtn.style.display = 'none';
@@ -47437,9 +47438,9 @@
     <div class="ms-toast-box" id="msToastBox" aria-live="polite"></div>
   </div>
   <script src="./desktop-modules.js"></script>
-  <script src="./static/vendor/music-player.js?v=3.8.12"></script>
-  <script src="./static/vendor/doc-scanner.js?v=3.8.27"></script>
-  <script src="./static/vendor/video-player.js?v=3.8.12"></script>
-  <script src="./static/vendor/screen-stream.js?v=3.8.27"></script>
+  <script src="./static/vendor/music-player.js?v=3.8.28"></script>
+  <script src="./static/vendor/doc-scanner.js?v=3.8.28"></script>
+  <script src="./static/vendor/video-player.js?v=3.8.28"></script>
+  <script src="./static/vendor/screen-stream.js?v=3.8.28"></script>
 </body>
 </html>

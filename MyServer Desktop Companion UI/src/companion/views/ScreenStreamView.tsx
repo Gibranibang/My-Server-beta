@@ -48,6 +48,7 @@ interface ScreenHostStatus {
   uipi_warning?: string | null
   last_error?: string | null
   always_on?: boolean
+  recent_logs?: string[]
 }
 
 interface TrustedPeer {
@@ -359,6 +360,17 @@ export default function ScreenStreamView(_props: ViewProps) {
               <p className="mt-2 rounded-control bg-danger-soft px-2.5 py-1.5 text-micro text-danger-ink">
                 {status.last_error}
               </p>
+            )}
+
+            {status?.recent_logs && status.recent_logs.length > 0 && (
+              <details className="mt-2 rounded-control bg-surface-sunken px-2.5 py-1.5">
+                <summary className="cursor-pointer select-none text-micro font-medium text-ink-muted">
+                  {isId ? `Log Sidecar (${status.recent_logs.length})` : `Sidecar Logs (${status.recent_logs.length})`}
+                </summary>
+                <pre className="mt-1.5 max-h-36 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[10px] leading-relaxed text-ink-muted">
+                  {status.recent_logs.slice(-40).join("\n")}
+                </pre>
+              </details>
             )}
 
             <label className="mt-2.5 flex cursor-pointer items-center justify-between gap-2 rounded-control bg-surface-sunken px-2.5 py-2">

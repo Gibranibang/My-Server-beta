@@ -120,7 +120,8 @@ impl BitrateController {
         self.min_kbps = min_kbps;
         self.max_kbps = max_kbps;
         let eff_max = self.effective_max_kbps();
-        self.current_kbps = start_kbps.clamp(self.min_kbps.min(eff_max), eff_max);
+        let eff_min = self.effective_min_kbps();
+        self.current_kbps = start_kbps.clamp(eff_min, eff_max);
         self.current_kbps
     }
 
@@ -128,7 +129,8 @@ impl BitrateController {
         let clamped = cap_kbps.clamp(400, 50_000);
         self.user_cap_kbps = Some(clamped);
         let eff_max = self.effective_max_kbps();
-        self.current_kbps = self.current_kbps.min(eff_max).max(self.min_kbps.min(eff_max));
+        let eff_min = self.effective_min_kbps();
+        self.current_kbps = self.current_kbps.clamp(eff_min, eff_max);
         self.current_kbps
     }
 
@@ -136,6 +138,15 @@ impl BitrateController {
         match self.user_cap_kbps {
             Some(cap) => self.max_kbps.min(cap).max(400),
             None => self.max_kbps,
+        }
+    }
+
+    fn effective_min_kbps(&self) -> u32 {
+        let eff_max = self.effective_max_kbps();
+        match self.user_cap_kbps {
+            // Allow ABR to drop below a user preset cap during packet loss/high RTT.
+            Some(_) => self.min_kbps.min(eff_max / 2).max(400).min(eff_max),
+            None => self.min_kbps.min(eff_max),
         }
     }
 
@@ -149,7 +160,7 @@ impl BitrateController {
 
     pub fn on_network_sample(&mut self, packet_loss_pct: f32, net_rtt_ms: f32) -> u32 {
         let eff_max = self.effective_max_kbps();
-        let eff_min = self.min_kbps.min(eff_max);
+        let eff_min = self.effective_min_kbps();
         if packet_loss_pct >= 5.0 || net_rtt_ms >= 250.0 {
             let reduced = ((self.current_kbps as f32) * 0.75).round() as u32;
             self.current_kbps = reduced.clamp(eff_min, eff_max);

@@ -13,8 +13,36 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureBackendKind {
     DxgiDuplication,
+    WindowCapture,
     WgcFallback,
     SyntheticTest,
+}
+
+pub const WINDOW_SOURCE_PREFIX: &str = "win:";
+
+/// Returns true if a stream source ID refers to an application window (`win:0x...`).
+pub fn is_window_source(source_id: &str) -> bool {
+    source_id.trim().starts_with(WINDOW_SOURCE_PREFIX)
+}
+
+/// Formats a Win32 `HWND` as a stable hex stream source ID.
+pub fn format_window_source_id(hwnd: isize) -> String {
+    format!("{WINDOW_SOURCE_PREFIX}0x{:x}", hwnd as usize)
+}
+
+/// Parses a `win:0x...` stream source ID back into a non-zero `HWND` integer value.
+pub fn parse_window_hwnd(source_id: &str) -> Option<isize> {
+    let trimmed = source_id.trim();
+    let rest = trimmed.strip_prefix(WINDOW_SOURCE_PREFIX)?;
+    let hex = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))
+        .unwrap_or(rest);
+    let val = usize::from_str_radix(hex, 16).ok()?;
+    if val == 0 {
+        return None;
+    }
+    Some(val as isize)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -387,7 +415,7 @@ mod win {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows::core::{BOOL, Interface};
-    use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HMODULE, LPARAM, RECT};
+    use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HMODULE, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
         D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
@@ -410,9 +438,117 @@ mod win {
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, UOI_NAME,
     };
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetCursorPos, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic,
+        IsWindowVisible, GWL_EXSTYLE, MONITORINFOF_PRIMARY, WS_EX_TOOLWINDOW,
+    };
 
     const DESKTOP_READOBJECTS_FLAG: u32 = 0x0001;
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    const MAX_CAPTURABLE_WINDOWS: usize = 24;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrintWindow(hwnd: HWND, hdcblt: HDC, nflags: u32) -> BOOL;
+    }
+
+    unsafe extern "system" fn enum_window_proc(hwnd: HWND, data: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(data.0 as *mut Vec<MonitorInfo>) };
+        if list.len() >= MAX_CAPTURABLE_WINDOWS {
+            return BOOL(0);
+        }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+        if (ex_style & (WS_EX_TOOLWINDOW.0 as i32)) != 0 {
+            return BOOL(1);
+        }
+        let mut title_buf = [0u16; 256];
+        let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        if title_len <= 0 {
+            return BOOL(1);
+        }
+        let raw_title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("Program Manager")
+            || trimmed.eq_ignore_ascii_case("Windows Input Experience")
+        {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return BOOL(1);
+        }
+        let raw_w = rect.right.saturating_sub(rect.left);
+        let raw_h = rect.bottom.saturating_sub(rect.top);
+        if raw_w < 120 || raw_h < 80 {
+            return BOOL(1);
+        }
+        let w = (raw_w as u32) & !1;
+        let h = (raw_h as u32) & !1;
+        let label_title: String = trimmed.chars().take(52).collect();
+        let id = format_window_source_id(hwnd.0 as isize);
+        list.push(MonitorInfo {
+            id,
+            name: format!("[App] {label_title}"),
+            width: w.max(64),
+            height: h.max(64),
+            x: rect.left,
+            y: rect.top,
+            dpi_scale: 100,
+            is_primary: false,
+        });
+        BOOL(1)
+    }
+
+    pub fn enumerate_capturable_windows() -> Vec<MonitorInfo> {
+        let mut list: Vec<MonitorInfo> = Vec::new();
+        let ptr = (&mut list as *mut Vec<MonitorInfo>) as isize;
+        let _ = unsafe { EnumWindows(Some(enum_window_proc), LPARAM(ptr)) };
+        list
+    }
+
+    pub fn enumerate_stream_sources() -> Vec<MonitorInfo> {
+        let mut sources = enumerate_monitors();
+        sources.extend(enumerate_capturable_windows());
+        sources
+    }
+
+    fn query_window_monitor_info(hwnd_val: isize) -> Option<MonitorInfo> {
+        let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return None;
+        }
+        let raw_w = rect.right.saturating_sub(rect.left);
+        let raw_h = rect.bottom.saturating_sub(rect.top);
+        if raw_w < 64 || raw_h < 64 {
+            return None;
+        }
+        let mut title_buf = [0u16; 256];
+        let title_len = unsafe { GetWindowTextW(hwnd, &mut title_buf) };
+        let label_title = if title_len > 0 {
+            let t = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+            t.trim().chars().take(52).collect::<String>()
+        } else {
+            "Window".to_string()
+        };
+        Some(MonitorInfo {
+            id: format_window_source_id(hwnd_val),
+            name: format!("[App] {label_title}"),
+            width: ((raw_w as u32) & !1).max(64),
+            height: ((raw_h as u32) & !1).max(64),
+            x: rect.left,
+            y: rect.top,
+            dpi_scale: 100,
+            is_primary: false,
+        })
+    }
 
     fn utf16_z_to_string(buf: &[u16]) -> String {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -539,6 +675,8 @@ mod win {
         config: CaptureConfig,
         monitors: Vec<MonitorInfo>,
         active_monitor: MonitorInfo,
+        active_window_hwnd: Option<isize>,
+        last_cursor: Option<CursorShapeState>,
         backend: CaptureBackendKind,
         dxgi: Option<DxgiDuplicationState>,
         backoff: RecoveryBackoff,
@@ -557,6 +695,8 @@ mod win {
                 config,
                 monitors,
                 active_monitor,
+                active_window_hwnd: None,
+                last_cursor: None,
                 backend: CaptureBackendKind::WgcFallback,
                 dxgi: None,
                 backoff: RecoveryBackoff::new(),
@@ -574,6 +714,9 @@ mod win {
         }
 
         pub fn adapter_name(&self) -> &str {
+            if self.active_window_hwnd.is_some() {
+                return "WindowCapture/PrintWindow";
+            }
             self.dxgi
                 .as_ref()
                 .map(|d| d.adapter_name.as_str())
@@ -582,6 +725,12 @@ mod win {
 
         pub fn monitors(&self) -> &[MonitorInfo] {
             &self.monitors
+        }
+
+        pub fn stream_sources(&self) -> Vec<MonitorInfo> {
+            let mut sources = self.monitors.clone();
+            sources.extend(enumerate_capturable_windows());
+            sources
         }
 
         pub fn active_monitor(&self) -> &MonitorInfo {
@@ -594,12 +743,26 @@ mod win {
 
         pub fn refresh_monitors(&mut self) -> Vec<MonitorInfo> {
             self.monitors = enumerate_monitors();
-            self.active_monitor = pick_monitor(&self.monitors, Some(&self.active_monitor.id));
+            if self.active_window_hwnd.is_none() {
+                self.active_monitor = pick_monitor(&self.monitors, Some(&self.active_monitor.id));
+            }
             self.monitors.clone()
         }
 
         pub fn select_monitor(&mut self, monitor_id: &str) -> Result<MonitorInfo, CaptureError> {
             self.config.monitor_id = Some(monitor_id.to_string());
+            if let Some(hwnd_val) = parse_window_hwnd(monitor_id) {
+                let win_info = query_window_monitor_info(hwnd_val)
+                    .ok_or_else(|| CaptureError(format!("Window source '{monitor_id}' is unavailable")))?;
+                self.monitors = enumerate_monitors();
+                self.dxgi = None;
+                self.next_dxgi_retry_ms = 0;
+                self.active_window_hwnd = Some(hwnd_val);
+                self.active_monitor = win_info.clone();
+                self.backend = CaptureBackendKind::WindowCapture;
+                return Ok(win_info);
+            }
+            self.active_window_hwnd = None;
             self.monitors = enumerate_monitors();
             let picked = pick_monitor(&self.monitors, Some(monitor_id));
             self.active_monitor = picked.clone();
@@ -723,12 +886,144 @@ mod win {
             let latest = enumerate_monitors();
             if monitor_signature(&latest) != monitor_signature(&self.monitors) {
                 self.monitors = latest;
-                self.active_monitor = pick_monitor(&self.monitors, Some(&self.active_monitor.id));
-                self.dxgi = None;
-                self.next_dxgi_retry_ms = 0;
-                return Some(self.monitors.clone());
+                if self.active_window_hwnd.is_none() {
+                    self.active_monitor = pick_monitor(&self.monitors, Some(&self.active_monitor.id));
+                    self.dxgi = None;
+                    self.next_dxgi_retry_ms = 0;
+                }
+                return Some(self.stream_sources());
             }
             None
+        }
+
+        fn capture_window_frame_into(
+            &mut self,
+            hwnd_val: isize,
+            now_ms: u64,
+            recycle_buf: Option<Vec<u8>>,
+        ) -> Result<CaptureEvent, CaptureError> {
+            let started = Instant::now();
+            let Some(win_info) = query_window_monitor_info(hwnd_val) else {
+                // Window closed or minimized; gracefully return to primary display capture.
+                self.active_window_hwnd = None;
+                self.monitors = enumerate_monitors();
+                self.active_monitor = pick_monitor(&self.monitors, None);
+                self.dxgi = None;
+                self.next_dxgi_retry_ms = 0;
+                self.backend = CaptureBackendKind::WgcFallback;
+                return Ok(CaptureEvent::MonitorsChanged(self.stream_sources()));
+            };
+
+            let resized = win_info.width != self.active_monitor.width
+                || win_info.height != self.active_monitor.height;
+            self.active_monitor = win_info.clone();
+            if resized {
+                return Ok(CaptureEvent::MonitorsChanged(self.stream_sources()));
+            }
+
+            let w = win_info.width;
+            let h = win_info.height;
+            let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+            let screen_dc = unsafe { GetDC(None) };
+            if screen_dc.is_invalid() {
+                return Err(CaptureError("GetDC(None) failed for window capture".to_string()));
+            }
+            let mem_dc = unsafe { CreateCompatibleDC(Some(screen_dc)) };
+            if mem_dc.is_invalid() {
+                let _ = unsafe { ReleaseDC(None, screen_dc) };
+                return Err(CaptureError("CreateCompatibleDC failed for window capture".to_string()));
+            }
+            let bmp = unsafe { CreateCompatibleBitmap(screen_dc, w as i32, h as i32) };
+            if bmp.is_invalid() {
+                let _ = unsafe { DeleteDC(mem_dc) };
+                let _ = unsafe { ReleaseDC(None, screen_dc) };
+                return Err(CaptureError("CreateCompatibleBitmap failed for window capture".to_string()));
+            }
+
+            let old = unsafe { SelectObject(mem_dc, bmp.into()) };
+            let printed = unsafe { PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) }.as_bool();
+            let blit_ok = if printed {
+                true
+            } else {
+                unsafe {
+                    BitBlt(
+                        mem_dc,
+                        0,
+                        0,
+                        w as i32,
+                        h as i32,
+                        Some(screen_dc),
+                        win_info.x,
+                        win_info.y,
+                        SRCCOPY,
+                    )
+                }
+                .is_ok()
+            };
+
+            let total_bytes = (w as usize) * (h as usize) * 4;
+            let mut bgra = recycle_buf.unwrap_or_else(|| Vec::with_capacity(total_bytes));
+            if bgra.len() != total_bytes {
+                bgra.resize(total_bytes, 0);
+            }
+            let mut bi = BITMAPINFO::default();
+            bi.bmiHeader = BITMAPINFOHEADER {
+                biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            };
+
+            let rows = if blit_ok {
+                unsafe {
+                    GetDIBits(
+                        mem_dc,
+                        bmp,
+                        0,
+                        h,
+                        Some(bgra.as_mut_ptr() as *mut core::ffi::c_void),
+                        &mut bi,
+                        DIB_RGB_COLORS,
+                    )
+                }
+            } else {
+                0
+            };
+
+            unsafe {
+                SelectObject(mem_dc, old);
+                let _ = DeleteObject(bmp.into());
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+            }
+
+            if rows == 0 {
+                return Err(CaptureError("Window capture PrintWindow/BitBlt failed".to_string()));
+            }
+
+            if let Some(mut cur) = self.last_cursor.clone() {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    cur.visible = true;
+                    cur.x = pt.x.saturating_sub(win_info.x);
+                    cur.y = pt.y.saturating_sub(win_info.y);
+                    composite_cursor_bgra(&mut bgra, w, h, w * 4, &cur);
+                }
+            }
+
+            self.idle_tracker.on_frame(now_ms);
+            Ok(CaptureEvent::Frame(CapturedFrame {
+                width: w,
+                height: h,
+                stride: w * 4,
+                bgra,
+                capture_ms: started.elapsed().as_secs_f32() * 1000.0,
+                captured_at_ms: now_ms,
+                monitor_id: win_info.id,
+            }))
         }
 
         pub fn capture_next_into(
@@ -757,6 +1052,10 @@ mod win {
                     active: false,
                     reason: String::new(),
                 });
+            }
+
+            if let Some(hwnd_val) = self.active_window_hwnd {
+                return self.capture_window_frame_into(hwnd_val, now_ms, recycle_buf);
             }
 
             if let Some(monitors) = self.maybe_detect_monitor_hotplug(now_ms, false) {
@@ -985,8 +1284,16 @@ mod win {
             }
             bgra.copy_from_slice(&state.clean_bgra);
             composite_cursor_bgra(&mut bgra, desc.Width, desc.Height, row_bytes as u32, &state.cursor);
+            let cursor_snapshot = if state.cursor.width > 0 && !state.cursor.data.is_empty() {
+                Some(state.cursor.clone())
+            } else {
+                None
+            };
 
             self.backoff.reset();
+            if cursor_snapshot.is_some() {
+                self.last_cursor = cursor_snapshot;
+            }
             Ok(Some(CapturedFrame {
                 width: desc.Width,
                 height: desc.Height,
@@ -1106,6 +1413,14 @@ mod win {
         }]
     }
 
+    pub fn enumerate_capturable_windows() -> Vec<MonitorInfo> {
+        Vec::new()
+    }
+
+    pub fn enumerate_stream_sources() -> Vec<MonitorInfo> {
+        enumerate_monitors()
+    }
+
     pub fn is_secure_desktop_active() -> Option<String> {
         None
     }
@@ -1140,6 +1455,10 @@ mod win {
 
         pub fn monitors(&self) -> &[MonitorInfo] {
             &self.monitors
+        }
+
+        pub fn stream_sources(&self) -> Vec<MonitorInfo> {
+            self.monitors.clone()
         }
 
         pub fn active_monitor(&self) -> &MonitorInfo {
@@ -1228,7 +1547,10 @@ pub fn pick_monitor(monitors: &[MonitorInfo], requested_id: Option<&str>) -> Mon
     })
 }
 
-pub use win::{enumerate_monitors, is_secure_desktop_active, DesktopCapturer};
+pub use win::{
+    enumerate_capturable_windows, enumerate_monitors, enumerate_stream_sources,
+    is_secure_desktop_active, DesktopCapturer,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1367,5 +1689,15 @@ mod tests {
         assert_eq!(monitor_signature(&a), monitor_signature(&b));
         b[0].width = 2560;
         assert_ne!(monitor_signature(&a), monitor_signature(&b));
+    }
+
+    #[test]
+    fn window_source_id_round_trips_and_rejects_invalid() {
+        let id = format_window_source_id(0x12AB34);
+        assert!(is_window_source(&id));
+        assert_eq!(parse_window_hwnd(&id), Some(0x12AB34));
+        assert!(!is_window_source("PRIMARY"));
+        assert_eq!(parse_window_hwnd("PRIMARY"), None);
+        assert_eq!(parse_window_hwnd("win:0x0"), None);
     }
 }

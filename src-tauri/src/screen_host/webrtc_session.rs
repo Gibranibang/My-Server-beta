@@ -9,8 +9,8 @@
 
 use super::audio_wasapi::{AudioConfig, WasapiLoopbackCapture};
 use super::capture_dxgi::{
-    enumerate_monitors, pick_monitor, CaptureConfig, CaptureEvent, CapturedFrame, DesktopCapturer,
-    VirtualDesktopBounds,
+    enumerate_monitors, enumerate_stream_sources, pick_monitor, CaptureConfig, CaptureEvent,
+    CapturedFrame, DesktopCapturer, VirtualDesktopBounds,
 };
 use super::encode_mft::{
     extract_sps_profile_idc, has_slice_nal, BitrateController, EncodedAccessUnit, EncoderConfig,
@@ -912,7 +912,7 @@ fn run_capture_worker(
     let init_mon = capturer.active_monitor().clone();
     let mut last_active_size = (init_mon.width, init_mon.height);
     let _ = event_tx.send(PipelineWorkerEvent::Monitors {
-        monitors: capturer.monitors().to_vec(),
+        monitors: capturer.stream_sources(),
         active_monitor: init_mon,
         virtual_bounds: capturer.virtual_bounds(),
     });
@@ -945,7 +945,7 @@ fn run_capture_worker(
             match capturer.select_monitor(&mon_id) {
                 Ok(picked) => {
                     let _ = event_tx.send(PipelineWorkerEvent::Monitors {
-                        monitors: capturer.monitors().to_vec(),
+                        monitors: capturer.stream_sources(),
                         active_monitor: picked.clone(),
                         virtual_bounds: capturer.virtual_bounds(),
                     });
@@ -1632,11 +1632,12 @@ async fn create_webrtc_session_from_offer(
     collect_relay_ips_from_sdp(offer_sdp, &mut remote_relay_ips);
 
     let monitors = enumerate_monitors();
+    let stream_sources = enumerate_stream_sources();
     let mon = pick_monitor(&monitors, cfg.monitor_id.as_deref());
     let vbounds = super::capture_dxgi::compute_virtual_bounds(&monitors);
 
     emit_sidecar_event(&SidecarEvent::Monitors {
-        monitors: monitors.clone(),
+        monitors: stream_sources.clone(),
         active_monitor_id: mon.id.clone(),
     });
 
@@ -1681,7 +1682,7 @@ async fn create_webrtc_session_from_offer(
         input_reliable_channel: None,
         telemetry_channel: None,
         pipeline,
-        monitors,
+        monitors: stream_sources,
         active_monitor: mon,
         encoder_vendor: HardwareVendor::FallbackStub,
         encoder_gpu_name: String::new(),
@@ -1721,10 +1722,11 @@ pub async fn run_webrtc_host_loop(
         host_pubkey_b64: identity.public_key_b64.clone(),
     });
 
-    let initial_monitors = super::capture_dxgi::enumerate_monitors();
-    let initial_active = super::capture_dxgi::pick_monitor(&initial_monitors, cfg.monitor_id.as_deref());
+    let initial_displays = super::capture_dxgi::enumerate_monitors();
+    let initial_sources = super::capture_dxgi::enumerate_stream_sources();
+    let initial_active = super::capture_dxgi::pick_monitor(&initial_displays, cfg.monitor_id.as_deref());
     emit_sidecar_event(&SidecarEvent::Monitors {
-        monitors: initial_monitors,
+        monitors: initial_sources,
         active_monitor_id: initial_active.id,
     });
 

@@ -34,6 +34,7 @@ pub enum ViewerHookAction {
         matched_fg: bool,
         blocked: bool,
     },
+    Status(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +95,8 @@ mod imp {
     const GA_ROOT: u32 = 2;
     const GA_ROOTOWNER: u32 = 3;
     const GW_OWNER: u32 = 4;
+    const PM_NOREMOVE: u32 = 0;
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
     const VIEWER_DIAG_MAX_EVENTS: u32 = 30;
 
     const BIT_LWIN: u8 = 1u8 << 0;
@@ -103,6 +106,16 @@ mod imp {
     const BIT_ESC: u8 = 1u8 << 4;
     const BIT_SPACE: u8 = 1u8 << 5;
     const BIT_PRINTSCREEN: u8 = 1u8 << 6;
+
+    const MOD_LCTRL: u8 = 1u8 << 0;
+    const MOD_RCTRL: u8 = 1u8 << 1;
+    const MOD_LALT: u8 = 1u8 << 2;
+    const MOD_RALT: u8 = 1u8 << 3;
+    const MOD_LSHIFT: u8 = 1u8 << 4;
+    const MOD_RSHIFT: u8 = 1u8 << 5;
+    const MOD_CTRL_ANY: u8 = MOD_LCTRL | MOD_RCTRL;
+    const MOD_ALT_ANY: u8 = MOD_LALT | MOD_RALT;
+    const MOD_SHIFT_ANY: u8 = MOD_LSHIFT | MOD_RSHIFT;
 
     #[repr(C)]
     struct KbdLlHookStruct {
@@ -162,6 +175,13 @@ mod imp {
             wMsgFilterMin: u32,
             wMsgFilterMax: u32,
         ) -> i32;
+        fn PeekMessageW(
+            lpMsg: *mut Msg,
+            hWnd: *mut c_void,
+            wMsgFilterMin: u32,
+            wMsgFilterMax: u32,
+            wRemoveMsg: u32,
+        ) -> i32;
         fn TranslateMessage(lpMsg: *const Msg) -> i32;
         fn DispatchMessageW(lpMsg: *const Msg) -> isize;
         fn PostThreadMessageW(
@@ -194,14 +214,19 @@ mod imp {
     unsafe extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
         fn GetCurrentThreadId() -> u32;
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadPriority(hThread: *mut c_void, nPriority: i32) -> i32;
         fn GetLastError() -> u32;
     }
 
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static HOOK_SENDER: Mutex<Option<mpsc::SyncSender<ExplorerHotkeyEvent>>> = Mutex::new(None);
+    static VIEWER_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static VIEWER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static VIEWER_CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
     static VIEWER_HELD_MASK: AtomicU8 = AtomicU8::new(0);
+    static VIEWER_MOD_MASK: AtomicU8 = AtomicU8::new(0);
+    static VIEWER_FIRST_KEY_LOGGED: AtomicBool = AtomicBool::new(false);
     static VIEWER_DIAG_BUDGET: AtomicU32 = AtomicU32::new(0);
     static VIEWER_CAPTURE_LABEL: Mutex<String> = Mutex::new(String::new());
     static VIEWER_HOOK_SENDER: Mutex<Option<mpsc::SyncSender<ViewerHookAction>>> = Mutex::new(None);
@@ -315,6 +340,254 @@ mod imp {
         }
     }
 
+    fn stop_viewer_hook_thread() {
+        let tid = VIEWER_HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+
+    fn update_viewer_mod_mask(vk_code: u32, is_down: bool, is_up: bool) -> u8 {
+        let bit = if vk_code == VK_LCONTROL as u32 {
+            MOD_LCTRL
+        } else if vk_code == VK_RCONTROL as u32 {
+            MOD_RCTRL
+        } else if vk_code == VK_CONTROL as u32 {
+            MOD_LCTRL
+        } else if vk_code == VK_LMENU as u32 {
+            MOD_LALT
+        } else if vk_code == VK_RMENU as u32 {
+            MOD_RALT
+        } else if vk_code == VK_MENU as u32 {
+            MOD_LALT
+        } else if vk_code == VK_LSHIFT as u32 {
+            MOD_LSHIFT
+        } else if vk_code == VK_RSHIFT as u32 {
+            MOD_RSHIFT
+        } else if vk_code == VK_SHIFT as u32 {
+            MOD_LSHIFT
+        } else {
+            0
+        };
+        if bit != 0 {
+            if is_down {
+                return VIEWER_MOD_MASK.fetch_or(bit, Ordering::Relaxed) | bit;
+            } else if is_up {
+                return VIEWER_MOD_MASK.fetch_and(!bit, Ordering::Relaxed) & !bit;
+            }
+        }
+        VIEWER_MOD_MASK.load(Ordering::Relaxed)
+    }
+
+    unsafe extern "system" fn viewer_low_level_keyboard_proc(
+        n_code: i32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        if n_code < 0 || l_param == 0 || !VIEWER_CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+            return unsafe { CallNextHookEx(core::ptr::null_mut(), n_code, w_param, l_param) };
+        }
+        let kbd = unsafe { &*(l_param as *const KbdLlHookStruct) };
+        let target_hwnd = VIEWER_CAPTURE_HWND.load(Ordering::Relaxed);
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_val = fg as isize;
+        let matched_fg = is_target_foreground(fg, target_hwnd);
+        let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
+        let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
+
+        let mod_mask = update_viewer_mod_mask(kbd.vk_code, is_down, is_up);
+
+        if is_down && !VIEWER_FIRST_KEY_LOGGED.swap(true, Ordering::Relaxed) {
+            emit_viewer_action(ViewerHookAction::Diag {
+                vk_code: kbd.vk_code,
+                w_param,
+                flags: kbd.flags,
+                fg_hwnd: fg_val,
+                target_hwnd,
+                matched_fg,
+                blocked: false,
+            });
+        }
+
+        if matched_fg {
+            let ctrl_down = (mod_mask & MOD_CTRL_ANY) != 0
+                || unsafe { GetAsyncKeyState(VK_CONTROL) } < 0
+                || unsafe { GetAsyncKeyState(VK_LCONTROL) } < 0
+                || unsafe { GetAsyncKeyState(VK_RCONTROL) } < 0;
+            let alt_down = (mod_mask & MOD_ALT_ANY) != 0
+                || (kbd.flags & LLKHF_ALTDOWN) != 0
+                || unsafe { GetAsyncKeyState(VK_MENU) } < 0
+                || unsafe { GetAsyncKeyState(VK_LMENU) } < 0
+                || unsafe { GetAsyncKeyState(VK_RMENU) } < 0;
+            let shift_down = (mod_mask & MOD_SHIFT_ANY) != 0
+                || unsafe { GetAsyncKeyState(VK_SHIFT) } < 0
+                || unsafe { GetAsyncKeyState(VK_LSHIFT) } < 0
+                || unsafe { GetAsyncKeyState(VK_RSHIFT) } < 0;
+
+            if is_down && ctrl_down && alt_down && shift_down && kbd.vk_code == VK_Q {
+                VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+                maybe_emit_viewer_diag(
+                    kbd.vk_code,
+                    w_param,
+                    kbd.flags,
+                    fg_val,
+                    target_hwnd,
+                    true,
+                    true,
+                );
+                emit_viewer_action(ViewerHookAction::ShortcutQuit);
+                return 1;
+            }
+
+            if let Some((bit, scancode, extended, requires_alt)) =
+                map_viewer_system_key(kbd.vk_code)
+            {
+                if is_down {
+                    if !requires_alt || alt_down {
+                        VIEWER_HELD_MASK.fetch_or(bit, Ordering::SeqCst);
+                        maybe_emit_viewer_diag(
+                            kbd.vk_code,
+                            w_param,
+                            kbd.flags,
+                            fg_val,
+                            target_hwnd,
+                            true,
+                            true,
+                        );
+                        emit_viewer_action(ViewerHookAction::KeyScancode {
+                            scancode,
+                            pressed: true,
+                            extended,
+                        });
+                        return 1;
+                    }
+                } else if is_up {
+                    if (VIEWER_HELD_MASK.fetch_and(!bit, Ordering::SeqCst) & bit) != 0 {
+                        emit_viewer_action(ViewerHookAction::KeyScancode {
+                            scancode,
+                            pressed: false,
+                            extended,
+                        });
+                        return 1;
+                    }
+                }
+            }
+        } else {
+            VIEWER_HELD_MASK.store(0, Ordering::Relaxed);
+            VIEWER_MOD_MASK.store(0, Ordering::Relaxed);
+            if is_down && target_hwnd != 0 && map_viewer_system_key(kbd.vk_code).is_some() {
+                maybe_emit_viewer_diag(
+                    kbd.vk_code,
+                    w_param,
+                    kbd.flags,
+                    fg_val,
+                    target_hwnd,
+                    false,
+                    false,
+                );
+            }
+        }
+
+        unsafe { CallNextHookEx(core::ptr::null_mut(), n_code, w_param, l_param) }
+    }
+
+    fn start_viewer_hook_thread() {
+        stop_viewer_hook_thread();
+        std::thread::Builder::new()
+            .name("myserver-viewer-ll-hook".to_string())
+            .spawn(move || {
+                let tid = unsafe { GetCurrentThreadId() };
+                VIEWER_HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+
+                // Force creation of the thread message queue before installing WH_KEYBOARD_LL.
+                let mut init_msg = Msg {
+                    hwnd: core::ptr::null_mut(),
+                    message: 0,
+                    w_param: 0,
+                    l_param: 0,
+                    time: 0,
+                    pt: Point { x: 0, y: 0 },
+                    l_private: 0,
+                };
+                unsafe {
+                    PeekMessageW(&mut init_msg, core::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                }
+
+                let mut hook = unsafe {
+                    SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        viewer_low_level_keyboard_proc,
+                        core::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if hook.is_null() {
+                    let hmod = unsafe { GetModuleHandleW(core::ptr::null()) };
+                    hook = unsafe {
+                        SetWindowsHookExW(WH_KEYBOARD_LL, viewer_low_level_keyboard_proc, hmod, 0)
+                    };
+                }
+                if hook.is_null() {
+                    let err = unsafe { GetLastError() };
+                    emit_viewer_action(ViewerHookAction::Status(format!(
+                        "viewer_hook: SetWindowsHookExW FAILED err={} tid={}",
+                        err, tid
+                    )));
+                    let _ = VIEWER_HOOK_THREAD_ID.compare_exchange(
+                        tid,
+                        0,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    return;
+                }
+                emit_viewer_action(ViewerHookAction::Status(format!(
+                    "viewer_hook: SetWindowsHookExW installed ok hook={:?} tid={}",
+                    hook, tid
+                )));
+
+                let mut msg = Msg {
+                    hwnd: core::ptr::null_mut(),
+                    message: 0,
+                    w_param: 0,
+                    l_param: 0,
+                    time: 0,
+                    pt: Point { x: 0, y: 0 },
+                    l_private: 0,
+                };
+                let mut loop_ret;
+                loop {
+                    loop_ret = unsafe { GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) };
+                    if loop_ret <= 0 {
+                        break;
+                    }
+                    unsafe {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                unsafe {
+                    UnhookWindowsHookEx(hook);
+                }
+                let _ = VIEWER_HOOK_THREAD_ID.compare_exchange(
+                    tid,
+                    0,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                emit_viewer_action(ViewerHookAction::Status(format!(
+                    "viewer_hook: unhooked ret={} tid={}",
+                    loop_ret, tid
+                )));
+            })
+            .ok();
+    }
+
     pub fn set_viewer_capture_target(hwnd: isize, window_label: String, enabled: bool) {
         if let Ok(mut guard) = VIEWER_CAPTURE_LABEL.lock() {
             *guard = window_label;
@@ -324,12 +597,18 @@ mod imp {
         VIEWER_CAPTURE_HWND.store(hwnd, Ordering::SeqCst);
         VIEWER_CAPTURE_ACTIVE.store(active, Ordering::SeqCst);
         if active {
-            if !was_active {
+            if !was_active || VIEWER_HOOK_THREAD_ID.load(Ordering::SeqCst) == 0 {
                 VIEWER_DIAG_BUDGET.store(VIEWER_DIAG_MAX_EVENTS, Ordering::Relaxed);
+                VIEWER_FIRST_KEY_LOGGED.store(false, Ordering::Relaxed);
+                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+                start_viewer_hook_thread();
             }
         } else {
             VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
             VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+            VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+            stop_viewer_hook_thread();
         }
     }
 
@@ -340,6 +619,8 @@ mod imp {
                 VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
                 VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
                 VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+                stop_viewer_hook_thread();
             }
         }
     }
@@ -392,85 +673,6 @@ mod imp {
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        if n_code >= 0 && l_param != 0 && VIEWER_CAPTURE_ACTIVE.load(Ordering::Relaxed) {
-            let kbd = unsafe { &*(l_param as *const KbdLlHookStruct) };
-            let target_hwnd = VIEWER_CAPTURE_HWND.load(Ordering::Relaxed);
-            let fg = unsafe { GetForegroundWindow() };
-            let fg_val = fg as isize;
-            let matched_fg = is_target_foreground(fg, target_hwnd);
-            let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
-            let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
-
-            if matched_fg {
-                let ctrl_down = unsafe { GetAsyncKeyState(VK_CONTROL) } < 0
-                    || unsafe { GetAsyncKeyState(VK_LCONTROL) } < 0
-                    || unsafe { GetAsyncKeyState(VK_RCONTROL) } < 0;
-                let alt_down = (kbd.flags & LLKHF_ALTDOWN) != 0
-                    || unsafe { GetAsyncKeyState(VK_MENU) } < 0
-                    || unsafe { GetAsyncKeyState(VK_LMENU) } < 0
-                    || unsafe { GetAsyncKeyState(VK_RMENU) } < 0;
-                let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT) } < 0
-                    || unsafe { GetAsyncKeyState(VK_LSHIFT) } < 0
-                    || unsafe { GetAsyncKeyState(VK_RSHIFT) } < 0;
-
-                // Hard failsafe quit; let Ctrl+Alt+Shift+Z/F/H pass to WebView2 for real DOM gestures.
-                if is_down && ctrl_down && alt_down && shift_down && kbd.vk_code == VK_Q {
-                    VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
-                    VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
-                    maybe_emit_viewer_diag(kbd.vk_code, w_param, kbd.flags, fg_val, target_hwnd, true, true);
-                    emit_viewer_action(ViewerHookAction::ShortcutQuit);
-                    return 1;
-                }
-
-                if let Some((bit, scancode, extended, requires_alt)) =
-                    map_viewer_system_key(kbd.vk_code)
-                {
-                    if is_down {
-                        if !requires_alt || alt_down {
-                            VIEWER_HELD_MASK.fetch_or(bit, Ordering::SeqCst);
-                            maybe_emit_viewer_diag(
-                                kbd.vk_code,
-                                w_param,
-                                kbd.flags,
-                                fg_val,
-                                target_hwnd,
-                                true,
-                                true,
-                            );
-                            emit_viewer_action(ViewerHookAction::KeyScancode {
-                                scancode,
-                                pressed: true,
-                                extended,
-                            });
-                            return 1;
-                        }
-                    } else if is_up {
-                        if (VIEWER_HELD_MASK.fetch_and(!bit, Ordering::SeqCst) & bit) != 0 {
-                            emit_viewer_action(ViewerHookAction::KeyScancode {
-                                scancode,
-                                pressed: false,
-                                extended,
-                            });
-                            return 1;
-                        }
-                    }
-                }
-            } else {
-                VIEWER_HELD_MASK.store(0, Ordering::Relaxed);
-                if is_down && target_hwnd != 0 && map_viewer_system_key(kbd.vk_code).is_some() {
-                    maybe_emit_viewer_diag(
-                        kbd.vk_code,
-                        w_param,
-                        kbd.flags,
-                        fg_val,
-                        target_hwnd,
-                        false,
-                        false,
-                    );
-                }
-            }
-        }
-
         if n_code >= 0
             && HOOK_ENABLED.load(Ordering::Relaxed)
             && (w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN)
@@ -621,6 +823,8 @@ mod imp {
         VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
         VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
         VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+        VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+        stop_viewer_hook_thread();
         if let Ok(mut guard) = VIEWER_HOOK_SENDER.lock() {
             *guard = None;
         }

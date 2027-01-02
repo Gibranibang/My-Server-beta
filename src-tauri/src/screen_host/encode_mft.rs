@@ -767,7 +767,8 @@ mod win {
                     }
                 });
 
-                if try_d3d.is_some() {
+                let tried_d3d = try_d3d.is_some();
+                if tried_d3d {
                     match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg, try_d3d) {
                         Ok((transform, event_gen, is_async, codec_api, d3d_manager)) => {
                             let display_name = if d3d_manager.is_some() {
@@ -807,6 +808,11 @@ mod win {
 
                 match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg, None) {
                     Ok((transform, event_gen, is_async, codec_api, _)) => {
+                        let display_name = if tried_d3d {
+                            format!("{gpu_name} [CPU]")
+                        } else {
+                            gpu_name
+                        };
                         return Ok(Self {
                             keyframe_gate: KeyframeGate::new(normalized_cfg.keyframe_cooldown_ms),
                             config: normalized_cfg,
@@ -817,7 +823,7 @@ mod win {
                             d3d_manager: None,
                             shared_d3d: None,
                             vendor,
-                            gpu_name,
+                            gpu_name: display_name,
                             nv12_buf: Vec::new(),
                             cached_sps: Vec::new(),
                             cached_pps: Vec::new(),

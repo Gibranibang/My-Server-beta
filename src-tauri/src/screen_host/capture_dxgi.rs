@@ -372,6 +372,21 @@ pub fn map_norm_to_virtual_pixels(
     (px.clamp(min_x, max_x), py.clamp(min_y, max_y))
 }
 
+/// Converts physical virtual-screen coordinates `(px, py)` (where primary monitor top-left is
+/// `(0, 0)` and left/top monitors are negative) into `InjectSyntheticPointerInput` coordinates
+/// relative to the virtual screen's top-left origin `(SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN)`.
+pub fn map_screen_px_to_synthetic_virtual_px(
+    px: i32,
+    py: i32,
+    virtual_origin_x: i32,
+    virtual_origin_y: i32,
+) -> (i32, i32) {
+    (
+        px.saturating_sub(virtual_origin_x),
+        py.saturating_sub(virtual_origin_y),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct RecoveryBackoff {
     attempt: u32,
@@ -447,18 +462,18 @@ mod win {
         ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
         ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET, D3D11_CPU_ACCESS_READ,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_RESOURCE_MISC_GDI_COMPATIBLE,
-        D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-        D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-        D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
-        D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
+        D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
+        D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
+        D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
+        D3D11_VPOV_DIMENSION_TEXTURE2D,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
-        IDXGIOutputDuplication, IDXGISurface1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+        IDXGIOutputDuplication, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
         DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED,
         DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
@@ -533,31 +548,6 @@ mod win {
             hbr: *mut core::ffi::c_void,
             di_flags: u32,
         ) -> BOOL;
-    }
-
-    fn has_visible_gdi_cursor(
-        origin_x: i32,
-        origin_y: i32,
-        width: i32,
-        height: i32,
-    ) -> bool {
-        const CURSOR_SHOWING_FLAG: u32 = 0x0000_0001;
-        let mut ci = CursorInfoRaw {
-            cb_size: core::mem::size_of::<CursorInfoRaw>() as u32,
-            flags: 0,
-            h_cursor: core::ptr::null_mut(),
-            pt_x: 0,
-            pt_y: 0,
-        };
-        if !unsafe { GetCursorInfo(&mut ci) }.as_bool() {
-            return false;
-        }
-        if (ci.flags & CURSOR_SHOWING_FLAG) == 0 || ci.h_cursor.is_null() {
-            return false;
-        }
-        let rel_x = ci.pt_x.saturating_sub(origin_x);
-        let rel_y = ci.pt_y.saturating_sub(origin_y);
-        rel_x >= -128 && rel_y >= -128 && rel_x <= width + 128 && rel_y <= height + 128
     }
 
     fn draw_gdi_cursor_onto_dc(
@@ -830,9 +820,127 @@ mod win {
         None
     }
 
+    const CURSOR_TEX_SIZE: u32 = 128;
+
+    fn rasterize_cursor_to_bgra(
+        cursor: &CursorShapeState,
+        out: &mut [u8],
+        tex_size: u32,
+    ) -> (u32, u32) {
+        let ts = tex_size as usize;
+        let needed = ts * ts * 4;
+        if out.len() < needed {
+            return (0, 0);
+        }
+        out[..needed].fill(0);
+        if cursor.width == 0 || cursor.height == 0 || cursor.data.is_empty() {
+            return (0, 0);
+        }
+        let max_w = cursor.width.min(tex_size);
+        let pitch = cursor.pitch as usize;
+
+        match cursor.shape_type {
+            POINTER_SHAPE_COLOR => {
+                let max_h = cursor.height.min(tex_size);
+                for cy in 0..max_h {
+                    let src_row = (cy as usize).saturating_mul(pitch);
+                    let dst_row = (cy as usize) * ts * 4;
+                    for cx in 0..max_w {
+                        let si = src_row.saturating_add((cx as usize) * 4);
+                        let di = dst_row + (cx as usize) * 4;
+                        if si + 4 > cursor.data.len() {
+                            continue;
+                        }
+                        out[di] = cursor.data[si];
+                        out[di + 1] = cursor.data[si + 1];
+                        out[di + 2] = cursor.data[si + 2];
+                        out[di + 3] = cursor.data[si + 3];
+                    }
+                }
+                (max_w, max_h)
+            }
+            POINTER_SHAPE_MASKED_COLOR => {
+                let max_h = cursor.height.min(tex_size);
+                for cy in 0..max_h {
+                    let src_row = (cy as usize).saturating_mul(pitch);
+                    let dst_row = (cy as usize) * ts * 4;
+                    for cx in 0..max_w {
+                        let si = src_row.saturating_add((cx as usize) * 4);
+                        let di = dst_row + (cx as usize) * 4;
+                        if si + 4 > cursor.data.len() {
+                            continue;
+                        }
+                        let mask = cursor.data[si + 3];
+                        if mask == 0xFF {
+                            out[di] = 0;
+                            out[di + 1] = 0;
+                            out[di + 2] = 0;
+                            out[di + 3] = 0;
+                        } else {
+                            out[di] = cursor.data[si];
+                            out[di + 1] = cursor.data[si + 1];
+                            out[di + 2] = cursor.data[si + 2];
+                            out[di + 3] = 255;
+                        }
+                    }
+                }
+                (max_w, max_h)
+            }
+            POINTER_SHAPE_MONOCHROME => {
+                let half_h = (cursor.height / 2).min(tex_size);
+                if half_h == 0 || pitch == 0 {
+                    return (0, 0);
+                }
+                for cy in 0..half_h {
+                    let and_row = (cy as usize).saturating_mul(pitch);
+                    let xor_row = ((cy as usize) + (cursor.height as usize / 2)).saturating_mul(pitch);
+                    let dst_row = (cy as usize) * ts * 4;
+                    for cx in 0..max_w {
+                        let byte_off = (cx as usize) / 8;
+                        let bit_shift = 7 - (cx & 7);
+                        let and_idx = and_row.saturating_add(byte_off);
+                        let xor_idx = xor_row.saturating_add(byte_off);
+                        let di = dst_row + (cx as usize) * 4;
+                        if and_idx >= cursor.data.len() || xor_idx >= cursor.data.len() {
+                            continue;
+                        }
+                        let and_bit = (cursor.data[and_idx] >> bit_shift) & 1;
+                        let xor_bit = (cursor.data[xor_idx] >> bit_shift) & 1;
+                        match (and_bit, xor_bit) {
+                            (0, 0) => {
+                                out[di] = 0;
+                                out[di + 1] = 0;
+                                out[di + 2] = 0;
+                                out[di + 3] = 255;
+                            }
+                            (0, 1) | (1, 1) => {
+                                out[di] = 255;
+                                out[di + 1] = 255;
+                                out[di + 2] = 255;
+                                out[di + 3] = 255;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                (max_w, half_h)
+            }
+            _ => (0, 0),
+        }
+    }
+
     struct Nv12RingSlot {
         texture: ID3D11Texture2D,
         output_view: ID3D11VideoProcessorOutputView,
+    }
+
+    struct GpuCursorOverlay {
+        resource: ID3D11Resource,
+        input_view: ID3D11VideoProcessorInputView,
+        buf: Vec<u8>,
+        cursor_w: u32,
+        cursor_h: u32,
+        uploaded_shape_gen: u64,
     }
 
     struct GpuZeroCopyConverter {
@@ -844,9 +952,8 @@ mod win {
         video_context: ID3D11VideoContext,
         video_processor: ID3D11VideoProcessor,
         clean_bgra: ID3D11Texture2D,
-        work_bgra: ID3D11Texture2D,
-        work_surface: IDXGISurface1,
-        work_input_view: ID3D11VideoProcessorInputView,
+        clean_input_view: ID3D11VideoProcessorInputView,
+        cursor_overlay: Option<GpuCursorOverlay>,
         nv12_ring: Vec<Nv12RingSlot>,
         next_slot: usize,
         has_clean_frame: bool,
@@ -930,19 +1037,9 @@ mod win {
             unsafe { device.CreateTexture2D(&clean_desc, None, Some(&mut clean_opt)) }
                 .map_err(|e| format!("CreateTexture2D clean_bgra failed: {e}"))?;
             let clean_bgra = clean_opt.ok_or_else(|| "clean_bgra texture missing".to_string())?;
-
-            let mut work_desc = clean_desc;
-            work_desc.MiscFlags = D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32;
-            let mut work_opt: Option<ID3D11Texture2D> = None;
-            unsafe { device.CreateTexture2D(&work_desc, None, Some(&mut work_opt)) }
-                .map_err(|e| format!("CreateTexture2D work_bgra failed: {e}"))?;
-            let work_bgra = work_opt.ok_or_else(|| "work_bgra texture missing".to_string())?;
-            let work_surface: IDXGISurface1 = work_bgra
+            let clean_res: ID3D11Resource = clean_bgra
                 .cast()
-                .map_err(|e| format!("IDXGISurface1 cast failed: {e}"))?;
-            let work_res: ID3D11Resource = work_bgra
-                .cast()
-                .map_err(|e| format!("work_bgra ID3D11Resource cast failed: {e}"))?;
+                .map_err(|e| format!("clean_bgra ID3D11Resource cast failed: {e}"))?;
 
             let iv_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
                 FourCC: 0,
@@ -957,15 +1054,84 @@ mod win {
             let mut iv_opt: Option<ID3D11VideoProcessorInputView> = None;
             unsafe {
                 video_device.CreateVideoProcessorInputView(
-                    &work_res,
+                    &clean_res,
                     &enumerator,
                     &iv_desc,
                     Some(&mut iv_opt),
                 )
             }
             .map_err(|e| format!("CreateVideoProcessorInputView failed: {e}"))?;
-            let work_input_view =
-                iv_opt.ok_or_else(|| "work_input_view missing".to_string())?;
+            let clean_input_view =
+                iv_opt.ok_or_else(|| "clean_input_view missing".to_string())?;
+
+            let supports_cursor_stream = unsafe { enumerator.GetVideoProcessorCaps() }
+                .map(|c| c.MaxInputStreams >= 2 && c.MaxStreamStates >= 2)
+                .unwrap_or(false);
+            let cursor_overlay = if supports_cursor_stream {
+                let cursor_desc = D3D11_TEXTURE2D_DESC {
+                    Width: CURSOR_TEX_SIZE,
+                    Height: CURSOR_TEX_SIZE,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut ctex_opt: Option<ID3D11Texture2D> = None;
+                if unsafe { device.CreateTexture2D(&cursor_desc, None, Some(&mut ctex_opt)) }.is_ok() {
+                    if let Some(ctex) = ctex_opt {
+                        if let Ok(cres) = ctex.cast::<ID3D11Resource>() {
+                            let mut civ_opt: Option<ID3D11VideoProcessorInputView> = None;
+                            if unsafe {
+                                video_device.CreateVideoProcessorInputView(
+                                    &cres,
+                                    &enumerator,
+                                    &iv_desc,
+                                    Some(&mut civ_opt),
+                                )
+                            }
+                            .is_ok()
+                            {
+                                if let Some(civ) = civ_opt {
+                                    unsafe {
+                                        video_context.VideoProcessorSetStreamColorSpace(
+                                            &video_processor,
+                                            1,
+                                            &in_cs,
+                                        );
+                                    }
+                                    Some(GpuCursorOverlay {
+                                        resource: cres,
+                                        input_view: civ,
+                                        buf: vec![0u8; (CURSOR_TEX_SIZE * CURSOR_TEX_SIZE * 4) as usize],
+                                        cursor_w: 0,
+                                        cursor_h: 0,
+                                        uploaded_shape_gen: 0,
+                                    })
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
             let nv12_desc = D3D11_TEXTURE2D_DESC {
                 Width: out_w,
@@ -1025,9 +1191,8 @@ mod win {
                 video_context,
                 video_processor,
                 clean_bgra,
-                work_bgra,
-                work_surface,
-                work_input_view,
+                clean_input_view,
+                cursor_overlay,
                 nv12_ring,
                 next_slot: 0,
                 has_clean_frame: false,
@@ -1037,59 +1202,150 @@ mod win {
         fn blit_clean_to_next_nv12(
             &mut self,
             context: &ID3D11DeviceContext,
-            draw_cursor: bool,
-            mon_x: i32,
-            mon_y: i32,
+            cursor: &CursorShapeState,
+            cursor_shape_gen: u64,
         ) -> Result<GpuNv12Surface, String> {
-            unsafe {
-                context.CopyResource(&self.work_bgra, &self.clean_bgra);
-            }
-            if draw_cursor {
-                if let Ok(hdc) = unsafe { self.work_surface.GetDC(false) } {
-                    draw_gdi_cursor_onto_dc(
-                        hdc,
-                        mon_x,
-                        mon_y,
-                        self.src_w as i32,
-                        self.src_h as i32,
-                    );
-                    let _ = unsafe { self.work_surface.ReleaseDC(None) };
-                }
-            }
-
             let slot_idx = self.next_slot;
             self.next_slot = (self.next_slot + 1) % self.nv12_ring.len();
 
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            let mut cursor_stream_view: Option<ID3D11VideoProcessorInputView> = None;
+            if let Some(overlay) = self.cursor_overlay.as_mut() {
+                if cursor_shape_gen != overlay.uploaded_shape_gen
+                    && cursor.width > 0
+                    && !cursor.data.is_empty()
+                {
+                    let (cw, ch) =
+                        rasterize_cursor_to_bgra(cursor, &mut overlay.buf, CURSOR_TEX_SIZE);
+                    overlay.cursor_w = cw;
+                    overlay.cursor_h = ch;
+                    if cw > 0 && ch > 0 {
+                        unsafe {
+                            context.UpdateSubresource(
+                                &overlay.resource,
+                                0,
+                                None,
+                                overlay.buf.as_ptr() as *const core::ffi::c_void,
+                                CURSOR_TEX_SIZE * 4,
+                                0,
+                            );
+                        }
+                    }
+                    overlay.uploaded_shape_gen = cursor_shape_gen;
+                }
+
+                if cursor.visible && overlay.cursor_w > 0 && overlay.cursor_h > 0 {
+                    let draw_x = cursor.x.saturating_sub(cursor.hotspot_x);
+                    let draw_y = cursor.y.saturating_sub(cursor.hotspot_y);
+                    let out_w_i = self.out_w as i32;
+                    let out_h_i = self.out_h as i32;
+                    let dst_left = draw_x.max(0);
+                    let dst_top = draw_y.max(0);
+                    let dst_right = draw_x.saturating_add(overlay.cursor_w as i32).min(out_w_i);
+                    let dst_bottom = draw_y.saturating_add(overlay.cursor_h as i32).min(out_h_i);
+                    if dst_right > dst_left && dst_bottom > dst_top {
+                        let src_left = dst_left.saturating_sub(draw_x);
+                        let src_top = dst_top.saturating_sub(draw_y);
+                        let src_right = src_left.saturating_add(dst_right - dst_left);
+                        let src_bottom = src_top.saturating_add(dst_bottom - dst_top);
+                        let src_rect = RECT {
+                            left: src_left,
+                            top: src_top,
+                            right: src_right,
+                            bottom: src_bottom,
+                        };
+                        let dst_rect = RECT {
+                            left: dst_left,
+                            top: dst_top,
+                            right: dst_right,
+                            bottom: dst_bottom,
+                        };
+                        unsafe {
+                            self.video_context.VideoProcessorSetStreamSourceRect(
+                                &self.video_processor,
+                                1,
+                                true,
+                                Some(&src_rect),
+                            );
+                            self.video_context.VideoProcessorSetStreamDestRect(
+                                &self.video_processor,
+                                1,
+                                true,
+                                Some(&dst_rect),
+                            );
+                            self.video_context.VideoProcessorSetStreamAlpha(
+                                &self.video_processor,
+                                1,
+                                true,
+                                1.0,
+                            );
+                        }
+                        cursor_stream_view = Some(overlay.input_view.clone());
+                    }
+                }
+            }
+
+            let stream0 = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: BOOL(1),
                 OutputIndex: 0,
                 InputFrameOrField: 0,
                 PastFrames: 0,
                 FutureFrames: 0,
                 ppPastSurfaces: core::ptr::null_mut(),
-                pInputSurface: core::mem::ManuallyDrop::new(Some(self.work_input_view.clone())),
+                pInputSurface: core::mem::ManuallyDrop::new(Some(self.clean_input_view.clone())),
                 ppFutureSurfaces: core::ptr::null_mut(),
                 ppPastSurfacesRight: core::ptr::null_mut(),
                 pInputSurfaceRight: core::mem::ManuallyDrop::new(None),
                 ppFutureSurfacesRight: core::ptr::null_mut(),
             };
 
-            let blt_res = unsafe {
-                self.video_context.VideoProcessorBlt(
-                    &self.video_processor,
-                    &self.nv12_ring[slot_idx].output_view,
-                    0,
-                    core::slice::from_ref(&stream),
-                )
+            let blt_res = if let Some(civ) = cursor_stream_view {
+                let stream1 = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: BOOL(1),
+                    OutputIndex: 0,
+                    InputFrameOrField: 0,
+                    PastFrames: 0,
+                    FutureFrames: 0,
+                    ppPastSurfaces: core::ptr::null_mut(),
+                    pInputSurface: core::mem::ManuallyDrop::new(Some(civ)),
+                    ppFutureSurfaces: core::ptr::null_mut(),
+                    ppPastSurfacesRight: core::ptr::null_mut(),
+                    pInputSurfaceRight: core::mem::ManuallyDrop::new(None),
+                    ppFutureSurfacesRight: core::ptr::null_mut(),
+                };
+                let mut streams = [stream0, stream1];
+                let res = unsafe {
+                    self.video_context.VideoProcessorBlt(
+                        &self.video_processor,
+                        &self.nv12_ring[slot_idx].output_view,
+                        0,
+                        &streams,
+                    )
+                };
+                for s in &mut streams {
+                    unsafe {
+                        core::mem::ManuallyDrop::drop(&mut s.pInputSurface);
+                        core::mem::ManuallyDrop::drop(&mut s.pInputSurfaceRight);
+                    }
+                }
+                res
+            } else {
+                let mut stream_only = stream0;
+                let res = unsafe {
+                    self.video_context.VideoProcessorBlt(
+                        &self.video_processor,
+                        &self.nv12_ring[slot_idx].output_view,
+                        0,
+                        core::slice::from_ref(&stream_only),
+                    )
+                };
+                unsafe {
+                    core::mem::ManuallyDrop::drop(&mut stream_only.pInputSurface);
+                    core::mem::ManuallyDrop::drop(&mut stream_only.pInputSurfaceRight);
+                }
+                res
             };
 
-            unsafe {
-                core::mem::ManuallyDrop::drop(&mut stream.pInputSurface);
-                core::mem::ManuallyDrop::drop(&mut stream.pInputSurfaceRight);
-            }
-
             blt_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
-            unsafe { context.Flush() };
 
             Ok(GpuNv12Surface {
                 texture: self.nv12_ring[slot_idx].texture.clone(),
@@ -1110,6 +1366,7 @@ mod win {
         clean_w: u32,
         clean_h: u32,
         cursor: CursorShapeState,
+        cursor_shape_gen: u64,
         cursor_seen_update: bool,
         adapter_name: String,
         adapter_luid: u64,
@@ -1378,6 +1635,7 @@ mod win {
                 clean_w: 0,
                 clean_h: 0,
                 cursor: CursorShapeState::default(),
+                cursor_shape_gen: 0,
                 cursor_seen_update: false,
                 adapter_name,
                 adapter_luid,
@@ -1709,6 +1967,7 @@ mod win {
                         state.cursor.pitch = shape_info.Pitch;
                         state.cursor.hotspot_x = shape_info.HotSpot.x;
                         state.cursor.hotspot_y = shape_info.HotSpot.y;
+                        state.cursor_shape_gen = state.cursor_shape_gen.wrapping_add(1).max(1);
                     }
                 }
             }
@@ -1717,23 +1976,12 @@ mod win {
             if frame_info.LastPresentTime == 0 {
                 let _ = unsafe { state.duplication.ReleaseFrame() };
                 if prefer_gpu_zero_copy && mouse_updated && !state.gpu_converter_disabled {
-                    let mon_x = self.active_monitor.x;
-                    let mon_y = self.active_monitor.y;
-                    let hide_cursor = state.cursor_seen_update && !state.cursor.visible;
                     if let Some(conv) = state.gpu_converter.as_mut() {
                         if conv.has_clean_frame {
-                            let draw_cursor = !hide_cursor
-                                && has_visible_gdi_cursor(
-                                    mon_x,
-                                    mon_y,
-                                    conv.src_w as i32,
-                                    conv.src_h as i32,
-                                );
                             if let Ok(gpu_nv12) = conv.blit_clean_to_next_nv12(
                                 &state.context,
-                                draw_cursor,
-                                mon_x,
-                                mon_y,
+                                &state.cursor,
+                                state.cursor_shape_gen,
                             ) {
                                 self.backoff.reset();
                                 return Ok(Some(CapturedFrame {
@@ -1826,16 +2074,11 @@ mod win {
                     conv.has_clean_frame = true;
                     let _ = unsafe { state.duplication.ReleaseFrame() };
 
-                    let mon_x = self.active_monitor.x;
-                    let mon_y = self.active_monitor.y;
-                    let draw_cursor = !(state.cursor_seen_update && !state.cursor.visible)
-                        && has_visible_gdi_cursor(
-                            mon_x,
-                            mon_y,
-                            conv.src_w as i32,
-                            conv.src_h as i32,
-                        );
-                    match conv.blit_clean_to_next_nv12(&state.context, draw_cursor, mon_x, mon_y) {
+                    match conv.blit_clean_to_next_nv12(
+                        &state.context,
+                        &state.cursor,
+                        state.cursor_shape_gen,
+                    ) {
                         Ok(gpu_nv12) => {
                             if state.cursor.width > 0 && !state.cursor.data.is_empty() {
                                 self.last_cursor = Some(state.cursor.clone());
@@ -2431,5 +2674,13 @@ mod tests {
             map_norm_to_virtual_pixels(&degen, u16::MAX, u16::MAX),
             (-50, 25)
         );
+    }
+
+    #[test]
+    fn map_screen_px_to_synthetic_virtual_px_matches_user_multimonitor_layout() {
+        // User host layout: DISPLAY1 at (-1920, 0), DISPLAY6 (Primary) at (0, 0), virtual origin (-1920, 0).
+        assert_eq!(map_screen_px_to_synthetic_virtual_px(960, 540, -1920, 0), (2880, 540));
+        assert_eq!(map_screen_px_to_synthetic_virtual_px(-960, 540, -1920, 0), (960, 540));
+        assert_eq!(map_screen_px_to_synthetic_virtual_px(960, 540, 0, 0), (960, 540));
     }
 }

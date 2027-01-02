@@ -1313,6 +1313,11 @@ fn start_explorer_hook_worker(app: AppHandle) {
     );
 
     explorer_hook::set_viewer_hook_handler(move |ev| {
+        if let explorer_hook::ViewerHookAction::Status(status_msg) = ev.action {
+            trace_log(&status_msg);
+            screen_supervisor::push_external_log(&app_viewer, "hook", &status_msg);
+            return;
+        }
         if let explorer_hook::ViewerHookAction::Diag {
             vk_code,
             w_param,
@@ -1364,7 +1369,8 @@ fn start_explorer_hook_worker(app: AppHandle) {
                 "pressed": pressed,
                 "extended": extended,
             }),
-            explorer_hook::ViewerHookAction::Diag { .. } => return,
+            explorer_hook::ViewerHookAction::Diag { .. }
+            | explorer_hook::ViewerHookAction::Status(_) => return,
         };
         let target_label = if ev.window_label.trim().is_empty() {
             "screen-viewer"

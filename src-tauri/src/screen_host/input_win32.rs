@@ -10,8 +10,8 @@
 //! - UIPI elevation mismatch detection when `SendInput` is silently dropped by Windows.
 
 use super::capture_dxgi::{
-    map_norm_to_virtual_desktop, map_norm_to_virtual_pixels, parse_window_hwnd,
-    VirtualDesktopBounds,
+    map_norm_to_virtual_desktop, map_norm_to_virtual_pixels,
+    map_screen_px_to_synthetic_virtual_px, parse_window_hwnd, VirtualDesktopBounds,
 };
 use myserver_stream_proto::input::{
     clamp_rel_delta, clamp_scroll_delta, sanitize_unicode_text, DeadManWatchdog, InputEvent,
@@ -171,9 +171,9 @@ mod backend {
         TOUCH_FEEDBACK_DEFAULT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        SetForegroundWindow, ShowWindow, PT_TOUCH, SW_RESTORE, TOUCH_FLAG_NONE,
-        TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
+        BringWindowToTop, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId,
+        IsIconic, SetForegroundWindow, ShowWindow, PT_TOUCH, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        SW_RESTORE, TOUCH_FLAG_NONE, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
     };
 
     const XBUTTON1_DATA: u32 = 0x0001;
@@ -378,7 +378,12 @@ mod backend {
         send_inputs(&batch)
     }
 
-    fn build_pointer_touch_info(c: &TouchFrameContact) -> POINTER_TOUCH_INFO {
+    fn build_pointer_touch_info(
+        c: &TouchFrameContact,
+        origin_x: i32,
+        origin_y: i32,
+    ) -> POINTER_TOUCH_INFO {
+        let (tx, ty) = map_screen_px_to_synthetic_virtual_px(c.px, c.py, origin_x, origin_y);
         let flags = match c.phase {
             TouchContactPhase::Down => {
                 POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
@@ -390,18 +395,18 @@ mod backend {
             TouchContactPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
         };
         let contact_rect = RECT {
-            left: c.px.saturating_sub(TOUCH_CONTACT_RADIUS_PX),
-            top: c.py.saturating_sub(TOUCH_CONTACT_RADIUS_PX),
-            right: c.px.saturating_add(TOUCH_CONTACT_RADIUS_PX),
-            bottom: c.py.saturating_add(TOUCH_CONTACT_RADIUS_PX),
+            left: tx.saturating_sub(TOUCH_CONTACT_RADIUS_PX),
+            top: ty.saturating_sub(TOUCH_CONTACT_RADIUS_PX),
+            right: tx.saturating_add(TOUCH_CONTACT_RADIUS_PX),
+            bottom: ty.saturating_add(TOUCH_CONTACT_RADIUS_PX),
         };
         POINTER_TOUCH_INFO {
             pointerInfo: POINTER_INFO {
                 pointerType: PT_TOUCH,
                 pointerId: c.slot_id,
                 pointerFlags: flags,
-                ptPixelLocation: POINT { x: c.px, y: c.py },
-                ptPixelLocationRaw: POINT { x: c.px, y: c.py },
+                ptPixelLocation: POINT { x: tx, y: ty },
+                ptPixelLocationRaw: POINT { x: tx, y: ty },
                 ..Default::default()
             },
             touchFlags: TOUCH_FLAG_NONE,
@@ -485,19 +490,23 @@ mod backend {
                         match cmd {
                             TouchWorkerCmd::Inject(contacts, reply_tx) => {
                                 let res = if let Some(handle) = synth_handle {
+                                    let v_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+                                    let v_top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
                                     let batch: Vec<POINTER_TYPE_INFO> = contacts
                                         .iter()
                                         .map(|c| POINTER_TYPE_INFO {
                                             r#type: PT_TOUCH,
                                             Anonymous: POINTER_TYPE_INFO_0 {
-                                                touchInfo: build_pointer_touch_info(c),
+                                                touchInfo: build_pointer_touch_info(c, v_left, v_top),
                                             },
                                         })
                                         .collect();
                                     unsafe { InjectSyntheticPointerInput(handle, &batch) }
                                 } else {
-                                    let batch: Vec<POINTER_TOUCH_INFO> =
-                                        contacts.iter().map(build_pointer_touch_info).collect();
+                                    let batch: Vec<POINTER_TOUCH_INFO> = contacts
+                                        .iter()
+                                        .map(|c| build_pointer_touch_info(c, 0, 0))
+                                        .collect();
                                     unsafe { InjectTouchInput(&batch) }
                                 };
                                 match res {

@@ -464,8 +464,8 @@ mod win {
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
         D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
         D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
-        D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+        D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CAPS,
+        D3D11_VIDEO_PROCESSOR_COLOR_SPACE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
         D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
         D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
         D3D11_VIDEO_USAGE_OPTIMAL_SPEED, D3D11_VPIV_DIMENSION_TEXTURE2D,
@@ -1064,9 +1064,11 @@ mod win {
             let clean_input_view =
                 iv_opt.ok_or_else(|| "clean_input_view missing".to_string())?;
 
-            let supports_cursor_stream = unsafe { enumerator.GetVideoProcessorCaps() }
-                .map(|c| c.MaxInputStreams >= 2 && c.MaxStreamStates >= 2)
-                .unwrap_or(false);
+            let mut vp_caps = D3D11_VIDEO_PROCESSOR_CAPS::default();
+            let supports_cursor_stream = unsafe { enumerator.GetVideoProcessorCaps(&mut vp_caps) }
+                .is_ok()
+                && vp_caps.MaxInputStreams >= 2
+                && vp_caps.MaxStreamStates >= 2;
             let cursor_overlay = if supports_cursor_stream {
                 let cursor_desc = D3D11_TEXTURE2D_DESC {
                     Width: CURSOR_TEX_SIZE,

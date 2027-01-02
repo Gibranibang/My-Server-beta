@@ -1313,9 +1313,9 @@ fn start_explorer_hook_worker(app: AppHandle) {
     );
 
     explorer_hook::set_viewer_hook_handler(move |ev| {
-        if let explorer_hook::ViewerHookAction::Status(status_msg) = ev.action {
-            trace_log(&status_msg);
-            screen_supervisor::push_external_log(&app_viewer, "hook", &status_msg);
+        if let explorer_hook::ViewerHookAction::Status(ref status_msg) = ev.action {
+            trace_log(status_msg);
+            screen_supervisor::push_external_log(&app_viewer, "hook", status_msg);
             return;
         }
         if let explorer_hook::ViewerHookAction::Diag {

@@ -67,7 +67,8 @@
   var _viewerIceRestartTimer = null;
   var _viewerIceRestartAttempts = 0;
   var _viewerLastIceRestartAt = 0;
-  var _viewerStream = null;
+  var _viewerVideoStream = null;
+  var _viewerAudioStream = null;
   var _viewerAutoMuted = false;
   var _viewerAudioEnabled = true;
   var _viewerErrorBanner = '';
@@ -1266,7 +1267,8 @@
             '<span id="ssViewerErrorText"></span>' +
             '<button type="button" class="ss-viewer-err-close" id="btnSsViewerErrDismiss" aria-label="Dismiss">&times;</button>' +
           '</div>' +
-          '<video id="ssViewerVideo" autoplay playsinline></video>' +
+          '<video id="ssViewerVideo" autoplay playsinline muted></video>' +
+          '<audio id="ssViewerAudio" autoplay playsinline></audio>' +
           '<div class="ss-viewer-placeholder" id="ssViewerPlaceholder">' +
             '<strong id="ssViewerStateText">Connecting WebRTC...</strong>' +
             '<span id="ssViewerStateSub">Waiting for video frames over DTLS-SRTP</span>' +
@@ -3117,10 +3119,27 @@
       }
       if (btn.id === 'btnSsViewerAudioToggle') {
         _viewerAudioEnabled = !_viewerAudioEnabled;
-        var av = document.getElementById('ssViewerVideo');
-        if (av) {
-          av.muted = !_viewerAudioEnabled;
-          if (_viewerAudioEnabled) av.play().catch(function () {});
+        var aud = document.getElementById('ssViewerAudio');
+        var vid = document.getElementById('ssViewerVideo');
+        if (vid) vid.muted = true;
+        if (aud) {
+          aud.muted = !_viewerAudioEnabled;
+          if (_viewerAudioEnabled) {
+            aud.play().then(function () {
+              _viewerAutoMuted = false;
+              var ub = document.getElementById('btnSsViewerUnmute');
+              if (ub) ub.hidden = true;
+            }).catch(function () {
+              aud.muted = true;
+              _viewerAutoMuted = true;
+              var ub = document.getElementById('btnSsViewerUnmute');
+              if (ub) ub.hidden = false;
+            });
+          } else {
+            _viewerAutoMuted = false;
+            var ub = document.getElementById('btnSsViewerUnmute');
+            if (ub) ub.hidden = true;
+          }
         }
         sendAudioFocus(_viewerAudioEnabled, true);
         renderViewerBottomBar();
@@ -3147,10 +3166,12 @@
       }
       if (btn.id === 'btnSsViewerUnmute') {
         _viewerAudioEnabled = true;
+        var ua = document.getElementById('ssViewerAudio');
         var uv = document.getElementById('ssViewerVideo');
-        if (uv) {
-          uv.muted = false;
-          uv.play().catch(function () {});
+        if (uv) uv.muted = true;
+        if (ua) {
+          ua.muted = false;
+          ua.play().catch(function () {});
         }
         _viewerAutoMuted = false;
         btn.hidden = true;
@@ -3513,10 +3534,27 @@
           if (ev.code === 'KeyA' || kLow === 'a') {
             ev.preventDefault();
             _viewerAudioEnabled = !_viewerAudioEnabled;
+            var aAud = document.getElementById('ssViewerAudio');
             var aVid = document.getElementById('ssViewerVideo');
-            if (aVid) {
-              aVid.muted = !_viewerAudioEnabled;
-              if (_viewerAudioEnabled) aVid.play().catch(function () {});
+            if (aVid) aVid.muted = true;
+            if (aAud) {
+              aAud.muted = !_viewerAudioEnabled;
+              if (_viewerAudioEnabled) {
+                aAud.play().then(function () {
+                  _viewerAutoMuted = false;
+                  var ub = document.getElementById('btnSsViewerUnmute');
+                  if (ub) ub.hidden = true;
+                }).catch(function () {
+                  aAud.muted = true;
+                  _viewerAutoMuted = true;
+                  var ub = document.getElementById('btnSsViewerUnmute');
+                  if (ub) ub.hidden = false;
+                });
+              } else {
+                _viewerAutoMuted = false;
+                var ub = document.getElementById('btnSsViewerUnmute');
+                if (ub) ub.hidden = true;
+              }
             }
             sendAudioFocus(_viewerAudioEnabled, true);
             renderViewerBottomBar();
@@ -3817,7 +3855,8 @@
     }).then(function (iceCfg) {
       var pc = new RTCPeerConnection({ iceServers: iceCfg.ice_servers || [] });
       _viewerPc = pc;
-      _viewerStream = new MediaStream();
+      _viewerVideoStream = new MediaStream();
+      _viewerAudioStream = new MediaStream();
       _viewerAutoMuted = false;
       pc.addTransceiver('video', { direction: 'recvonly' });
       pc.addTransceiver('audio', { direction: 'recvonly' });
@@ -3885,53 +3924,83 @@
 
       pc.ontrack = function (ev) {
         var vid = document.getElementById('ssViewerVideo');
+        var aud = document.getElementById('ssViewerAudio');
         if (!vid) return;
         if (ev.track && ev.receiver) {
           try {
             if (ev.track.kind === 'video') {
               if ('jitterBufferTarget' in ev.receiver) {
                 ev.receiver.jitterBufferTarget = 0;
-              } else if ('playoutDelayHint' in ev.receiver) {
+              }
+              if ('playoutDelayHint' in ev.receiver) {
                 ev.receiver.playoutDelayHint = 0;
               }
             } else if (ev.track.kind === 'audio') {
               if ('jitterBufferTarget' in ev.receiver) {
                 ev.receiver.jitterBufferTarget = 20;
-              } else if ('playoutDelayHint' in ev.receiver) {
+              }
+              if ('playoutDelayHint' in ev.receiver) {
                 ev.receiver.playoutDelayHint = 0.02;
               }
             }
           } catch (_) {}
         }
-        if (!_viewerStream) _viewerStream = new MediaStream();
-        if (ev.track && _viewerStream.getTracks().indexOf(ev.track) === -1) {
-          _viewerStream.addTrack(ev.track);
-        }
-        if (ev.streams && ev.streams[0]) {
-          ev.streams[0].getTracks().forEach(function (tr) {
-            if (_viewerStream.getTracks().indexOf(tr) === -1) {
-              _viewerStream.addTrack(tr);
+        if (!_viewerVideoStream) _viewerVideoStream = new MediaStream();
+        if (!_viewerAudioStream) _viewerAudioStream = new MediaStream();
+        var addedVideo = false;
+        var addedAudio = false;
+        var routeTrack = function (tr) {
+          if (!tr) return;
+          if (tr.kind === 'video') {
+            if (_viewerVideoStream.getTracks().indexOf(tr) === -1) {
+              _viewerVideoStream.addTrack(tr);
+              addedVideo = true;
             }
-          });
+          } else if (tr.kind === 'audio') {
+            if (_viewerAudioStream.getTracks().indexOf(tr) === -1) {
+              _viewerAudioStream.addTrack(tr);
+              addedAudio = true;
+            }
+          }
+        };
+        routeTrack(ev.track);
+        if (ev.streams && ev.streams[0]) {
+          ev.streams[0].getTracks().forEach(routeTrack);
         }
-        if (vid.srcObject !== _viewerStream) {
-          vid.srcObject = _viewerStream;
-        }
-        vid.onloadeddata = hidePlaceholderWhenReady;
-        vid.onplaying = hidePlaceholderWhenReady;
-        vid.onresize = hidePlaceholderWhenReady;
-        if (!_viewerAudioEnabled) {
+        if (addedVideo || (ev.track && ev.track.kind === 'video')) {
+          if (vid.srcObject !== _viewerVideoStream) {
+            vid.srcObject = _viewerVideoStream;
+          }
           vid.muted = true;
-          if (unmuteBtn) unmuteBtn.hidden = true;
+          vid.onloadeddata = hidePlaceholderWhenReady;
+          vid.onplaying = hidePlaceholderWhenReady;
+          vid.onresize = hidePlaceholderWhenReady;
+          var vidPlay = vid.play();
+          if (vidPlay && typeof vidPlay.catch === 'function') {
+            vidPlay.catch(function () {});
+          }
         }
-        var playPromise = vid.play();
-        if (playPromise && typeof playPromise.catch === 'function') {
-          playPromise.catch(function () {
-            vid.muted = true;
-            _viewerAutoMuted = _viewerAudioEnabled;
-            if (unmuteBtn && _viewerAudioEnabled) unmuteBtn.hidden = false;
-            vid.play().catch(function () {});
-          });
+        if (aud && (addedAudio || (ev.track && ev.track.kind === 'audio'))) {
+          if (aud.srcObject !== _viewerAudioStream) {
+            aud.srcObject = _viewerAudioStream;
+          }
+          aud.muted = !_viewerAudioEnabled;
+          if (!_viewerAudioEnabled) {
+            _viewerAutoMuted = false;
+            if (unmuteBtn) unmuteBtn.hidden = true;
+          } else {
+            var audPlay = aud.play();
+            if (audPlay && typeof audPlay.then === 'function') {
+              audPlay.then(function () {
+                _viewerAutoMuted = false;
+                if (unmuteBtn) unmuteBtn.hidden = true;
+              }).catch(function () {
+                aud.muted = true;
+                _viewerAutoMuted = _viewerAudioEnabled;
+                if (unmuteBtn && _viewerAudioEnabled) unmuteBtn.hidden = false;
+              });
+            }
+          }
         }
       };
 
@@ -4373,7 +4442,8 @@
     _viewerWsReconnectAttempts = 0;
     _viewerIceRestartAttempts = 0;
     _viewerLastIceRestartAt = 0;
-    _viewerStream = null;
+    _viewerVideoStream = null;
+    _viewerAudioStream = null;
     _viewerAutoMuted = false;
     _viewerPrivacyPaused = false;
     _viewerPhoneScreenOff = false;
@@ -4387,6 +4457,8 @@
     resetViewerStats();
     var vid = document.getElementById('ssViewerVideo');
     if (vid) vid.srcObject = null;
+    var aud = document.getElementById('ssViewerAudio');
+    if (aud) aud.srcObject = null;
   }
 
   function fitDedicatedViewerWindowToVideo(vid) {
@@ -4464,7 +4536,9 @@
     _viewerLastSentResizeKey = '';
     _viewerAudioEnabled = true;
     var vidEl = document.getElementById('ssViewerVideo');
-    if (vidEl) vidEl.muted = !_viewerAudioEnabled;
+    if (vidEl) vidEl.muted = true;
+    var audEl = document.getElementById('ssViewerAudio');
+    if (audEl) audEl.muted = !_viewerAudioEnabled;
     resetViewerStats();
     renderViewerErrorBanner();
     var hud = document.getElementById('ssViewerHud');

@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use str0m::change::SdpOffer;
@@ -776,6 +777,7 @@ struct MailboxState {
 struct MediaPipeline {
     mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
     encoded_queue: Arc<Mutex<VecDeque<EncodedPipelineItem>>>,
+    captured_frames: Arc<AtomicU32>,
     notify: Arc<tokio::sync::Notify>,
     event_rx: mpsc::UnboundedReceiver<PipelineWorkerEvent>,
     capture_thread: Option<std::thread::JoinHandle<()>>,
@@ -808,6 +810,7 @@ impl MediaPipeline {
             Condvar::new(),
         ));
         let encoded_queue = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_ENCODED_QUEUE_LEN)));
+        let captured_frames = Arc::new(AtomicU32::new(0));
         let notify = Arc::new(tokio::sync::Notify::new());
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
@@ -815,10 +818,17 @@ impl MediaPipeline {
         let cap_monitor_id = cfg.monitor_id.clone();
         let cap_mailbox = Arc::clone(&mailbox);
         let cap_events = event_tx.clone();
+        let cap_captured_frames = Arc::clone(&captured_frames);
         let capture_thread = std::thread::Builder::new()
             .name("myserver-ss-cap".to_string())
             .spawn(move || {
-                run_capture_worker(cap_monitor_id, target_fps, cap_mailbox, cap_events);
+                run_capture_worker(
+                    cap_monitor_id,
+                    target_fps,
+                    cap_mailbox,
+                    cap_events,
+                    cap_captured_frames,
+                );
             })
             .ok();
 
@@ -845,11 +855,16 @@ impl MediaPipeline {
         Self {
             mailbox,
             encoded_queue,
+            captured_frames,
             notify,
             event_rx,
             capture_thread,
             encode_thread,
         }
+    }
+
+    fn take_captured_frames(&self) -> u32 {
+        self.captured_frames.swap(0, Ordering::Relaxed)
     }
 
     fn set_active(&self, active: bool) {
@@ -958,6 +973,7 @@ fn run_capture_worker(
     target_fps: u32,
     mailbox: Arc<(Mutex<MailboxState>, Condvar)>,
     event_tx: mpsc::UnboundedSender<PipelineWorkerEvent>,
+    captured_frames: Arc<AtomicU32>,
 ) {
     ensure_mta_com();
     elevate_media_thread_priority();
@@ -994,9 +1010,10 @@ fn run_capture_worker(
     let init_mon = capturer.active_monitor().clone();
     let init_luid = capturer.shared_d3d11_device().map(|d| d.adapter_luid).unwrap_or(0);
     let _ = event_tx.send(PipelineWorkerEvent::Diag(format!(
-        "capture_init adapter='{}' luid=0x{:x} monitor='{}' ({}x{})",
+        "capture_init adapter='{}' luid=0x{:x} gpu_prio={} monitor='{}' ({}x{})",
         capturer.adapter_name(),
         init_luid,
+        capturer.gpu_priority_diag(),
         init_mon.id,
         init_mon.width,
         init_mon.height
@@ -1075,9 +1092,10 @@ fn run_capture_worker(
                 Ok(picked) => {
                     let cur_luid = capturer.shared_d3d11_device().map(|d| d.adapter_luid).unwrap_or(0);
                     let _ = event_tx.send(PipelineWorkerEvent::Diag(format!(
-                        "capture_select adapter='{}' luid=0x{:x} monitor='{}' ({}x{})",
+                        "capture_select adapter='{}' luid=0x{:x} gpu_prio={} monitor='{}' ({}x{})",
                         capturer.adapter_name(),
                         cur_luid,
+                        capturer.gpu_priority_diag(),
                         picked.id,
                         picked.width,
                         picked.height
@@ -1189,6 +1207,7 @@ fn run_capture_worker(
                         return_bgra_buf(&mut st, old.bgra);
                     }
                     st.latest_frame = Some(frame);
+                    captured_frames.fetch_add(1, Ordering::Relaxed);
                     cvar.notify_one();
                 }
                 if !is_mouse_only {
@@ -1309,7 +1328,7 @@ fn run_encode_worker(
     loop {
         let pre_now_ms = now_unix_ms();
         let ready_for_input = encoder.can_accept_input(pre_now_ms);
-        if encoder.has_in_flight() {
+        if encoder.has_in_flight() || encoder.has_pending_outputs() {
             let drained = encoder.drain_outputs(pre_now_ms);
             let mut overflow_idr = false;
             for au in drained {
@@ -1343,7 +1362,7 @@ fn run_encode_worker(
                 && !d3d_gen_changed
                 && !can_handle_idr
             {
-                let wait_dur = if !ready_for_input || encoder.has_in_flight() {
+                let wait_dur = if !ready_for_input || encoder.has_in_flight() || encoder.has_pending_outputs() {
                     Duration::from_millis(1)
                 } else {
                     Duration::from_millis(16)
@@ -1578,6 +1597,27 @@ fn run_encode_worker(
     }
 }
 
+/// Updates the cached video packet loss percentage (0.0..=100.0) from `str0m` egress stats.
+/// Holds the previous loss value across brief `None` ticks between RTCP Receiver Reports,
+/// then clears stale loss to `0.0` after 3 consecutive `None` ticks.
+pub fn update_video_loss_pct(
+    last_loss_pct: f32,
+    stale_ticks: u8,
+    sample: Option<f32>,
+) -> (f32, u8) {
+    match sample {
+        Some(loss) => ((loss * 100.0).clamp(0.0, 100.0), 0),
+        None => {
+            let next_ticks = stale_ticks.saturating_add(1);
+            if next_ticks >= 3 {
+                (0.0, 0)
+            } else {
+                (last_loss_pct, next_ticks)
+            }
+        }
+    }
+}
+
 struct ActiveWebRtcSession {
     session_id: String,
     peer_name: String,
@@ -1618,6 +1658,7 @@ struct ActiveWebRtcSession {
     last_rtt_ms: f32,
     last_jitter_ms: f32,
     last_loss_pct: f32,
+    loss_none_ticks: u8,
     last_capture_ms: f32,
     last_encode_ms: f32,
     frame_counter: u64,
@@ -1682,6 +1723,8 @@ impl ActiveWebRtcSession {
                 self.connected = true;
                 self.dtls_connected = true;
                 self.needs_idr_resend = true;
+                self.diag_last_emit_ms = now_ms;
+                let _ = self.pipeline.take_captured_frames();
                 self.pipeline.set_active(!self.privacy_paused);
                 self.pipeline.request_idr();
                 emit_sidecar_event(&SidecarEvent::SessionState {
@@ -1795,11 +1838,17 @@ impl ActiveWebRtcSession {
                 self.pipeline.set_bitrate_kbps(capped);
             }
             Event::MediaEgressStats(egress) => {
-                if let Some(loss) = egress.loss {
-                    self.last_loss_pct = (loss * 100.0).clamp(0.0, 100.0);
-                }
-                if let Some(rtt) = egress.rtt {
-                    self.last_rtt_ms = rtt.as_secs_f32() * 1000.0;
+                if self.video_mid == Some(egress.mid) {
+                    let (loss_pct, stale_ticks) = update_video_loss_pct(
+                        self.last_loss_pct,
+                        self.loss_none_ticks,
+                        egress.loss,
+                    );
+                    self.last_loss_pct = loss_pct;
+                    self.loss_none_ticks = stale_ticks;
+                    if let Some(rtt) = egress.rtt {
+                        self.last_rtt_ms = rtt.as_secs_f32() * 1000.0;
+                    }
                 }
             }
             _ => {}
@@ -1958,6 +2007,9 @@ impl ActiveWebRtcSession {
             && !self.privacy_paused
             && now_ms.saturating_sub(self.diag_last_emit_ms) >= 5000
         {
+            let diag_elapsed_s =
+                now_ms.saturating_sub(self.diag_last_emit_ms).max(1) as f32 / 1000.0;
+            let cap_fps = (self.pipeline.take_captured_frames() as f32) / diag_elapsed_s;
             let avg_p_kb = if self.diag_p_frames > 0 {
                 (self.diag_p_bytes_sum as f32) / (self.diag_p_frames as f32) / 1024.0
             } else {
@@ -1966,8 +2018,9 @@ impl ActiveWebRtcSession {
             let max_p_kb = (self.diag_max_p_bytes as f32) / 1024.0;
             let idr_kb = (self.diag_last_idr_bytes as f32) / 1024.0;
             emit_diag_line(&format!(
-                "stats fps={:.1} codec=H.264/{} path={} cap={:.1}ms enc={:.1}ms bitrate={}kbps avg_p={:.1}KB max_p={:.1}KB last_idr={:.1}KB",
+                "stats fps={:.1} cap_fps={:.1} codec=H.264/{} path={} cap={:.1}ms enc={:.1}ms bitrate={}kbps avg_p={:.1}KB max_p={:.1}KB last_idr={:.1}KB",
                 fps,
+                cap_fps,
                 self.encoder_vendor.as_str(),
                 path_tag,
                 self.last_capture_ms,
@@ -2002,6 +2055,26 @@ impl Drop for ActiveWebRtcSession {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn configure_udp_socket_buffers(udp: &TokioUdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    use windows::Win32::Networking::WinSock::{
+        setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+    };
+    let sock = SOCKET(udp.as_raw_socket() as usize);
+    for opt in [SO_SNDBUF, SO_RCVBUF] {
+        for size in [4 * 1024 * 1024_i32, 2 * 1024 * 1024_i32, 1 * 1024 * 1024_i32] {
+            let ret = unsafe { setsockopt(sock, SOL_SOCKET, opt, Some(&size.to_ne_bytes())) };
+            if ret == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn configure_udp_socket_buffers(_udp: &TokioUdpSocket) {}
+
 async fn create_webrtc_session_from_offer(
     cfg: &WebRtcSessionConfig,
     session_id: String,
@@ -2016,6 +2089,7 @@ async fn create_webrtc_session_from_offer(
     let udp = TokioUdpSocket::bind("0.0.0.0:0")
         .await
         .map_err(|e| format!("Failed to bind WebRTC UDP socket: {e}"))?;
+    configure_udp_socket_buffers(&udp);
     let local_port = udp
         .local_addr()
         .map_err(|e| format!("Failed to inspect UDP local_addr: {e}"))?
@@ -2023,6 +2097,7 @@ async fn create_webrtc_session_from_offer(
 
     let mut rtc = Rtc::builder()
         .set_stats_interval(Some(Duration::from_secs(1)))
+        .set_send_buffer_video(2048)
         .build();
 
     let mut local_candidate_addrs: Vec<SocketAddr> = Vec::new();
@@ -2127,6 +2202,7 @@ async fn create_webrtc_session_from_offer(
         last_rtt_ms: 0.0,
         last_jitter_ms: 0.0,
         last_loss_pct: 0.0,
+        loss_none_ticks: 0,
         last_capture_ms: 0.0,
         last_encode_ms: 0.0,
         frame_counter: 0,
@@ -2789,7 +2865,7 @@ pub async fn run_webrtc_host_loop(
                 if let (Ok((n, src)), Some(sess)) = (udp_res, &mut active_session) {
                     let rx_now = Instant::now();
                     sess.feed_udp_packet(&udp_buf[..n], src, rx_now);
-                    for _ in 0..15 {
+                    for _ in 0..64 {
                         match sess.udp.try_recv_from(&mut udp_buf) {
                             Ok((more_n, more_src)) => {
                                 sess.feed_udp_packet(&udp_buf[..more_n], more_src, rx_now);
@@ -2941,5 +3017,15 @@ mod tests {
         let late = base + Duration::from_secs(5);
         let due_idle = advance_capture_deadline(late, base, period_60, lead);
         assert_eq!(due_idle, late + period_60 - lead);
+    }
+
+    #[test]
+    fn video_egress_loss_filter_ignores_audio_and_clears_stale_loss_after_grace_ticks() {
+        assert_eq!(update_video_loss_pct(0.0, 0, Some(0.05)), (5.0, 0));
+        assert_eq!(update_video_loss_pct(5.0, 0, Some(1.5)), (100.0, 0));
+        assert_eq!(update_video_loss_pct(5.0, 0, None), (5.0, 1));
+        assert_eq!(update_video_loss_pct(5.0, 1, None), (5.0, 2));
+        assert_eq!(update_video_loss_pct(5.0, 2, None), (0.0, 0));
+        assert_eq!(update_video_loss_pct(5.0, 2, Some(0.0)), (0.0, 0));
     }
 }

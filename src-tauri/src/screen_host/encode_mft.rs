@@ -424,6 +424,14 @@ pub fn compute_rate_and_gop_params(bitrate_kbps: u32, fps: u32) -> (u32, u32, u3
     (mean_bps, max_bps, gop_frames)
 }
 
+/// Computes a tight 250 ms HRD/VBV CPB buffer size in **bytes** (not bits) for
+/// `CODECAPI_AVEncCommonBufferSize`.
+/// `mean_bps / 8` is bytes/sec; dividing by 4 (total `/ 32`) gives 250 ms (~562.5 KB at 18 Mbps),
+/// keeping P-frames & IDRs compact enough to avoid saturating LAN/Wi-Fi UDP burst queues.
+pub fn compute_vbv_buffer_bytes(mean_bps: u32) -> u32 {
+    (mean_bps / 32).clamp(64 * 1024, 2 * 1024 * 1024)
+}
+
 pub fn classify_encoder_vendor(friendly_name: &str) -> HardwareVendor {
     let upper = friendly_name.to_ascii_uppercase();
     if upper.contains("NVIDIA") || upper.contains("NVENC") || upper.contains("GEFORCE") {
@@ -516,6 +524,7 @@ mod win {
     const CODECAPI_AV_ENC_COMMON_MAX_BITRATE: GUID = GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
     const CODECAPI_AV_ENC_VIDEO_MAX_NUM_REF_FRAME: GUID = GUID::from_u128(0x964829ed_94f9_43b4_b74d_ef40944b69a0);
     const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
+    const CODECAPI_AV_ENC_COMMON_BUFFER_SIZE: GUID = GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
 
     fn pack_u64(hi: u32, lo: u32) -> u64 {
         ((hi as u64) << 32) | (lo as u64)
@@ -594,6 +603,8 @@ mod win {
             let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &mean) };
             let max_br = VARIANT::from(max_bps);
             let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BITRATE, &max_br) };
+            let vbv_buf = VARIANT::from(compute_vbv_buffer_bytes(mean_bps));
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, &vbv_buf) };
         }
     }
 
@@ -992,6 +1003,8 @@ mod win {
                 let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &mean) };
                 let max_br = VARIANT::from(max_bps);
                 let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BITRATE, &max_br) };
+                let vbv_buf = VARIANT::from(compute_vbv_buffer_bytes(mean_bps));
+                let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_BUFFER_SIZE, &vbv_buf) };
             }
         }
 
@@ -1029,6 +1042,10 @@ mod win {
 
         pub fn has_in_flight(&self) -> bool {
             self.is_async && !self.pending_pts_queue.is_empty()
+        }
+
+        pub fn has_pending_outputs(&self) -> bool {
+            !self.pending_outputs.is_empty()
         }
 
         fn push_pending_output(&mut self, entry: PendingOutputEntry) {
@@ -1477,6 +1494,10 @@ mod win {
             false
         }
 
+        pub fn has_pending_outputs(&self) -> bool {
+            false
+        }
+
         pub fn can_accept_input(&mut self, _now_ms: u64) -> bool {
             true
         }
@@ -1657,5 +1678,13 @@ mod tests {
         assert_eq!(compute_monotonic_pts_90khz_us(&mut start, &mut last, 16_667), 1590);
         // 200 Hz (5.0 ms) = 450 ticks per frame.
         assert_eq!(compute_monotonic_pts_90khz_us(&mut start, &mut last, 25_000), 2250);
+    }
+
+    #[test]
+    fn compute_vbv_buffer_bytes_uses_bytes_and_clamps_bounds() {
+        assert_eq!(compute_vbv_buffer_bytes(400_000), 64 * 1024);
+        assert_eq!(compute_vbv_buffer_bytes(18_000_000), 562_500);
+        assert_eq!(compute_vbv_buffer_bytes(35_000_000), 1_093_750);
+        assert_eq!(compute_vbv_buffer_bytes(u32::MAX), 2 * 1024 * 1024);
     }
 }

@@ -1454,6 +1454,7 @@ mod win {
         cursor_seen_update: bool,
         adapter_name: String,
         adapter_luid: u64,
+        gpu_priority_diag: &'static str,
         gpu_converter: Option<GpuZeroCopyConverter>,
         gpu_converter_fail_count: u32,
         gpu_converter_retry_after_ms: u64,
@@ -1589,6 +1590,13 @@ mod win {
                 .as_ref()
                 .map(|d| d.adapter_name.as_str())
                 .unwrap_or("GDI/WGC-Fallback")
+        }
+
+        pub fn gpu_priority_diag(&self) -> &'static str {
+            self.dxgi
+                .as_ref()
+                .map(|d| d.gpu_priority_diag)
+                .unwrap_or("none")
         }
 
         pub fn monitors(&self) -> &[MonitorInfo] {
@@ -1749,11 +1757,17 @@ mod win {
             {
                 let _ = unsafe { mt.SetMultithreadProtected(true) };
             }
-            if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
-                if unsafe { dxgi_dev.SetGPUThreadPriority(7) }.is_err() {
-                    let _ = unsafe { dxgi_dev.SetGPUThreadPriority(1) };
+            let gpu_priority_diag = if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+                if unsafe { dxgi_dev.SetGPUThreadPriority(7) }.is_ok() {
+                    "7"
+                } else if unsafe { dxgi_dev.SetGPUThreadPriority(1) }.is_ok() {
+                    "1"
+                } else {
+                    "denied"
                 }
-            }
+            } else {
+                "no_dxgi_dev"
+            };
 
             let output1: IDXGIOutput1 = output
                 .cast()
@@ -1785,6 +1799,7 @@ mod win {
                 cursor_seen_update: false,
                 adapter_name,
                 adapter_luid,
+                gpu_priority_diag,
                 gpu_converter: None,
                 gpu_converter_fail_count: 0,
                 gpu_converter_retry_after_ms: 0,
@@ -2552,6 +2567,10 @@ mod win {
 
         pub fn adapter_name(&self) -> &str {
             "Synthetic-NonWindows"
+        }
+
+        pub fn gpu_priority_diag(&self) -> &'static str {
+            "none"
         }
 
         pub fn monitors(&self) -> &[MonitorInfo] {

@@ -191,11 +191,47 @@ def check_parity(require_desktop: bool = True) -> int:
             elif not filecmp.cmp(b_path, d_path, shallow=False):
                 errors.append(f"Parity drift between Backend and Desktop: {fname}")
 
+    if require_desktop:
+        dest_html = os.path.join(DEST_DIR, "index.html")
+        if not os.path.isfile(dest_html):
+            errors.append(f"Missing Desktop synced HTML: {dest_html}")
+        else:
+            with open(dest_html, "r", encoding="utf-8") as fh:
+                desktop_html = fh.read()
+
+            required_markers = (
+                "window.__MYSERVER_DESKTOP_SHELL__ = true;",
+                "./desktop-modules.css",
+                "./desktop-bridge.js",
+                "./desktop-modules.js",
+                "let backendOrigin = window.location.origin;",
+                "if (!window.__MYSERVER_DESKTOP_SHELL__) { checkAuthOnLoad(); }",
+                "window.MyServerDesktopUI.getActiveServerId",
+                "window.__MYSERVER_ACTIVE_SERVER_URL__",
+            )
+            for marker in required_markers:
+                if marker not in desktop_html:
+                    errors.append(f"Desktop index.html missing required shell marker: {marker}")
+
+            forbidden_patterns = (
+                "const backendOrigin = window.location.origin;",
+                'href="/static/',
+                'src="/static/',
+                '<link rel="manifest" href="/manifest.webmanifest">',
+            )
+            for pattern in forbidden_patterns:
+                if pattern in desktop_html:
+                    errors.append(f"Desktop index.html contains forbidden raw-backend pattern: {pattern}")
+
     if errors:
         for e in errors:
             print(f"[ERROR] {e}", file=sys.stderr)
         return 1
-    print("[OK] music-player.{js,css} byte-identical across Backend, Android, and Desktop.")
+    files_str = ", ".join(PARITY_FILES)
+    if require_desktop:
+        print(f"[OK] Parity verified ({files_str}) + Desktop index.html shell markers intact.")
+    else:
+        print(f"[OK] Parity verified ({files_str}).")
     return 0
 
 

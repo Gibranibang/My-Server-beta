@@ -189,8 +189,99 @@ fn enable_windows_dpi_awareness() {
 #[cfg(not(target_os = "windows"))]
 fn enable_windows_dpi_awareness() {}
 
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsTimerResolutionGuard(u32);
+
+#[cfg(target_os = "windows")]
+impl WindowsTimerResolutionGuard {
+    fn acquire(period_ms: u32) -> Self {
+        const PROCESS_POWER_THROTTLING: i32 = 4;
+        const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+        const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+        const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn SetProcessInformation(
+                h_process: *mut core::ffi::c_void,
+                process_information_class: i32,
+                process_information: *const core::ffi::c_void,
+                process_information_size: u32,
+            ) -> i32;
+        }
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(period: u32) -> u32;
+        }
+
+        let proc_handle = unsafe { GetCurrentProcess() };
+        let timer_opt_out = ProcessPowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            state_mask: 0,
+        };
+        let speed_opt_out = ProcessPowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            state_mask: 0,
+        };
+        unsafe {
+            let _ = SetProcessInformation(
+                proc_handle,
+                PROCESS_POWER_THROTTLING,
+                &timer_opt_out as *const _ as *const core::ffi::c_void,
+                core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            );
+            let _ = SetProcessInformation(
+                proc_handle,
+                PROCESS_POWER_THROTTLING,
+                &speed_opt_out as *const _ as *const core::ffi::c_void,
+                core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            );
+        }
+
+        let ok = unsafe { timeBeginPeriod(period_ms) == 0 };
+        Self(if ok { period_ms } else { 0 })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsTimerResolutionGuard {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(period: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeEndPeriod(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+struct WindowsTimerResolutionGuard;
+
+#[cfg(not(target_os = "windows"))]
+impl WindowsTimerResolutionGuard {
+    fn acquire(_period_ms: u32) -> Self {
+        Self
+    }
+}
+
 pub fn run_sidecar_cli() -> Result<(), String> {
     enable_windows_dpi_awareness();
+    let _timer_guard = WindowsTimerResolutionGuard::acquire(1);
     static CRYPTO_INIT: std::sync::Once = std::sync::Once::new();
     CRYPTO_INIT.call_once(|| {
         str0m::crypto::from_feature_flags().install_process_default();

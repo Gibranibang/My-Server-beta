@@ -63,6 +63,8 @@ mod imp {
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
     const VK_ESCAPE: u32 = 0x1B;
+    const VK_SPACE: u32 = 0x20;
+    const VK_SNAPSHOT: u32 = 0x2C;
     const VK_C: u32 = 0x43;
     const VK_F: u32 = 0x46;
     const VK_H: u32 = 0x48;
@@ -76,12 +78,19 @@ mod imp {
     const VK_RMENU: i32 = 0xA5;
     const LLKHF_INJECTED: u32 = 0x10;
     const LLKHF_ALTDOWN: u32 = 0x20;
+    const GA_ROOT: u32 = 2;
+    const GA_ROOTOWNER: u32 = 3;
 
     const BIT_LWIN: u8 = 1u8 << 0;
     const BIT_RWIN: u8 = 1u8 << 1;
     const BIT_TAB: u8 = 1u8 << 2;
     const BIT_F4: u8 = 1u8 << 3;
     const BIT_ESC: u8 = 1u8 << 4;
+    const BIT_SPACE: u8 = 1u8 << 5;
+    const BIT_PRINTSCREEN: u8 = 1u8 << 6;
+
+    const SHORTCUT_BIT_F: u8 = 1u8 << 0;
+    const SHORTCUT_BIT_H: u8 = 1u8 << 1;
 
     #[repr(C)]
     struct KbdLlHookStruct {
@@ -151,6 +160,7 @@ mod imp {
         ) -> i32;
         fn GetAsyncKeyState(vKey: i32) -> i16;
         fn GetForegroundWindow() -> *mut c_void;
+        fn GetAncestor(hwnd: *mut c_void, gaFlags: u32) -> *mut c_void;
         fn GetClassNameW(
             hWnd: *mut c_void,
             lpClassName: *mut u16,
@@ -177,6 +187,7 @@ mod imp {
     static VIEWER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static VIEWER_CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
     static VIEWER_HELD_MASK: AtomicU8 = AtomicU8::new(0);
+    static VIEWER_SHORTCUT_HELD: AtomicU8 = AtomicU8::new(0);
     static VIEWER_CAPTURE_LABEL: Mutex<String> = Mutex::new(String::new());
     static VIEWER_HOOK_SENDER: Mutex<Option<mpsc::SyncSender<ViewerHookAction>>> = Mutex::new(None);
 
@@ -186,6 +197,21 @@ mod imp {
                 let _ = tx.try_send(action);
             }
         }
+    }
+
+    fn is_target_foreground(fg: *mut c_void, target_hwnd: isize) -> bool {
+        if fg.is_null() || target_hwnd == 0 {
+            return false;
+        }
+        if fg as isize == target_hwnd {
+            return true;
+        }
+        let root = unsafe { GetAncestor(fg, GA_ROOT) } as isize;
+        if root == target_hwnd {
+            return true;
+        }
+        let owner = unsafe { GetAncestor(fg, GA_ROOTOWNER) } as isize;
+        owner == target_hwnd
     }
 
     fn map_viewer_system_key(vk_code: u32) -> Option<(u8, u16, bool, bool)> {
@@ -199,6 +225,10 @@ mod imp {
             Some((BIT_TAB, 0x0F, false, true))
         } else if vk_code == VK_F4 {
             Some((BIT_F4, 0x3E, false, true))
+        } else if vk_code == VK_SPACE {
+            Some((BIT_SPACE, 0x39, false, true))
+        } else if vk_code == VK_SNAPSHOT {
+            Some((BIT_PRINTSCREEN, 0x37, true, false))
         } else {
             None
         }
@@ -212,6 +242,7 @@ mod imp {
         VIEWER_CAPTURE_ACTIVE.store(enabled && hwnd != 0, Ordering::SeqCst);
         if !enabled || hwnd == 0 {
             VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+            VIEWER_SHORTCUT_HELD.store(0, Ordering::SeqCst);
         }
     }
 
@@ -221,6 +252,7 @@ mod imp {
                 VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
                 VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
                 VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                VIEWER_SHORTCUT_HELD.store(0, Ordering::SeqCst);
             }
         }
     }
@@ -277,8 +309,8 @@ mod imp {
             let kbd = unsafe { &*(l_param as *const KbdLlHookStruct) };
             if (kbd.flags & LLKHF_INJECTED) == 0 {
                 let target_hwnd = VIEWER_CAPTURE_HWND.load(Ordering::Relaxed);
-                let fg = unsafe { GetForegroundWindow() } as isize;
-                if target_hwnd != 0 && fg == target_hwnd {
+                let fg = unsafe { GetForegroundWindow() };
+                if is_target_foreground(fg, target_hwnd) {
                     let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
                     let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
                     let ctrl_down = unsafe { GetAsyncKeyState(VK_CONTROL) } < 0;
@@ -286,26 +318,54 @@ mod imp {
                         (kbd.flags & LLKHF_ALTDOWN) != 0 || unsafe { GetAsyncKeyState(VK_MENU) } < 0;
                     let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT) } < 0;
 
+                    if is_up {
+                        let sc_bit = if kbd.vk_code == VK_F {
+                            SHORTCUT_BIT_F
+                        } else if kbd.vk_code == VK_H {
+                            SHORTCUT_BIT_H
+                        } else {
+                            0
+                        };
+                        if sc_bit != 0
+                            && (VIEWER_SHORTCUT_HELD.fetch_and(!sc_bit, Ordering::SeqCst) & sc_bit)
+                                != 0
+                        {
+                            return 1;
+                        }
+                    }
+
                     if is_down && ctrl_down && alt_down && shift_down {
                         match kbd.vk_code {
                             VK_Q => {
                                 VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
                                 VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                                VIEWER_SHORTCUT_HELD.store(0, Ordering::SeqCst);
                                 emit_viewer_action(ViewerHookAction::ShortcutQuit);
                                 return 1;
                             }
                             VK_Z => {
                                 VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
                                 VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                                VIEWER_SHORTCUT_HELD.store(0, Ordering::SeqCst);
                                 emit_viewer_action(ViewerHookAction::ShortcutToggleLock);
                                 return 1;
                             }
                             VK_F => {
-                                emit_viewer_action(ViewerHookAction::ShortcutToggleFullscreen);
+                                if (VIEWER_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_F, Ordering::SeqCst)
+                                    & SHORTCUT_BIT_F)
+                                    == 0
+                                {
+                                    emit_viewer_action(ViewerHookAction::ShortcutToggleFullscreen);
+                                }
                                 return 1;
                             }
                             VK_H => {
-                                emit_viewer_action(ViewerHookAction::ShortcutToggleHud);
+                                if (VIEWER_SHORTCUT_HELD.fetch_or(SHORTCUT_BIT_H, Ordering::SeqCst)
+                                    & SHORTCUT_BIT_H)
+                                    == 0
+                                {
+                                    emit_viewer_action(ViewerHookAction::ShortcutToggleHud);
+                                }
                                 return 1;
                             }
                             _ => {}
@@ -338,6 +398,7 @@ mod imp {
                     }
                 } else {
                     VIEWER_HELD_MASK.store(0, Ordering::Relaxed);
+                    VIEWER_SHORTCUT_HELD.store(0, Ordering::Relaxed);
                 }
             }
         }
@@ -482,6 +543,7 @@ mod imp {
         VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
         VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
         VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+        VIEWER_SHORTCUT_HELD.store(0, Ordering::SeqCst);
         if let Ok(mut guard) = VIEWER_HOOK_SENDER.lock() {
             *guard = None;
         }

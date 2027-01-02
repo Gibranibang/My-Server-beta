@@ -2263,6 +2263,10 @@ fn screen_viewer_set_input_capture(
             .hwnd()
             .map(|h| h.0 as isize)
             .map_err(|e| format!("Gagal membaca HWND screen-viewer: {e}"))?;
+        trace_log(&format!(
+            "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={}",
+            label, hwnd_val, enabled
+        ));
         explorer_hook::set_viewer_capture_target(hwnd_val, label, enabled);
         Ok(enabled)
     }
@@ -2574,12 +2578,6 @@ pub fn run() {
                     }
                 }
                 let _ = window.hide();
-            }
-            tauri::WindowEvent::Focused(false) => {
-                let label = window.label();
-                if label == "screen-viewer" || label.starts_with("screen-viewer-") {
-                    explorer_hook::clear_viewer_capture_for_label(label);
-                }
             }
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                 if window.label() == "backend-window" {

@@ -451,6 +451,7 @@ mod win {
 
     // Standard Media Foundation ICodecAPI GUIDs
     const CODECAPI_AV_LOW_LATENCY_MODE: GUID = GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+    const MF_LOW_LATENCY: GUID = CODECAPI_AV_LOW_LATENCY_MODE;
     const CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE: GUID = GUID::from_u128(0x1c0608e9_370c_4710_8a58_cb6181c42423);
     const CODECAPI_AV_ENC_COMMON_MEAN_BITRATE: GUID = GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
     const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID = GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
@@ -561,6 +562,12 @@ mod win {
                     .cast::<IMFMediaEventGenerator>()
                     .map_err(|e| format!("IMFMediaEventGenerator cast failed for {gpu_name}: {e}"))?,
             );
+        }
+
+        // Request strict 1-in-1-out low-latency mode on the MFT attribute store before type negotiation
+        // (NVENC / AMF / QSV MFTs read MF_LOW_LATENCY during SetOutputType/SetInputType).
+        if let Ok(attrs) = unsafe { transform.GetAttributes() } {
+            let _ = unsafe { attrs.SetUINT32(&MF_LOW_LATENCY, 1) };
         }
 
         let codec_api: Option<ICodecAPI> = transform.cast().ok();

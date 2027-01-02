@@ -9,8 +9,8 @@
 
 use super::audio_wasapi::{AudioConfig, WasapiLoopbackCapture};
 use super::capture_dxgi::{
-    enumerate_monitors, enumerate_stream_sources, pick_monitor, CaptureConfig, CaptureEvent,
-    CapturedFrame, DesktopCapturer, VirtualDesktopBounds,
+    enumerate_monitors, enumerate_stream_sources, pick_monitor, CaptureBackendKind, CaptureConfig,
+    CaptureEvent, CapturedFrame, DesktopCapturer, VirtualDesktopBounds,
 };
 use super::encode_mft::{
     extract_sps_profile_idc, has_slice_nal, BitrateController, EncodedAccessUnit, EncoderConfig,
@@ -935,8 +935,13 @@ fn run_capture_worker(
         virtual_bounds: capturer.virtual_bounds(),
     });
 
-    let frame_pace = Duration::from_millis((1000 / target_fps.max(15)) as u64);
+    let clamped_fps = target_fps.clamp(15, 240) as u64;
+    let exact_frame_pace = Duration::from_micros(1_000_000 / clamped_fps);
+    // 90% of target period (~15 ms at 60 fps): never overshoots 60 Hz DXGI VSync (~16.67 ms),
+    // while still rate-limiting 144 Hz+ monitors and high-Hz mouse-only updates.
+    let dxgi_min_interval = Duration::from_micros(900_000 / clamped_fps);
     let mut last_tick = Instant::now();
+    let mut next_paced_deadline = Instant::now();
 
     loop {
         let (stopped, active, req_mon, req_gdi, recycle_buf) = {
@@ -1005,7 +1010,7 @@ fn run_capture_worker(
             continue;
         }
 
-        let wait_ms = frame_pace.as_millis().clamp(4, 16) as u32;
+        let wait_ms = exact_frame_pace.as_millis().clamp(4, 16) as u32;
         match capturer.capture_next_into(wait_ms, now_ms, recycle_buf) {
             Ok(CaptureEvent::Frame(frame)) => {
                 let cur_mon = capturer.active_monitor();
@@ -1024,14 +1029,32 @@ fn run_capture_worker(
                     st.latest_frame = Some(frame);
                     cvar.notify_one();
                 }
-                let elapsed = last_tick.elapsed();
-                if elapsed < frame_pace {
-                    let remain = frame_pace - elapsed;
-                    if remain > Duration::from_millis(1) {
-                        std::thread::sleep(remain);
+                if capturer.backend_kind() == CaptureBackendKind::DxgiDuplication {
+                    let elapsed = last_tick.elapsed();
+                    if elapsed < dxgi_min_interval {
+                        let remain = dxgi_min_interval - elapsed;
+                        if remain >= Duration::from_millis(1) {
+                            std::thread::sleep(remain);
+                        }
                     }
+                    last_tick = Instant::now();
+                    next_paced_deadline = last_tick;
+                } else {
+                    let now = Instant::now();
+                    if next_paced_deadline <= now {
+                        next_paced_deadline = now + exact_frame_pace;
+                    } else {
+                        let remain = next_paced_deadline - now;
+                        if remain >= Duration::from_millis(1) {
+                            std::thread::sleep(remain);
+                        }
+                        next_paced_deadline += exact_frame_pace;
+                        if next_paced_deadline + exact_frame_pace < Instant::now() {
+                            next_paced_deadline = Instant::now() + exact_frame_pace;
+                        }
+                    }
+                    last_tick = Instant::now();
                 }
-                last_tick = Instant::now();
             }
             Ok(CaptureEvent::SecureDesktopWarning { active, reason }) => {
                 let _ = event_tx.send(PipelineWorkerEvent::SecureDesktopWarning { active, reason });
@@ -1117,7 +1140,7 @@ fn run_encode_worker(
                 && !can_handle_idr
             {
                 let wait_dur = if encoder.has_in_flight() {
-                    Duration::from_millis(2)
+                    Duration::from_millis(1)
                 } else {
                     Duration::from_millis(16)
                 };
@@ -1329,6 +1352,21 @@ impl ActiveWebRtcSession {
         self.injector.release_all_inputs(now_unix_ms());
         if let Some(audio) = &mut self.audio {
             audio.restore_local_mute();
+        }
+    }
+
+    fn feed_udp_packet(&mut self, pkt: &[u8], src: SocketAddr, now: Instant) {
+        let dst = pick_matching_local_addr(&self.local_candidate_addrs, src.ip());
+        let is_relayed = self.remote_relay_ips.contains(&src.ip());
+        let next_tier = classify_route_tier(dst.ip(), src.ip(), is_relayed);
+        if next_tier != self.route_tier && next_tier != RouteTier::Unknown {
+            self.route_tier = next_tier;
+            let tier_kbps = self.bitrate.set_tier(next_tier);
+            let capped = tier_kbps.min(self.quality_cap_kbps);
+            self.pipeline.set_bitrate_kbps(capped);
+        }
+        if let Ok(receive) = Receive::new(Protocol::Udp, src, dst, pkt) {
+            let _ = self.rtc.handle_input(Input::Receive(now, receive));
         }
     }
 
@@ -2414,19 +2452,17 @@ pub async fn run_webrtc_host_loop(
                 }
             } => {
                 if let (Ok((n, src)), Some(sess)) = (udp_res, &mut active_session) {
-                    let dst = pick_matching_local_addr(&sess.local_candidate_addrs, src.ip());
-                    let is_relayed = sess.remote_relay_ips.contains(&src.ip());
-                    let next_tier = classify_route_tier(dst.ip(), src.ip(), is_relayed);
-                    if next_tier != sess.route_tier && next_tier != RouteTier::Unknown {
-                        sess.route_tier = next_tier;
-                        let tier_kbps = sess.bitrate.set_tier(next_tier);
-                        let capped = tier_kbps.min(sess.quality_cap_kbps);
-                        sess.pipeline.set_bitrate_kbps(capped);
+                    let rx_now = Instant::now();
+                    sess.feed_udp_packet(&udp_buf[..n], src, rx_now);
+                    for _ in 0..15 {
+                        match sess.udp.try_recv_from(&mut udp_buf) {
+                            Ok((more_n, more_src)) => {
+                                sess.feed_udp_packet(&udp_buf[..more_n], more_src, rx_now);
+                            }
+                            Err(_) => break,
+                        }
                     }
-                    if let Ok(receive) = Receive::new(Protocol::Udp, src, dst, &udp_buf[..n]) {
-                        let _ = sess.rtc.handle_input(Input::Receive(Instant::now(), receive));
-                        let _ = sess.drain_rtc_outputs(&cfg).await;
-                    }
+                    let _ = sess.drain_rtc_outputs(&cfg).await;
                 }
             }
         }

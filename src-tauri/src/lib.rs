@@ -1251,6 +1251,7 @@ async fn handle_explorer_transfer_cli_action(
 }
 
 fn start_explorer_hook_worker(app: AppHandle) {
+    let app_viewer = app.clone();
     let mut last_trigger: Option<(explorer_hook::ExplorerHotkeyAction, isize, std::time::Instant)> =
         None;
     explorer_hook::start_explorer_hook_with_logger(
@@ -1311,7 +1312,6 @@ fn start_explorer_hook_worker(app: AppHandle) {
         |msg| trace_log(msg),
     );
 
-    let app_viewer = app.clone();
     explorer_hook::set_viewer_hook_handler(move |ev| {
         let detail = match ev.action {
             explorer_hook::ViewerHookAction::ShortcutQuit => serde_json::json!({

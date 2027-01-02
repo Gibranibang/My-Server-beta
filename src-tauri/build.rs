@@ -40,6 +40,7 @@ const APP_COMMANDS: &[&str] = &[
   "screen_host_list_trusted_peers",
   "screen_host_revoke_trusted_peer",
   "open_screen_viewer_window",
+  "screen_viewer_set_input_capture",
 ];
 
 fn main() {

@@ -22,6 +22,8 @@ interface PendingConfirmInfo {
 
 interface StreamStats {
   route_tier: "lan" | "p2p" | "relay" | "unknown"
+  capture_ms?: number
+  encode_ms?: number
   fps: number
   net_rtt_ms: number
   packet_loss_pct: number
@@ -417,18 +419,29 @@ export default function ScreenStreamView(_props: ViewProps) {
             </div>
 
             {status?.latest_stats && (
-              <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-control bg-surface-sunken p-2 text-center font-mono text-micro tabular-nums">
-                <div>
-                  <span className="block text-ink-muted">FPS</span>
-                  <span className="font-bold text-ink">{Math.round(status.latest_stats.fps)}</span>
+              <div className="mt-2.5 rounded-control bg-surface-sunken p-2 font-mono text-micro tabular-nums">
+                <div className="grid grid-cols-3 gap-1.5 text-center">
+                  <div>
+                    <span className="block text-ink-muted">FPS</span>
+                    <span className="font-bold text-ink">{Math.round(status.latest_stats.fps)}</span>
+                  </div>
+                  <div>
+                    <span className="block text-ink-muted">RTT</span>
+                    <span className="font-bold text-ink">{Math.round(status.latest_stats.net_rtt_ms)} ms</span>
+                  </div>
+                  <div>
+                    <span className="block text-ink-muted">ROUTE</span>
+                    <span className="font-bold text-ink uppercase">{status.latest_stats.route_tier}</span>
+                  </div>
                 </div>
-                <div>
-                  <span className="block text-ink-muted">RTT</span>
-                  <span className="font-bold text-ink">{Math.round(status.latest_stats.net_rtt_ms)} ms</span>
-                </div>
-                <div>
-                  <span className="block text-ink-muted">ROUTE</span>
-                  <span className="font-bold text-ink uppercase">{status.latest_stats.route_tier}</span>
+                <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-line pt-1.5 text-[10px] text-ink-muted">
+                  <span className="truncate font-semibold text-ink">
+                    {status.latest_stats.active_codec || "H.264"}
+                  </span>
+                  <span className="shrink-0">
+                    Cap {typeof status.latest_stats.capture_ms === "number" ? status.latest_stats.capture_ms.toFixed(1) : "-"}ms · Enc{" "}
+                    {typeof status.latest_stats.encode_ms === "number" ? status.latest_stats.encode_ms.toFixed(1) : "-"}ms
+                  </span>
                 </div>
               </div>
             )}

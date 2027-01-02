@@ -921,9 +921,12 @@ pub async fn open_or_focus_screen_viewer_window(
         .unwrap_or_else(|| "{}".to_string());
 
     if let Some(wv) = app.get_webview_window(&window_label) {
+        crate::explorer_hook::clear_viewer_capture_for_label(&window_label);
         let _ = wv.set_title(&title);
-        let _ = wv.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h)));
-        let _ = wv.set_size(tauri::LogicalSize::new(init_w, init_h));
+        if !wv.is_fullscreen().unwrap_or(false) {
+            let _ = wv.set_min_size(Some(tauri::LogicalSize::new(min_w, min_h)));
+            let _ = wv.set_size(tauri::LogicalSize::new(init_w, init_h));
+        }
         let eval_js = format!(
             "window.__MYSERVER_DESKTOP_SHELL__ = true; \
              window.__MYSERVER_SCREEN_VIEWER_BOOTSTRAP__ = {bootstrap_json}; \

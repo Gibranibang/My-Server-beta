@@ -1310,6 +1310,54 @@ fn start_explorer_hook_worker(app: AppHandle) {
         },
         |msg| trace_log(msg),
     );
+
+    let app_viewer = app.clone();
+    explorer_hook::set_viewer_hook_handler(move |ev| {
+        let detail = match ev.action {
+            explorer_hook::ViewerHookAction::ShortcutQuit => serde_json::json!({
+                "kind": "shortcut",
+                "action": "quit",
+            }),
+            explorer_hook::ViewerHookAction::ShortcutToggleLock => serde_json::json!({
+                "kind": "shortcut",
+                "action": "toggle_lock",
+            }),
+            explorer_hook::ViewerHookAction::ShortcutToggleFullscreen => serde_json::json!({
+                "kind": "shortcut",
+                "action": "toggle_fullscreen",
+            }),
+            explorer_hook::ViewerHookAction::ShortcutToggleHud => serde_json::json!({
+                "kind": "shortcut",
+                "action": "toggle_hud",
+            }),
+            explorer_hook::ViewerHookAction::KeyScancode {
+                scancode,
+                pressed,
+                extended,
+            } => serde_json::json!({
+                "kind": "key",
+                "scancode": scancode,
+                "pressed": pressed,
+                "extended": extended,
+            }),
+        };
+        let target_label = if ev.window_label.trim().is_empty() {
+            "screen-viewer"
+        } else {
+            ev.window_label.as_str()
+        };
+        if let Some(wv) = app_viewer
+            .get_webview_window(target_label)
+            .or_else(|| app_viewer.get_webview_window("screen-viewer"))
+        {
+            if let Ok(detail_json) = serde_json::to_string(&detail) {
+                let _ = wv.eval(&format!(
+                    "window.dispatchEvent(new CustomEvent('myserver:viewer-hook-event', {{ detail: {} }}));",
+                    detail_json
+                ));
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -2200,6 +2248,31 @@ async fn open_screen_viewer_window(
     screen_supervisor::open_screen_viewer_window(app, params).await
 }
 
+#[tauri::command]
+fn screen_viewer_set_input_capture(
+    window: WebviewWindow,
+    enabled: bool,
+) -> Result<bool, String> {
+    let label = window.label().to_string();
+    if label != "screen-viewer" && !label.starts_with("screen-viewer-") {
+        return Err("Perintah hanya diizinkan untuk jendela screen-viewer.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd_val = window
+            .hwnd()
+            .map(|h| h.0 as isize)
+            .map_err(|e| format!("Gagal membaca HWND screen-viewer: {e}"))?;
+        explorer_hook::set_viewer_capture_target(hwnd_val, label, enabled);
+        Ok(enabled)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (label, enabled);
+        Ok(false)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
@@ -2473,6 +2546,7 @@ pub fn run() {
                 }
                 if window.label() == "screen-viewer" || window.label().starts_with("screen-viewer-") {
                     trace_log("screen-viewer CloseRequested -> closing viewer window only");
+                    explorer_hook::clear_viewer_capture_for_label(window.label());
                     return;
                 }
                 if window.label() == "backend-window" {
@@ -2500,6 +2574,12 @@ pub fn run() {
                     }
                 }
                 let _ = window.hide();
+            }
+            tauri::WindowEvent::Focused(false) => {
+                let label = window.label();
+                if label == "screen-viewer" || label.starts_with("screen-viewer-") {
+                    explorer_hook::clear_viewer_capture_for_label(label);
+                }
             }
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                 if window.label() == "backend-window" {
@@ -2591,7 +2671,8 @@ pub fn run() {
             screen_host_kick_session,
             screen_host_list_trusted_peers,
             screen_host_revoke_trusted_peer,
-            open_screen_viewer_window
+            open_screen_viewer_window,
+            screen_viewer_set_input_capture
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

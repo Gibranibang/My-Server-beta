@@ -431,8 +431,8 @@ mod win {
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
         EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW,
-        SRCCOPY,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC, HGDIOBJ, HMONITOR,
+        MONITORINFOEXW, SRCCOPY,
     };
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_ACCESS_FLAGS, UOI_NAME,
@@ -447,9 +447,105 @@ mod win {
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
     const MAX_CAPTURABLE_WINDOWS: usize = 24;
 
+    #[repr(C)]
+    struct CursorInfoRaw {
+        cb_size: u32,
+        flags: u32,
+        h_cursor: *mut core::ffi::c_void,
+        pt_x: i32,
+        pt_y: i32,
+    }
+
+    #[repr(C)]
+    struct IconInfoRaw {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: *mut core::ffi::c_void,
+        hbm_color: *mut core::ffi::c_void,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn PrintWindow(hwnd: HWND, hdcblt: HDC, nflags: u32) -> BOOL;
+        fn GetCursorInfo(pci: *mut CursorInfoRaw) -> BOOL;
+        fn GetIconInfo(hicon: *mut core::ffi::c_void, piconinfo: *mut IconInfoRaw) -> BOOL;
+        fn DrawIconEx(
+            hdc: HDC,
+            x_left: i32,
+            y_top: i32,
+            hicon: *mut core::ffi::c_void,
+            cx_width: i32,
+            cy_width: i32,
+            istep: u32,
+            hbr: *mut core::ffi::c_void,
+            di_flags: u32,
+        ) -> BOOL;
+    }
+
+    fn draw_gdi_cursor_onto_dc(
+        mem_dc: HDC,
+        origin_x: i32,
+        origin_y: i32,
+        width: i32,
+        height: i32,
+    ) {
+        const CURSOR_SHOWING_FLAG: u32 = 0x0000_0001;
+        const DI_NORMAL_FLAG: u32 = 0x0003;
+        const DI_DEFAULTSIZE_FLAG: u32 = 0x0008;
+
+        let mut ci = CursorInfoRaw {
+            cb_size: core::mem::size_of::<CursorInfoRaw>() as u32,
+            flags: 0,
+            h_cursor: core::ptr::null_mut(),
+            pt_x: 0,
+            pt_y: 0,
+        };
+        if !unsafe { GetCursorInfo(&mut ci) }.as_bool() {
+            return;
+        }
+        if (ci.flags & CURSOR_SHOWING_FLAG) == 0 || ci.h_cursor.is_null() {
+            return;
+        }
+
+        let mut hot_x = 0i32;
+        let mut hot_y = 0i32;
+        let mut icon_info = IconInfoRaw {
+            f_icon: 0,
+            x_hotspot: 0,
+            y_hotspot: 0,
+            hbm_mask: core::ptr::null_mut(),
+            hbm_color: core::ptr::null_mut(),
+        };
+        if unsafe { GetIconInfo(ci.h_cursor, &mut icon_info) }.as_bool() {
+            hot_x = icon_info.x_hotspot as i32;
+            hot_y = icon_info.y_hotspot as i32;
+            if !icon_info.hbm_mask.is_null() {
+                let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbm_mask)) };
+            }
+            if !icon_info.hbm_color.is_null() {
+                let _ = unsafe { DeleteObject(HGDIOBJ(icon_info.hbm_color)) };
+            }
+        }
+
+        let draw_x = ci.pt_x.saturating_sub(origin_x).saturating_sub(hot_x);
+        let draw_y = ci.pt_y.saturating_sub(origin_y).saturating_sub(hot_y);
+        if draw_x < -128 || draw_y < -128 || draw_x > width + 128 || draw_y > height + 128 {
+            return;
+        }
+        let _ = unsafe {
+            DrawIconEx(
+                mem_dc,
+                draw_x,
+                draw_y,
+                ci.h_cursor,
+                0,
+                0,
+                0,
+                core::ptr::null_mut(),
+                DI_NORMAL_FLAG | DI_DEFAULTSIZE_FLAG,
+            )
+        };
     }
 
     unsafe extern "system" fn enum_window_proc(hwnd: HWND, data: LPARAM) -> BOOL {
@@ -966,6 +1062,9 @@ mod win {
             if bgra.len() != total_bytes {
                 bgra.resize(total_bytes, 0);
             }
+            if blit_ok && self.last_cursor.is_none() {
+                draw_gdi_cursor_onto_dc(mem_dc, win_info.x, win_info.y, w as i32, h as i32);
+            }
             let mut bi = BITMAPINFO::default();
             bi.bmiHeader = BITMAPINFOHEADER {
                 biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1339,6 +1438,9 @@ mod win {
             let blit_ok = unsafe {
                 BitBlt(mem_dc, 0, 0, w as i32, h as i32, Some(screen_dc), mon.x, mon.y, SRCCOPY)
             };
+            if blit_ok.is_ok() {
+                draw_gdi_cursor_onto_dc(mem_dc, mon.x, mon.y, w as i32, h as i32);
+            }
 
             let total_bytes = (w as usize) * (h as usize) * 4;
             let mut bgra = recycle_buf.unwrap_or_else(|| Vec::with_capacity(total_bytes));

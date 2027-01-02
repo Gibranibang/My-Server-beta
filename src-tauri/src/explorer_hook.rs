@@ -13,6 +13,25 @@ pub struct ExplorerHotkeyEvent {
     pub top_tab_hwnd: isize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerHookAction {
+    ShortcutQuit,
+    ShortcutToggleLock,
+    ShortcutToggleFullscreen,
+    ShortcutToggleHud,
+    KeyScancode {
+        scancode: u16,
+        pressed: bool,
+        extended: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewerHookEvent {
+    pub window_label: String,
+    pub action: ViewerHookAction,
+}
+
 static HOOK_ENABLED: AtomicBool = AtomicBool::new(true);
 
 pub fn set_explorer_hotkey_enabled(enabled: bool) {
@@ -25,26 +44,44 @@ pub fn is_explorer_hotkey_enabled() -> bool {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{ExplorerHotkeyAction, ExplorerHotkeyEvent, HOOK_ENABLED};
+    use super::{
+        ExplorerHotkeyAction, ExplorerHotkeyEvent, ViewerHookAction, ViewerHookEvent, HOOK_ENABLED,
+    };
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
     use std::sync::{mpsc, Mutex};
 
     const WH_KEYBOARD_LL: i32 = 13;
     const WM_KEYDOWN: usize = 0x0100;
+    const WM_KEYUP: usize = 0x0101;
     const WM_SYSKEYDOWN: usize = 0x0104;
+    const WM_SYSKEYUP: usize = 0x0105;
     const WM_QUIT: u32 = 0x0012;
 
+    const VK_TAB: u32 = 0x09;
     const VK_SHIFT: i32 = 0x10;
     const VK_CONTROL: i32 = 0x11;
     const VK_MENU: i32 = 0x12;
+    const VK_ESCAPE: u32 = 0x1B;
     const VK_C: u32 = 0x43;
+    const VK_F: u32 = 0x46;
+    const VK_H: u32 = 0x48;
+    const VK_Q: u32 = 0x51;
     const VK_V: u32 = 0x56;
+    const VK_Z: u32 = 0x5A;
     const VK_LWIN: i32 = 0x5B;
     const VK_RWIN: i32 = 0x5C;
+    const VK_F4: u32 = 0x73;
     const VK_RCONTROL: i32 = 0xA3;
     const VK_RMENU: i32 = 0xA5;
+    const LLKHF_INJECTED: u32 = 0x10;
     const LLKHF_ALTDOWN: u32 = 0x20;
+
+    const BIT_LWIN: u8 = 1u8 << 0;
+    const BIT_RWIN: u8 = 1u8 << 1;
+    const BIT_TAB: u8 = 1u8 << 2;
+    const BIT_F4: u8 = 1u8 << 3;
+    const BIT_ESC: u8 = 1u8 << 4;
 
     #[repr(C)]
     struct KbdLlHookStruct {
@@ -137,6 +174,86 @@ mod imp {
 
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static HOOK_SENDER: Mutex<Option<mpsc::SyncSender<ExplorerHotkeyEvent>>> = Mutex::new(None);
+    static VIEWER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static VIEWER_CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
+    static VIEWER_HELD_MASK: AtomicU8 = AtomicU8::new(0);
+    static VIEWER_CAPTURE_LABEL: Mutex<String> = Mutex::new(String::new());
+    static VIEWER_HOOK_SENDER: Mutex<Option<mpsc::SyncSender<ViewerHookAction>>> = Mutex::new(None);
+
+    fn emit_viewer_action(action: ViewerHookAction) {
+        if let Ok(guard) = VIEWER_HOOK_SENDER.try_lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.try_send(action);
+            }
+        }
+    }
+
+    fn map_viewer_system_key(vk_code: u32) -> Option<(u8, u16, bool, bool)> {
+        if vk_code == VK_LWIN as u32 {
+            Some((BIT_LWIN, 0x5B, true, false))
+        } else if vk_code == VK_RWIN as u32 {
+            Some((BIT_RWIN, 0x5C, true, false))
+        } else if vk_code == VK_ESCAPE {
+            Some((BIT_ESC, 0x01, false, false))
+        } else if vk_code == VK_TAB {
+            Some((BIT_TAB, 0x0F, false, true))
+        } else if vk_code == VK_F4 {
+            Some((BIT_F4, 0x3E, false, true))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_viewer_capture_target(hwnd: isize, window_label: String, enabled: bool) {
+        if let Ok(mut guard) = VIEWER_CAPTURE_LABEL.lock() {
+            *guard = window_label;
+        }
+        VIEWER_CAPTURE_HWND.store(hwnd, Ordering::SeqCst);
+        VIEWER_CAPTURE_ACTIVE.store(enabled && hwnd != 0, Ordering::SeqCst);
+        if !enabled || hwnd == 0 {
+            VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn clear_viewer_capture_for_label(window_label: &str) {
+        if let Ok(guard) = VIEWER_CAPTURE_LABEL.lock() {
+            if *guard == window_label {
+                VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+                VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
+                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+            }
+        }
+    }
+
+    pub fn set_viewer_hook_handler<F>(mut on_event: F)
+    where
+        F: FnMut(ViewerHookEvent) + Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel::<ViewerHookAction>(64);
+        if let Ok(mut guard) = VIEWER_HOOK_SENDER.lock() {
+            *guard = Some(tx);
+        }
+        std::thread::Builder::new()
+            .name("myserver-viewer-hook-worker".to_string())
+            .spawn(move || {
+                while let Ok(action) = rx.recv() {
+                    let window_label = VIEWER_CAPTURE_LABEL
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let label = if window_label.is_empty() {
+                        "screen-viewer".to_string()
+                    } else {
+                        window_label
+                    };
+                    on_event(ViewerHookEvent {
+                        window_label: label,
+                        action,
+                    });
+                }
+            })
+            .ok();
+    }
 
     fn is_explorer_class(hwnd: *mut c_void) -> bool {
         if hwnd.is_null() {
@@ -156,6 +273,75 @@ mod imp {
         w_param: usize,
         l_param: isize,
     ) -> isize {
+        if n_code >= 0 && l_param != 0 && VIEWER_CAPTURE_ACTIVE.load(Ordering::Relaxed) {
+            let kbd = unsafe { &*(l_param as *const KbdLlHookStruct) };
+            if (kbd.flags & LLKHF_INJECTED) == 0 {
+                let target_hwnd = VIEWER_CAPTURE_HWND.load(Ordering::Relaxed);
+                let fg = unsafe { GetForegroundWindow() } as isize;
+                if target_hwnd != 0 && fg == target_hwnd {
+                    let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
+                    let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
+                    let ctrl_down = unsafe { GetAsyncKeyState(VK_CONTROL) } < 0;
+                    let alt_down =
+                        (kbd.flags & LLKHF_ALTDOWN) != 0 || unsafe { GetAsyncKeyState(VK_MENU) } < 0;
+                    let shift_down = unsafe { GetAsyncKeyState(VK_SHIFT) } < 0;
+
+                    if is_down && ctrl_down && alt_down && shift_down {
+                        match kbd.vk_code {
+                            VK_Q => {
+                                VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+                                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                                emit_viewer_action(ViewerHookAction::ShortcutQuit);
+                                return 1;
+                            }
+                            VK_Z => {
+                                VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+                                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+                                emit_viewer_action(ViewerHookAction::ShortcutToggleLock);
+                                return 1;
+                            }
+                            VK_F => {
+                                emit_viewer_action(ViewerHookAction::ShortcutToggleFullscreen);
+                                return 1;
+                            }
+                            VK_H => {
+                                emit_viewer_action(ViewerHookAction::ShortcutToggleHud);
+                                return 1;
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some((bit, scancode, extended, requires_alt)) =
+                        map_viewer_system_key(kbd.vk_code)
+                    {
+                        if is_down {
+                            if !requires_alt || alt_down {
+                                VIEWER_HELD_MASK.fetch_or(bit, Ordering::SeqCst);
+                                emit_viewer_action(ViewerHookAction::KeyScancode {
+                                    scancode,
+                                    pressed: true,
+                                    extended,
+                                });
+                                return 1;
+                            }
+                        } else if is_up {
+                            if (VIEWER_HELD_MASK.fetch_and(!bit, Ordering::SeqCst) & bit) != 0 {
+                                emit_viewer_action(ViewerHookAction::KeyScancode {
+                                    scancode,
+                                    pressed: false,
+                                    extended,
+                                });
+                                return 1;
+                            }
+                        }
+                    }
+                } else {
+                    VIEWER_HELD_MASK.store(0, Ordering::Relaxed);
+                }
+            }
+        }
+
         if n_code >= 0
             && HOOK_ENABLED.load(Ordering::Relaxed)
             && (w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN)
@@ -293,6 +479,12 @@ mod imp {
     }
 
     pub fn stop_explorer_hook() {
+        VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+        VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
+        VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
+        if let Ok(mut guard) = VIEWER_HOOK_SENDER.lock() {
+            *guard = None;
+        }
         let tid = HOOK_THREAD_ID.load(Ordering::SeqCst);
         if tid != 0 {
             unsafe {
@@ -304,7 +496,7 @@ mod imp {
 
 #[cfg(not(target_os = "windows"))]
 mod imp {
-    use super::ExplorerHotkeyEvent;
+    use super::{ExplorerHotkeyEvent, ViewerHookEvent};
 
     pub fn start_explorer_hook<F>(_on_event: F)
     where
@@ -320,6 +512,19 @@ mod imp {
     }
 
     pub fn stop_explorer_hook() {}
+
+    pub fn set_viewer_capture_target(_hwnd: isize, _window_label: String, _enabled: bool) {}
+
+    pub fn clear_viewer_capture_for_label(_window_label: &str) {}
+
+    pub fn set_viewer_hook_handler<F>(_on_event: F)
+    where
+        F: FnMut(ViewerHookEvent) + Send + 'static,
+    {
+    }
 }
 
-pub use imp::{start_explorer_hook, start_explorer_hook_with_logger, stop_explorer_hook};
+pub use imp::{
+    clear_viewer_capture_for_label, set_viewer_capture_target, set_viewer_hook_handler,
+    start_explorer_hook, start_explorer_hook_with_logger, stop_explorer_hook,
+};

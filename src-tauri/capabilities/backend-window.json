@@ -13,6 +13,8 @@
     "core:window:allow-close",
     "core:window:allow-set-size",
     "core:window:allow-set-min-size",
+    "core:window:allow-set-fullscreen",
+    "core:window:allow-is-fullscreen",
     "allow-open-in-browser",
     "allow-hide-backend-window",
     "allow-open-backend-window-with-intent",
@@ -35,6 +37,7 @@
     "allow-screen-host-kick-session",
     "allow-screen-host-list-trusted-peers",
     "allow-screen-host-revoke-trusted-peer",
-    "allow-open-screen-viewer-window"
+    "allow-open-screen-viewer-window",
+    "allow-screen-viewer-set-input-capture"
   ]
 }

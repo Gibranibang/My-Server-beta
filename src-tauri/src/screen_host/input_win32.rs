@@ -9,7 +9,7 @@
 //! - Deterministic `DeadManWatchdog` (`300 ms`) calling `release_all_inputs()` on disconnect/timeout
 //! - UIPI elevation mismatch detection when `SendInput` is silently dropped by Windows.
 
-use super::capture_dxgi::{map_norm_to_virtual_desktop, VirtualDesktopBounds};
+use super::capture_dxgi::{map_norm_to_virtual_desktop, parse_window_hwnd, VirtualDesktopBounds};
 use myserver_stream_proto::input::{
     clamp_rel_delta, clamp_scroll_delta, sanitize_unicode_text, DeadManWatchdog, InputEvent,
     MouseButton, TouchAction, DEFAULT_DEAD_MAN_TIMEOUT_MS,
@@ -99,12 +99,13 @@ impl HeldInputState {
 #[cfg(target_os = "windows")]
 mod backend {
     use super::*;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -114,7 +115,10 @@ mod backend {
         MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
         MOUSEINPUT, VIRTUAL_KEY,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
 
     const XBUTTON1_DATA: u32 = 0x0001;
     const XBUTTON2_DATA: u32 = 0x0002;
@@ -250,6 +254,43 @@ mod backend {
         send_inputs(&[key_scancode_input(scancode, pressed, extended)])
     }
 
+    pub fn ensure_window_foreground(hwnd_val: isize) -> bool {
+        if hwnd_val == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+        let fg = unsafe { GetForegroundWindow() };
+        if fg == hwnd {
+            return true;
+        }
+        if unsafe { IsIconic(hwnd) }.as_bool() {
+            let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+        }
+        let current_tid = unsafe { GetCurrentThreadId() };
+        let fore_tid = if !fg.0.is_null() {
+            unsafe { GetWindowThreadProcessId(fg, None) }
+        } else {
+            0
+        };
+        let target_tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+        let attached_fore = fore_tid != 0
+            && fore_tid != current_tid
+            && unsafe { AttachThreadInput(current_tid, fore_tid, true) }.as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != current_tid
+            && target_tid != fore_tid
+            && unsafe { AttachThreadInput(current_tid, target_tid, true) }.as_bool();
+        let _ = unsafe { BringWindowToTop(hwnd) };
+        let ok = unsafe { SetForegroundWindow(hwnd) }.as_bool();
+        if attached_target {
+            let _ = unsafe { AttachThreadInput(current_tid, target_tid, false) };
+        }
+        if attached_fore {
+            let _ = unsafe { AttachThreadInput(current_tid, fore_tid, false) };
+        }
+        ok
+    }
+
     pub fn inject_unicode_text(text: &str) -> (usize, bool) {
         let mut batch = Vec::new();
         for unit in text.encode_utf16() {
@@ -307,6 +348,10 @@ mod backend {
         (1, false)
     }
 
+    pub fn ensure_window_foreground(_hwnd_val: isize) -> bool {
+        true
+    }
+
     pub fn inject_unicode_text(text: &str) -> (usize, bool) {
         (text.encode_utf16().count() * 2, false)
     }
@@ -319,6 +364,8 @@ pub struct Win32InputInjector {
     held: HeldInputState,
     watchdog: DeadManWatchdog,
     last_touch_down: bool,
+    target_window_hwnd: Option<isize>,
+    last_focus_attempt_ms: u64,
 }
 
 impl Win32InputInjector {
@@ -328,6 +375,7 @@ impl Win32InputInjector {
         virtual_bounds: VirtualDesktopBounds,
     ) -> Self {
         let watchdog = DeadManWatchdog::new(config.dead_man_timeout_ms);
+        let target_window_hwnd = parse_window_hwnd(&active_monitor.id);
         Self {
             config,
             active_monitor,
@@ -335,6 +383,8 @@ impl Win32InputInjector {
             held: HeldInputState::default(),
             watchdog,
             last_touch_down: false,
+            target_window_hwnd,
+            last_focus_attempt_ms: 0,
         }
     }
 
@@ -350,8 +400,28 @@ impl Win32InputInjector {
         active_monitor: MonitorInfo,
         virtual_bounds: VirtualDesktopBounds,
     ) {
+        let next_hwnd = parse_window_hwnd(&active_monitor.id);
+        let switched_window = next_hwnd.is_some() && next_hwnd != self.target_window_hwnd;
+        self.target_window_hwnd = next_hwnd;
         self.active_monitor = active_monitor;
         self.virtual_bounds = virtual_bounds;
+        if switched_window {
+            self.last_focus_attempt_ms = 0;
+            if let Some(hwnd) = next_hwnd {
+                let _ = backend::ensure_window_foreground(hwnd);
+            }
+        }
+    }
+
+    fn maybe_focus_target_window(&mut self, now_ms: u64) {
+        if let Some(hwnd) = self.target_window_hwnd {
+            if self.last_focus_attempt_ms == 0
+                || now_ms.saturating_sub(self.last_focus_attempt_ms) >= 300
+            {
+                self.last_focus_attempt_ms = now_ms;
+                let _ = backend::ensure_window_foreground(hwnd);
+            }
+        }
     }
 
     pub fn held_state(&self) -> &HeldInputState {
@@ -387,6 +457,9 @@ impl Win32InputInjector {
                 self.watchdog.on_input(now_ms, self.held.has_any());
             }
             InputEvent::MouseBtn { button, pressed } => {
+                if pressed {
+                    self.maybe_focus_target_window(now_ms);
+                }
                 self.held.set_mouse(button, pressed);
                 let (n, blocked) = backend::inject_mouse_button(button, pressed);
                 outcome.injected = n;
@@ -407,6 +480,9 @@ impl Win32InputInjector {
                 pressed,
                 extended,
             } => {
+                if pressed {
+                    self.maybe_focus_target_window(now_ms);
+                }
                 self.held.set_key(scancode, extended, pressed);
                 let (n, blocked) = backend::inject_key_scancode(scancode, pressed, extended);
                 outcome.injected = n;
@@ -416,6 +492,7 @@ impl Win32InputInjector {
             InputEvent::UnicodeText { text } => {
                 let clean = sanitize_unicode_text(&text);
                 if !clean.is_empty() {
+                    self.maybe_focus_target_window(now_ms);
                     let (n, blocked) = backend::inject_unicode_text(&clean);
                     outcome.injected = n;
                     outcome.uipi_blocked = blocked;
@@ -430,6 +507,9 @@ impl Win32InputInjector {
                 ..
             } => {
                 if pointer_id == 0 {
+                    if matches!(action, TouchAction::Down) {
+                        self.maybe_focus_target_window(now_ms);
+                    }
                     let (abs_x, abs_y) = map_norm_to_virtual_desktop(
                         &self.active_monitor,
                         &self.virtual_bounds,
@@ -590,5 +670,21 @@ mod tests {
         inj.dispatch(InputEvent::InputHeartbeat, 1200);
         assert!(!inj.poll_dead_man(1400));
         assert!(inj.poll_dead_man(1505));
+    }
+
+    #[test]
+    fn window_source_updates_target_hwnd_and_clears_for_display() {
+        let mut mon = test_monitor();
+        let bounds = VirtualDesktopBounds::default();
+        let mut inj = Win32InputInjector::new(InputInjectorConfig::default(), mon.clone(), bounds);
+        assert_eq!(inj.target_window_hwnd, None);
+
+        mon.id = "win:0x12AB34".into();
+        inj.update_display_geometry(mon.clone(), bounds);
+        assert_eq!(inj.target_window_hwnd, Some(0x12AB34));
+
+        mon.id = "PRIMARY".into();
+        inj.update_display_geometry(mon, bounds);
+        assert_eq!(inj.target_window_hwnd, None);
     }
 }

@@ -702,6 +702,10 @@ enum PipelineWorkerEvent {
         active_monitor: MonitorInfo,
         virtual_bounds: VirtualDesktopBounds,
     },
+    ActiveGeometry {
+        active_monitor: MonitorInfo,
+        virtual_bounds: VirtualDesktopBounds,
+    },
     SecureDesktopWarning {
         active: bool,
         reason: String,
@@ -862,22 +866,35 @@ impl Drop for MediaPipeline {
     }
 }
 
+/// Pushes an encoded AU into the bounded output queue.
+/// Returns `true` if a non-IDR overflow forced a queue flush and the caller should request a fresh IDR.
 fn push_encoded_item(
     queue: &Arc<Mutex<VecDeque<EncodedPipelineItem>>>,
     notify: &Arc<tokio::sync::Notify>,
     item: EncodedPipelineItem,
-) {
+) -> bool {
+    let mut needs_idr = false;
+    let mut pushed = false;
     if let Ok(mut q) = queue.lock() {
-        while q.len() >= MAX_ENCODED_QUEUE_LEN {
-            if let Some(pos) = q.iter().position(|it| !it.au.is_keyframe) {
-                q.remove(pos);
+        if q.len() >= MAX_ENCODED_QUEUE_LEN {
+            if item.au.is_keyframe {
+                q.clear();
+                q.push_back(item);
+                pushed = true;
             } else {
-                q.pop_front();
+                // Never pluck a single mid-GOP P-frame; flush and request a fresh IDR cleanly.
+                q.clear();
+                needs_idr = true;
             }
+        } else {
+            q.push_back(item);
+            pushed = true;
         }
-        q.push_back(item);
     }
-    notify.notify_one();
+    if pushed {
+        notify.notify_one();
+    }
+    needs_idr
 }
 
 fn return_bgra_buf(state: &mut MailboxState, mut buf: Vec<u8>) {
@@ -911,6 +928,7 @@ fn run_capture_worker(
 
     let init_mon = capturer.active_monitor().clone();
     let mut last_active_size = (init_mon.width, init_mon.height);
+    let mut last_active_origin = (init_mon.x, init_mon.y);
     let _ = event_tx.send(PipelineWorkerEvent::Monitors {
         monitors: capturer.stream_sources(),
         active_monitor: init_mon,
@@ -950,6 +968,7 @@ fn run_capture_worker(
                         virtual_bounds: capturer.virtual_bounds(),
                     });
                     last_active_size = (picked.width, picked.height);
+                    last_active_origin = (picked.x, picked.y);
                     let (lock, cvar) = &*mailbox;
                     if let Ok(mut st) = lock.lock() {
                         st.pending_encoder_reconfigure = Some((picked.width, picked.height));
@@ -989,6 +1008,14 @@ fn run_capture_worker(
         let wait_ms = frame_pace.as_millis().clamp(4, 16) as u32;
         match capturer.capture_next_into(wait_ms, now_ms, recycle_buf) {
             Ok(CaptureEvent::Frame(frame)) => {
+                let cur_mon = capturer.active_monitor();
+                if (cur_mon.x, cur_mon.y) != last_active_origin {
+                    last_active_origin = (cur_mon.x, cur_mon.y);
+                    let _ = event_tx.send(PipelineWorkerEvent::ActiveGeometry {
+                        active_monitor: cur_mon.clone(),
+                        virtual_bounds: capturer.virtual_bounds(),
+                    });
+                }
                 let (lock, cvar) = &*mailbox;
                 if let Ok(mut st) = lock.lock() {
                     if let Some(old) = st.latest_frame.take() {
@@ -1013,6 +1040,7 @@ fn run_capture_worker(
             Ok(CaptureEvent::MonitorsChanged(monitors)) => {
                 let active_mon = capturer.active_monitor().clone();
                 let new_size = (active_mon.width, active_mon.height);
+                last_active_origin = (active_mon.x, active_mon.y);
                 let _ = event_tx.send(PipelineWorkerEvent::Monitors {
                     monitors,
                     active_monitor: active_mon,
@@ -1029,7 +1057,8 @@ fn run_capture_worker(
                     }
                 }
             }
-            Ok(CaptureEvent::NoChange | CaptureEvent::IdleKeepalive | CaptureEvent::DeviceLostRecovering { .. }) => {
+            Ok(CaptureEvent::NoChange | CaptureEvent::IdleKeepalive) => {}
+            Ok(CaptureEvent::DeviceLostRecovering { .. }) => {
                 std::thread::sleep(Duration::from_millis(4));
             }
             Err(_) => {
@@ -1087,7 +1116,12 @@ fn run_encode_worker(
                 && st.pending_bitrate_kbps.is_none()
                 && !can_handle_idr
             {
-                if let Ok((guard, _)) = cvar.wait_timeout(st, Duration::from_millis(16)) {
+                let wait_dur = if encoder.has_in_flight() {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(16)
+                };
+                if let Ok((guard, _)) = cvar.wait_timeout(st, wait_dur) {
                     st = guard;
                 } else {
                     break;
@@ -1164,15 +1198,21 @@ fn run_encode_worker(
             let cap_ms = frame.capture_ms;
             match encoder.encode_bgra_multi(&frame, now_ms) {
                 Ok(aus) => {
+                    let mut overflow_idr = false;
                     for au in aus {
-                        push_encoded_item(
+                        if push_encoded_item(
                             &encoded_queue,
                             &notify,
                             EncodedPipelineItem {
                                 au,
                                 capture_ms: cap_ms,
                             },
-                        );
+                        ) {
+                            overflow_idr = true;
+                        }
+                    }
+                    if overflow_idr {
+                        let _ = encoder.request_idr(now_ms);
                     }
                 }
                 Err(e) => {
@@ -1186,15 +1226,21 @@ fn run_encode_worker(
             }
         } else {
             let drained = encoder.drain_outputs(now_ms);
+            let mut overflow_idr = false;
             for au in drained {
-                push_encoded_item(
+                if push_encoded_item(
                     &encoded_queue,
                     &notify,
                     EncodedPipelineItem {
                         au,
                         capture_ms: 0.0,
                     },
-                );
+                ) {
+                    overflow_idr = true;
+                }
+            }
+            if overflow_idr {
+                let _ = encoder.request_idr(now_ms);
             }
 
             if (want_idr || encoder.has_pending_idr())
@@ -1205,15 +1251,21 @@ fn run_encode_worker(
                     let _ = encoder.request_idr(now_ms);
                     match encoder.encode_bgra_multi(cached, now_ms) {
                         Ok(aus) => {
+                            let mut retry_overflow_idr = false;
                             for au in aus {
-                                push_encoded_item(
+                                if push_encoded_item(
                                     &encoded_queue,
                                     &notify,
                                     EncodedPipelineItem {
                                         au,
                                         capture_ms: cached.capture_ms,
                                     },
-                                );
+                                ) {
+                                    retry_overflow_idr = true;
+                                }
+                            }
+                            if retry_overflow_idr {
+                                let _ = encoder.request_idr(now_ms);
                             }
                         }
                         Err(e) => {
@@ -1505,6 +1557,14 @@ impl ActiveWebRtcSession {
                         session_id: self.session_id.clone(),
                         monitors,
                     });
+                }
+                PipelineWorkerEvent::ActiveGeometry {
+                    active_monitor,
+                    virtual_bounds,
+                } => {
+                    self.injector
+                        .update_display_geometry(active_monitor.clone(), virtual_bounds);
+                    self.active_monitor = active_monitor;
                 }
                 PipelineWorkerEvent::SecureDesktopWarning { active, reason } => {
                     emit_sidecar_event(&SidecarEvent::SecureDesktopWarning { active, reason });

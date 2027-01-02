@@ -486,8 +486,8 @@ mod win {
         cached_sps: Vec<u8>,
         cached_pps: Vec<u8>,
         pending_need_input: u32,
-        pending_pts_queue: VecDeque<u64>,
-        pending_outputs: VecDeque<(Vec<u8>, u64)>,
+        pending_pts_queue: VecDeque<(u64, Instant)>,
+        pending_outputs: VecDeque<(Vec<u8>, u64, f32)>,
         pending_idr: bool,
         keyframe_gate: KeyframeGate,
         stream_start_ms: Option<u64>,
@@ -743,18 +743,25 @@ mod win {
             self.pending_idr
         }
 
-        fn push_pending_output(&mut self, bytes: Vec<u8>, pts_90khz: u64) {
+        pub fn has_in_flight(&self) -> bool {
+            self.is_async && !self.pending_pts_queue.is_empty()
+        }
+
+        fn push_pending_output(&mut self, bytes: Vec<u8>, pts_90khz: u64, encode_ms: f32) {
             if bytes.is_empty() {
                 return;
             }
-            while self.pending_outputs.len() >= MAX_PENDING_ENCODER_OUTPUTS {
-                if let Some(pos) = self.pending_outputs.iter().position(|(b, _)| !is_idr_access_unit(b)) {
-                    self.pending_outputs.remove(pos);
+            if self.pending_outputs.len() >= MAX_PENDING_ENCODER_OUTPUTS {
+                if is_idr_access_unit(&bytes) {
+                    self.pending_outputs.clear();
+                    self.pending_outputs.push_back((bytes, pts_90khz, encode_ms));
                 } else {
-                    self.pending_outputs.pop_front();
+                    self.pending_outputs.retain(|(b, _, _)| is_idr_access_unit(b));
+                    self.pending_idr = true;
                 }
+                return;
             }
-            self.pending_outputs.push_back((bytes, pts_90khz));
+            self.pending_outputs.push_back((bytes, pts_90khz, encode_ms));
         }
 
         fn drain_async_events(&mut self, fallback_now_ms: u64) {
@@ -780,14 +787,18 @@ mod win {
                     self.pending_need_input = self.pending_need_input.saturating_add(1);
                 } else if ev_type == ME_TRANSFORM_HAVE_OUTPUT {
                     if let Some(bytes) = self.drain_one_output() {
-                        let pts = self.pending_pts_queue.pop_front().unwrap_or_else(|| {
-                            compute_monotonic_pts_90khz(
-                                &mut self.stream_start_ms,
-                                &mut self.last_pts_90khz,
-                                fallback_now_ms,
+                        let (pts, started_at) = self.pending_pts_queue.pop_front().unwrap_or_else(|| {
+                            (
+                                compute_monotonic_pts_90khz(
+                                    &mut self.stream_start_ms,
+                                    &mut self.last_pts_90khz,
+                                    fallback_now_ms,
+                                ),
+                                Instant::now(),
                             )
                         });
-                        self.push_pending_output(bytes, pts);
+                        let enc_ms = started_at.elapsed().as_secs_f32() * 1000.0;
+                        self.push_pending_output(bytes, pts, enc_ms);
                     }
                 }
             }
@@ -809,11 +820,10 @@ mod win {
         }
 
         pub fn drain_outputs(&mut self, now_ms: u64) -> Vec<EncodedAccessUnit> {
-            let started = Instant::now();
             self.drain_async_events(now_ms);
             let mut out = Vec::with_capacity(self.pending_outputs.len());
-            while let Some((raw, pts)) = self.pending_outputs.pop_front() {
-                if let Some(au) = self.finalize_access_unit(raw, pts, started.elapsed().as_secs_f32() * 1000.0) {
+            while let Some((raw, pts, enc_ms)) = self.pending_outputs.pop_front() {
+                if let Some(au) = self.finalize_access_unit(raw, pts, enc_ms) {
                     out.push(au);
                 }
             }
@@ -962,7 +972,7 @@ mod win {
                             if self.pending_pts_queue.len() >= MAX_PENDING_ENCODER_OUTPUTS {
                                 self.pending_pts_queue.pop_front();
                             }
-                            self.pending_pts_queue.push_back(pts_90khz);
+                            self.pending_pts_queue.push_back((pts_90khz, started));
                         }
                         Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {
                             self.pending_need_input = 0;
@@ -984,7 +994,8 @@ mod win {
                     }
                     for _ in 0..4 {
                         if let Some(bytes) = self.drain_one_output() {
-                            self.push_pending_output(bytes, pts_90khz);
+                            let enc_ms = started.elapsed().as_secs_f32() * 1000.0;
+                            self.push_pending_output(bytes, pts_90khz, enc_ms);
                         } else {
                             break;
                         }
@@ -992,10 +1003,9 @@ mod win {
                 }
             }
 
-            let encode_ms = started.elapsed().as_secs_f32() * 1000.0;
             let mut out = Vec::with_capacity(self.pending_outputs.len());
-            while let Some((raw, au_pts)) = self.pending_outputs.pop_front() {
-                if let Some(au) = self.finalize_access_unit(raw, au_pts, encode_ms) {
+            while let Some((raw, au_pts, enc_ms)) = self.pending_outputs.pop_front() {
+                if let Some(au) = self.finalize_access_unit(raw, au_pts, enc_ms) {
                     out.push(au);
                 }
             }
@@ -1079,6 +1089,10 @@ mod win {
 
         pub fn has_pending_idr(&self) -> bool {
             self.force_next_idr
+        }
+
+        pub fn has_in_flight(&self) -> bool {
+            false
         }
 
         pub fn drain_outputs(&mut self, _now_ms: u64) -> Vec<EncodedAccessUnit> {

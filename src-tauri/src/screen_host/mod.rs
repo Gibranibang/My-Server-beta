@@ -207,6 +207,7 @@ impl WindowsTimerResolutionGuard {
         const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
         const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
         const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
 
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -216,6 +217,10 @@ impl WindowsTimerResolutionGuard {
                 process_information_class: i32,
                 process_information: *const core::ffi::c_void,
                 process_information_size: u32,
+            ) -> i32;
+            fn SetPriorityClass(
+                h_process: *mut core::ffi::c_void,
+                dw_priority_class: u32,
             ) -> i32;
         }
         #[link(name = "winmm")]
@@ -247,6 +252,7 @@ impl WindowsTimerResolutionGuard {
                 &speed_opt_out as *const _ as *const core::ffi::c_void,
                 core::mem::size_of::<ProcessPowerThrottlingState>() as u32,
             );
+            let _ = SetPriorityClass(proc_handle, ABOVE_NORMAL_PRIORITY_CLASS);
         }
 
         let ok = unsafe { timeBeginPeriod(period_ms) == 0 };

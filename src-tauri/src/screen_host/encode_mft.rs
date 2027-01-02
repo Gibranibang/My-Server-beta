@@ -8,7 +8,7 @@
 //! - On-demand IDR keyframes gated by a `250 ms` cooldown
 //! - BT.709 limited-range `BGRA -> NV12` conversion helper.
 
-use super::capture_dxgi::CapturedFrame;
+use super::capture_dxgi::{CapturedFrame, SharedD3D11Device};
 use myserver_stream_proto::telemetry::RouteTier;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -420,19 +420,24 @@ mod win {
     use super::*;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use windows::core::{Interface, GUID};
+    use windows::core::{Interface, IUnknown, GUID};
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     use windows::Win32::Media::MediaFoundation::{
         eAVEncCommonRateControlMode_CBR, eAVEncH264VProfile_Base,
+        MFCreateDXGIDeviceManager, MFCreateDXGISurfaceBuffer,
         MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFShutdown, MFStartup,
-        MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_ADAPTER_LUID,
+        MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_MESSAGE_SET_D3D_MANAGER,
         MFT_OUTPUT_DATA_BUFFER, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12,
         MF_EVENT_FLAG_NO_WAIT, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
         MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
         MF_MT_SUBTYPE, MF_MT_VIDEO_CHROMA_SITING, MF_MT_VIDEO_NOMINAL_RANGE,
         MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-        MF_VERSION, MFMediaType_Video, IMFActivate, IMFMediaEventGenerator, IMFMediaType,
+        MF_VERSION, MFMediaType_Video, IMF2DBuffer, IMFActivate, IMFDXGIDeviceManager,
+        IMFMediaBuffer, IMFMediaEventGenerator, IMFMediaType,
         IMFSample, IMFTransform, MFVideoInterlace_Progressive, MFVideoPrimaries_BT709,
         MFVideoTransferMatrix_BT709, MFNominalRange_16_235,
     };
@@ -481,6 +486,8 @@ mod win {
         event_gen: Option<IMFMediaEventGenerator>,
         is_async: bool,
         codec_api: Option<ICodecAPI>,
+        d3d_manager: Option<IMFDXGIDeviceManager>,
+        shared_d3d: Option<SharedD3D11Device>,
         vendor: HardwareVendor,
         gpu_name: String,
         nv12_buf: Vec<u8>,
@@ -539,7 +546,17 @@ mod win {
         chosen: &IMFActivate,
         gpu_name: &str,
         config: &EncoderConfig,
-    ) -> Result<(IMFTransform, Option<IMFMediaEventGenerator>, bool, Option<ICodecAPI>), String> {
+        d3d: Option<&SharedD3D11Device>,
+    ) -> Result<
+        (
+            IMFTransform,
+            Option<IMFMediaEventGenerator>,
+            bool,
+            Option<ICodecAPI>,
+            Option<IMFDXGIDeviceManager>,
+        ),
+        String,
+    > {
         let transform: IMFTransform = unsafe { chosen.ActivateObject() }
             .map_err(|e| format!("ActivateObject for {gpu_name} failed: {e}"))?;
 
@@ -564,6 +581,31 @@ mod win {
             );
         }
 
+        let mut d3d_manager: Option<IMFDXGIDeviceManager> = None;
+        if let Some(shared_d3d) = d3d {
+            let mut reset_token: u32 = 0;
+            let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
+            unsafe { MFCreateDXGIDeviceManager(&mut reset_token, &mut mgr_opt) }
+                .map_err(|e| format!("MFCreateDXGIDeviceManager failed for {gpu_name}: {e}"))?;
+            let mgr = mgr_opt
+                .ok_or_else(|| format!("MFCreateDXGIDeviceManager returned None for {gpu_name}"))?;
+            let dev_unk: IUnknown = shared_d3d
+                .device
+                .cast()
+                .map_err(|e| format!("ID3D11Device->IUnknown cast failed for {gpu_name}: {e}"))?;
+            unsafe { mgr.ResetDevice(&dev_unk, reset_token) }
+                .map_err(|e| format!("IMFDXGIDeviceManager::ResetDevice failed for {gpu_name}: {e}"))?;
+            unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, mgr.as_raw() as usize) }
+                .map_err(|e| format!("MFT_MESSAGE_SET_D3D_MANAGER failed for {gpu_name}: {e}"))?;
+            d3d_manager = Some(mgr);
+        }
+
+        let clear_d3d_on_err = |tf: &IMFTransform, has_mgr: bool| {
+            if has_mgr {
+                let _ = unsafe { tf.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0) };
+            }
+        };
+
         // Request strict 1-in-1-out low-latency mode on the MFT attribute store before type negotiation
         // (NVENC / AMF / QSV MFTs read MF_LOW_LATENCY during SetOutputType/SetInputType).
         if let Ok(attrs) = unsafe { transform.GetAttributes() } {
@@ -580,19 +622,45 @@ mod win {
 
         // Output media type: prefer Baseline (widest WebKit/iPad + Android HW compatibility),
         // then fall back to driver default profile if SetOutputType rejects Baseline.
-        let out_base = build_h264_output_type(w, h, fps, config.bitrate_kbps, Some(eAVEncH264VProfile_Base.0 as u32))?;
+        let out_base = match build_h264_output_type(
+            w,
+            h,
+            fps,
+            config.bitrate_kbps,
+            Some(eAVEncH264VProfile_Base.0 as u32),
+        ) {
+            Ok(mt) => mt,
+            Err(e) => {
+                clear_d3d_on_err(&transform, d3d_manager.is_some());
+                return Err(e);
+            }
+        };
         let base_res = unsafe { transform.SetOutputType(0, &out_base, 0) };
         if let Err(first_err) = base_res {
-            let out_default = build_h264_output_type(w, h, fps, config.bitrate_kbps, None)?;
-            unsafe { transform.SetOutputType(0, &out_default, 0) }.map_err(|e| {
-                format!("SetOutputType H.264 failed for {gpu_name} (base: {first_err}, default: {e})")
-            })?;
+            let out_default = match build_h264_output_type(w, h, fps, config.bitrate_kbps, None) {
+                Ok(mt) => mt,
+                Err(e) => {
+                    clear_d3d_on_err(&transform, d3d_manager.is_some());
+                    return Err(e);
+                }
+            };
+            if let Err(e) = unsafe { transform.SetOutputType(0, &out_default, 0) } {
+                clear_d3d_on_err(&transform, d3d_manager.is_some());
+                return Err(format!(
+                    "SetOutputType H.264 failed for {gpu_name} (base: {first_err}, default: {e})"
+                ));
+            }
         }
 
         // Input media type: NV12 (optional color metadata never breaks init)
-        let in_mt: IMFMediaType = unsafe { MFCreateMediaType() }
-            .map_err(|e| format!("MFCreateMediaType in failed: {e}"))?;
-        unsafe {
+        let in_mt: IMFMediaType = match unsafe { MFCreateMediaType() } {
+            Ok(mt) => mt,
+            Err(e) => {
+                clear_d3d_on_err(&transform, d3d_manager.is_some());
+                return Err(format!("MFCreateMediaType in failed: {e}"));
+            }
+        };
+        let in_res = unsafe {
             in_mt
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .and_then(|_| in_mt.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12))
@@ -600,14 +668,20 @@ mod win {
                 .and_then(|_| in_mt.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1)))
                 .and_then(|_| in_mt.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1)))
                 .and_then(|_| in_mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32))
-                .map_err(|e| format!("Set in_mt core attrs failed: {e}"))?;
-            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
-            let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
-            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
-            let _ = in_mt.SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, 1);
-            transform
-                .SetInputType(0, &in_mt, 0)
-                .map_err(|e| format!("SetInputType NV12 failed for {gpu_name}: {e}"))?;
+                .map_err(|e| format!("Set in_mt core attrs failed: {e}"))
+                .and_then(|_| {
+                    let _ = in_mt.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32);
+                    let _ = in_mt.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32);
+                    let _ = in_mt.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32);
+                    let _ = in_mt.SetUINT32(&MF_MT_VIDEO_CHROMA_SITING, 1);
+                    transform
+                        .SetInputType(0, &in_mt, 0)
+                        .map_err(|e| format!("SetInputType NV12 failed for {gpu_name}: {e}"))
+                })
+        };
+        if let Err(e) = in_res {
+            clear_d3d_on_err(&transform, d3d_manager.is_some());
+            return Err(e);
         }
 
         // Re-apply low-latency hints AFTER media type negotiation (NVENC / MS MFT respect post-type values).
@@ -618,11 +692,18 @@ mod win {
             let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
 
-        Ok((transform, event_gen, is_async, codec_api))
+        Ok((transform, event_gen, is_async, codec_api, d3d_manager))
     }
 
     impl MftH264Encoder {
         pub fn new(config: EncoderConfig) -> Result<Self, String> {
+            Self::new_with_d3d(config, None)
+        }
+
+        pub fn new_with_d3d(
+            config: EncoderConfig,
+            d3d: Option<SharedD3D11Device>,
+        ) -> Result<Self, String> {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, MF_STARTUP_NOSOCKET)
@@ -675,8 +756,57 @@ mod win {
 
             let mut errors: Vec<String> = Vec::new();
             for (vendor, gpu_name, chosen) in candidates {
-                match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg) {
-                    Ok((transform, event_gen, is_async, codec_api)) => {
+                let try_d3d = d3d.as_ref().filter(|sd| {
+                    if vendor == HardwareVendor::SoftwareMft {
+                        return false;
+                    }
+                    let act_luid = unsafe { chosen.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }.ok();
+                    match (act_luid, sd.adapter_luid) {
+                        (Some(a), b) if a != 0 && b != 0 => a == b,
+                        _ => true,
+                    }
+                });
+
+                if try_d3d.is_some() {
+                    match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg, try_d3d) {
+                        Ok((transform, event_gen, is_async, codec_api, d3d_manager)) => {
+                            let display_name = if d3d_manager.is_some() {
+                                format!("{gpu_name} [Zero-Copy]")
+                            } else {
+                                gpu_name
+                            };
+                            return Ok(Self {
+                                keyframe_gate: KeyframeGate::new(normalized_cfg.keyframe_cooldown_ms),
+                                config: normalized_cfg,
+                                transform,
+                                event_gen,
+                                is_async,
+                                codec_api,
+                                d3d_manager,
+                                shared_d3d: d3d.clone(),
+                                vendor,
+                                gpu_name: display_name,
+                                nv12_buf: Vec::new(),
+                                cached_sps: Vec::new(),
+                                cached_pps: Vec::new(),
+                                pending_need_input: 0,
+                                pending_pts_queue: VecDeque::with_capacity(16),
+                                pending_outputs: VecDeque::with_capacity(MAX_PENDING_ENCODER_OUTPUTS),
+                                pending_idr: true,
+                                stream_start_ms: None,
+                                last_pts_90khz: None,
+                                mf_started: true,
+                            });
+                        }
+                        Err(d3d_err) => {
+                            errors.push(d3d_err);
+                            // Fall back to CPU mode on the same HW MFT before trying lower-priority encoders.
+                        }
+                    }
+                }
+
+                match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg, None) {
+                    Ok((transform, event_gen, is_async, codec_api, _)) => {
                         return Ok(Self {
                             keyframe_gate: KeyframeGate::new(normalized_cfg.keyframe_cooldown_ms),
                             config: normalized_cfg,
@@ -684,6 +814,8 @@ mod win {
                             event_gen,
                             is_async,
                             codec_api,
+                            d3d_manager: None,
+                            shared_d3d: None,
                             vendor,
                             gpu_name,
                             nv12_buf: Vec::new(),
@@ -715,6 +847,10 @@ mod win {
                     errors.join(" | ")
                 ))
             }
+        }
+
+        pub fn is_gpu_zero_copy(&self) -> bool {
+            self.d3d_manager.is_some()
         }
 
         pub fn active_vendor(&self) -> HardwareVendor {
@@ -923,7 +1059,7 @@ mod win {
                 let mut new_cfg = self.config.clone();
                 new_cfg.width = fw;
                 new_cfg.height = fh;
-                let rebuilt = Self::new(new_cfg)
+                let rebuilt = Self::new_with_d3d(new_cfg, self.shared_d3d.clone())
                     .map_err(|e| format!("MFT encoder rebuild for {fw}x{fh} failed: {e}"))?;
                 *self = rebuilt;
             }
@@ -943,68 +1079,120 @@ mod win {
 
             let can_feed = !self.is_async || self.pending_need_input > 0;
             if can_feed {
-                bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, frame.stride, &mut self.nv12_buf);
+                let use_gpu_zc = self.d3d_manager.is_some()
+                    && frame
+                        .gpu_nv12
+                        .as_ref()
+                        .map(|g| g.width == fw && g.height == fh)
+                        .unwrap_or(false);
 
-                let sample: IMFSample = unsafe { MFCreateSample() }
-                    .map_err(|e| format!("MFCreateSample failed: {e}"))?;
-                let mem_buf = unsafe { MFCreateMemoryBuffer(self.nv12_buf.len() as u32) }
-                    .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
-
-                unsafe {
-                    let mut ptr: *mut u8 = core::ptr::null_mut();
-                    mem_buf.Lock(&mut ptr, None, None)
-                        .map_err(|e| format!("IMFMediaBuffer::Lock failed: {e}"))?;
-                    core::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), ptr, self.nv12_buf.len());
-                    mem_buf.Unlock().map_err(|e| format!("IMFMediaBuffer::Unlock failed: {e}"))?;
-                    mem_buf.SetCurrentLength(self.nv12_buf.len() as u32)
-                        .map_err(|e| format!("SetCurrentLength failed: {e}"))?;
-                    sample.AddBuffer(&mem_buf)
-                        .map_err(|e| format!("AddBuffer failed: {e}"))?;
-                    let _ = sample.SetSampleTime(pts_100ns as i64);
-                    let _ = sample.SetSampleDuration(dur_100ns as i64);
-                }
-
-                if self.pending_idr {
-                    if let Some(api) = &self.codec_api {
-                        let force = VARIANT::from(1u32);
-                        let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &force) };
+                let sample_opt: Option<IMFSample> = if use_gpu_zc {
+                    let gpu_nv12 = frame.gpu_nv12.as_ref().unwrap();
+                    let sample: IMFSample = unsafe { MFCreateSample() }
+                        .map_err(|e| format!("MFCreateSample failed: {e}"))?;
+                    let surf_unk: IUnknown = gpu_nv12
+                        .texture
+                        .cast()
+                        .map_err(|e| format!("ID3D11Texture2D->IUnknown cast failed: {e}"))?;
+                    let dxgi_buf: IMFMediaBuffer = unsafe {
+                        MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &surf_unk, 0, false)
                     }
-                }
-
-                if self.is_async {
-                    match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-                        Ok(()) => {
-                            self.pending_need_input = self.pending_need_input.saturating_sub(1);
-                            self.pending_idr = false;
-                            if self.pending_pts_queue.len() >= MAX_PENDING_ENCODER_OUTPUTS {
-                                self.pending_pts_queue.pop_front();
-                            }
-                            self.pending_pts_queue.push_back((pts_90khz, started));
-                        }
-                        Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {
-                            self.pending_need_input = 0;
-                        }
-                        Err(e) => {
-                            return Err(format!("Async MFT ProcessInput failed: {e}"));
+                    .map_err(|e| format!("MFCreateDXGISurfaceBuffer failed: {e}"))?;
+                    if let Ok(buf2d) = dxgi_buf.cast::<IMF2DBuffer>() {
+                        if let Ok(len) = unsafe { buf2d.GetContiguousLength() } {
+                            let _ = unsafe { dxgi_buf.SetCurrentLength(len) };
                         }
                     }
-                    self.drain_async_events(now_ms);
+                    unsafe {
+                        sample
+                            .AddBuffer(&dxgi_buf)
+                            .map_err(|e| format!("AddBuffer(DXGI) failed: {e}"))?;
+                        let _ = sample.SetSampleTime(pts_100ns as i64);
+                        let _ = sample.SetSampleDuration(dur_100ns as i64);
+                    }
+                    Some(sample)
+                } else if frame.bgra.is_empty() {
+                    // Transient frame during GPU zero-copy -> CPU fallback switch; skip cleanly.
+                    None
                 } else {
-                    match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
-                        Ok(()) => {
-                            self.pending_idr = false;
-                        }
-                        Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {}
-                        Err(e) => {
-                            return Err(format!("MFT ProcessInput failed: {e}"));
+                    bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, frame.stride, &mut self.nv12_buf);
+
+                    let sample: IMFSample = unsafe { MFCreateSample() }
+                        .map_err(|e| format!("MFCreateSample failed: {e}"))?;
+                    let mem_buf = unsafe { MFCreateMemoryBuffer(self.nv12_buf.len() as u32) }
+                        .map_err(|e| format!("MFCreateMemoryBuffer failed: {e}"))?;
+
+                    unsafe {
+                        let mut ptr: *mut u8 = core::ptr::null_mut();
+                        mem_buf.Lock(&mut ptr, None, None)
+                            .map_err(|e| format!("IMFMediaBuffer::Lock failed: {e}"))?;
+                        core::ptr::copy_nonoverlapping(self.nv12_buf.as_ptr(), ptr, self.nv12_buf.len());
+                        mem_buf.Unlock().map_err(|e| format!("IMFMediaBuffer::Unlock failed: {e}"))?;
+                        mem_buf.SetCurrentLength(self.nv12_buf.len() as u32)
+                            .map_err(|e| format!("SetCurrentLength failed: {e}"))?;
+                        sample.AddBuffer(&mem_buf)
+                            .map_err(|e| format!("AddBuffer failed: {e}"))?;
+                        let _ = sample.SetSampleTime(pts_100ns as i64);
+                        let _ = sample.SetSampleDuration(dur_100ns as i64);
+                    }
+                    Some(sample)
+                };
+
+                if let Some(sample) = sample_opt {
+                    if self.pending_idr {
+                        if let Some(api) = &self.codec_api {
+                            let force = VARIANT::from(1u32);
+                            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME, &force) };
                         }
                     }
-                    for _ in 0..4 {
-                        if let Some(bytes) = self.drain_one_output() {
-                            let enc_ms = started.elapsed().as_secs_f32() * 1000.0;
-                            self.push_pending_output(bytes, pts_90khz, enc_ms);
-                        } else {
-                            break;
+
+                    if self.is_async {
+                        match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+                            Ok(()) => {
+                                self.pending_need_input = self.pending_need_input.saturating_sub(1);
+                                self.pending_idr = false;
+                                if self.pending_pts_queue.len() >= MAX_PENDING_ENCODER_OUTPUTS {
+                                    self.pending_pts_queue.pop_front();
+                                }
+                                self.pending_pts_queue.push_back((pts_90khz, started));
+                            }
+                            Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {
+                                self.pending_need_input = 0;
+                            }
+                            Err(e) => {
+                                if use_gpu_zc || self.d3d_manager.is_some() {
+                                    if let Ok(cpu_enc) = Self::new_with_d3d(self.config.clone(), None) {
+                                        *self = cpu_enc;
+                                        return Ok(Vec::new());
+                                    }
+                                }
+                                return Err(format!("Async MFT ProcessInput failed: {e}"));
+                            }
+                        }
+                        self.drain_async_events(now_ms);
+                    } else {
+                        match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
+                            Ok(()) => {
+                                self.pending_idr = false;
+                            }
+                            Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {}
+                            Err(e) => {
+                                if use_gpu_zc || self.d3d_manager.is_some() {
+                                    if let Ok(cpu_enc) = Self::new_with_d3d(self.config.clone(), None) {
+                                        *self = cpu_enc;
+                                        return Ok(Vec::new());
+                                    }
+                                }
+                                return Err(format!("MFT ProcessInput failed: {e}"));
+                            }
+                        }
+                        for _ in 0..4 {
+                            if let Some(bytes) = self.drain_one_output() {
+                                let enc_ms = started.elapsed().as_secs_f32() * 1000.0;
+                                self.push_pending_output(bytes, pts_90khz, enc_ms);
+                            } else {
+                                break;
+                            }
                         }
                     }
                 }
@@ -1040,6 +1228,11 @@ mod win {
             if self.mf_started {
                 unsafe {
                     let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                    if self.d3d_manager.is_some() {
+                        let _ = self.transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+                        self.d3d_manager = None;
+                    }
+                    self.shared_d3d = None;
                     let _ = MFShutdown();
                 }
                 self.mf_started = false;
@@ -1071,6 +1264,17 @@ mod win {
                 last_pts_90khz: None,
                 nv12_buf: Vec::new(),
             })
+        }
+
+        pub fn new_with_d3d(
+            config: EncoderConfig,
+            _d3d: Option<SharedD3D11Device>,
+        ) -> Result<Self, String> {
+            Self::new(config)
+        }
+
+        pub fn is_gpu_zero_copy(&self) -> bool {
+            false
         }
 
         pub fn active_vendor(&self) -> HardwareVendor {

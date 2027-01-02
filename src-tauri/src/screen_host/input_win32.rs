@@ -9,14 +9,54 @@
 //! - Deterministic `DeadManWatchdog` (`300 ms`) calling `release_all_inputs()` on disconnect/timeout
 //! - UIPI elevation mismatch detection when `SendInput` is silently dropped by Windows.
 
-use super::capture_dxgi::{map_norm_to_virtual_desktop, parse_window_hwnd, VirtualDesktopBounds};
+use super::capture_dxgi::{
+    map_norm_to_virtual_desktop, map_norm_to_virtual_pixels, parse_window_hwnd,
+    VirtualDesktopBounds,
+};
 use myserver_stream_proto::input::{
     clamp_rel_delta, clamp_scroll_delta, sanitize_unicode_text, DeadManWatchdog, InputEvent,
     MouseButton, TouchAction, DEFAULT_DEAD_MAN_TIMEOUT_MS,
 };
 use myserver_stream_proto::security::PermissionMode;
 use myserver_stream_proto::signaling::MonitorInfo;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+
+pub const MAX_TOUCH_CONTACTS: usize = 10;
+const TOUCH_CONTACT_RADIUS_PX: i32 = 2;
+const TOUCH_DEFAULT_PRESSURE: u32 = 512;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchContactPhase {
+    Down,
+    Update,
+    Up,
+    Cancel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TouchFrameContact {
+    pub slot_id: u32,
+    pub phase: TouchContactPhase,
+    pub px: i32,
+    pub py: i32,
+    pub pressure: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveTouchContact {
+    slot_id: u32,
+    px: i32,
+    py: i32,
+    pressure: u32,
+}
+
+pub fn normalize_touch_pressure(raw: u8) -> u32 {
+    if raw == 0 {
+        TOUCH_DEFAULT_PRESSURE
+    } else {
+        (((raw as u32) * 1024) / 255).clamp(1, 1024)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct InputInjectorConfig {
@@ -44,6 +84,7 @@ pub struct InputDispatchOutcome {
 pub struct HeldInputState {
     pub held_mouse_mask: u8,
     pub held_keys: HashSet<(u16, bool)>,
+    pub active_touch_count: usize,
 }
 
 impl HeldInputState {
@@ -68,8 +109,12 @@ impl HeldInputState {
         }
     }
 
+    pub fn set_active_touch_count(&mut self, count: usize) {
+        self.active_touch_count = count;
+    }
+
     pub fn has_any(&self) -> bool {
-        self.held_mouse_mask != 0 || !self.held_keys.is_empty()
+        self.held_mouse_mask != 0 || !self.held_keys.is_empty() || self.active_touch_count > 0
     }
 
     pub fn drain_mouse_buttons(&mut self) -> Vec<MouseButton> {
@@ -99,13 +144,17 @@ impl HeldInputState {
 #[cfg(target_os = "windows")]
 mod backend {
     use super::*;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
     use windows::Win32::Security::{
         GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
         AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::Controls::{
+        CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, HSYNTHETICPOINTERDEVICE,
+        POINTER_FEEDBACK_DEFAULT, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -115,9 +164,16 @@ mod backend {
         MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
         MOUSEINPUT, VIRTUAL_KEY,
     };
+    use windows::Win32::UI::Input::Pointer::{
+        InitializeTouchInjection, InjectSyntheticPointerInput, InjectTouchInput,
+        POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE,
+        POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_INFO, POINTER_TOUCH_INFO,
+        TOUCH_FEEDBACK_DEFAULT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-        SetForegroundWindow, ShowWindow, SW_RESTORE,
+        SetForegroundWindow, ShowWindow, PT_TOUCH, SW_RESTORE, TOUCH_FLAG_NONE,
+        TOUCH_MASK_CONTACTAREA, TOUCH_MASK_PRESSURE,
     };
 
     const XBUTTON1_DATA: u32 = 0x0001;
@@ -321,6 +377,214 @@ mod backend {
         }
         send_inputs(&batch)
     }
+
+    fn build_pointer_touch_info(c: &TouchFrameContact) -> POINTER_TOUCH_INFO {
+        let flags = match c.phase {
+            TouchContactPhase::Down => {
+                POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            }
+            TouchContactPhase::Update => {
+                POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+            }
+            TouchContactPhase::Up => POINTER_FLAG_UP,
+            TouchContactPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
+        };
+        let contact_rect = RECT {
+            left: c.px.saturating_sub(TOUCH_CONTACT_RADIUS_PX),
+            top: c.py.saturating_sub(TOUCH_CONTACT_RADIUS_PX),
+            right: c.px.saturating_add(TOUCH_CONTACT_RADIUS_PX),
+            bottom: c.py.saturating_add(TOUCH_CONTACT_RADIUS_PX),
+        };
+        POINTER_TOUCH_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_TOUCH,
+                pointerId: c.slot_id,
+                pointerFlags: flags,
+                ptPixelLocation: POINT { x: c.px, y: c.py },
+                ptPixelLocationRaw: POINT { x: c.px, y: c.py },
+                ..Default::default()
+            },
+            touchFlags: TOUCH_FLAG_NONE,
+            touchMask: TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE,
+            rcContact: contact_rect,
+            rcContactRaw: contact_rect,
+            orientation: 0,
+            pressure: c.pressure.clamp(1, 1024),
+        }
+    }
+
+    enum TouchWorkerCmd {
+        Inject(
+            Vec<TouchFrameContact>,
+            std::sync::mpsc::SyncSender<Result<usize, bool>>,
+        ),
+        Shutdown,
+    }
+
+    enum TouchWorkerState {
+        Uninitialized,
+        Active {
+            tx: std::sync::mpsc::SyncSender<TouchWorkerCmd>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        },
+        Unavailable,
+    }
+
+    pub struct TouchInjectorBackend {
+        state: TouchWorkerState,
+    }
+
+    impl TouchInjectorBackend {
+        pub fn new() -> Self {
+            Self {
+                state: TouchWorkerState::Uninitialized,
+            }
+        }
+
+        pub fn ensure_ready(&mut self) -> bool {
+            match self.state {
+                TouchWorkerState::Active { .. } => return true,
+                TouchWorkerState::Unavailable => return false,
+                TouchWorkerState::Uninitialized => {}
+            }
+
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::sync_channel::<TouchWorkerCmd>(64);
+            let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+            let spawn_res = std::thread::Builder::new()
+                .name("myserver-ss-touch".to_string())
+                .spawn(move || {
+                    let synth_handle: Option<HSYNTHETICPOINTERDEVICE> = unsafe {
+                        CreateSyntheticPointerDevice(
+                            PT_TOUCH,
+                            MAX_TOUCH_CONTACTS as u32,
+                            POINTER_FEEDBACK_DEFAULT,
+                        )
+                    }
+                    .ok()
+                    .filter(|h| !h.is_invalid());
+
+                    let use_legacy = if synth_handle.is_none() {
+                        unsafe {
+                            InitializeTouchInjection(
+                                MAX_TOUCH_CONTACTS as u32,
+                                TOUCH_FEEDBACK_DEFAULT,
+                            )
+                        }
+                        .is_ok()
+                    } else {
+                        false
+                    };
+
+                    if synth_handle.is_none() && !use_legacy {
+                        let _ = init_tx.send(false);
+                        return;
+                    }
+                    let _ = init_tx.send(true);
+
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        match cmd {
+                            TouchWorkerCmd::Inject(contacts, reply_tx) => {
+                                let res = if let Some(handle) = synth_handle {
+                                    let batch: Vec<POINTER_TYPE_INFO> = contacts
+                                        .iter()
+                                        .map(|c| POINTER_TYPE_INFO {
+                                            r#type: PT_TOUCH,
+                                            Anonymous: POINTER_TYPE_INFO_0 {
+                                                touchInfo: build_pointer_touch_info(c),
+                                            },
+                                        })
+                                        .collect();
+                                    unsafe { InjectSyntheticPointerInput(handle, &batch) }
+                                } else {
+                                    let batch: Vec<POINTER_TOUCH_INFO> =
+                                        contacts.iter().map(build_pointer_touch_info).collect();
+                                    unsafe { InjectTouchInput(&batch) }
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        let _ = reply_tx.send(Ok(contacts.len()));
+                                    }
+                                    Err(_) => {
+                                        let _ = reply_tx.send(Err(is_foreground_more_elevated()));
+                                    }
+                                }
+                            }
+                            TouchWorkerCmd::Shutdown => break,
+                        }
+                    }
+
+                    if let Some(handle) = synth_handle {
+                        if !handle.is_invalid() {
+                            unsafe { DestroySyntheticPointerDevice(handle) };
+                        }
+                    }
+                });
+
+            let Ok(handle) = spawn_res else {
+                self.state = TouchWorkerState::Unavailable;
+                return false;
+            };
+            let ok = init_rx.recv().unwrap_or(false);
+            if ok {
+                self.state = TouchWorkerState::Active {
+                    tx: cmd_tx,
+                    handle: Some(handle),
+                };
+                true
+            } else {
+                let _ = handle.join();
+                self.state = TouchWorkerState::Unavailable;
+                false
+            }
+        }
+
+        pub fn is_available(&self) -> bool {
+            !matches!(self.state, TouchWorkerState::Unavailable)
+        }
+
+        pub fn inject_frame(&mut self, contacts: &[TouchFrameContact]) -> (usize, bool) {
+            if contacts.is_empty() {
+                return (0, false);
+            }
+            if !self.ensure_ready() {
+                return (0, false);
+            }
+            let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+            let send_ok = match &self.state {
+                TouchWorkerState::Active { tx, .. } => {
+                    tx.send(TouchWorkerCmd::Inject(contacts.to_vec(), reply_tx))
+                        .is_ok()
+                }
+                _ => false,
+            };
+            if !send_ok {
+                self.state = TouchWorkerState::Unavailable;
+                return (0, false);
+            }
+            match reply_rx.recv() {
+                Ok(Ok(n)) => (n, false),
+                Ok(Err(uipi)) => (0, uipi),
+                Err(_) => {
+                    self.state = TouchWorkerState::Unavailable;
+                    (0, false)
+                }
+            }
+        }
+    }
+
+    impl Drop for TouchInjectorBackend {
+        fn drop(&mut self) {
+            if let TouchWorkerState::Active { tx, mut handle } =
+                core::mem::replace(&mut self.state, TouchWorkerState::Unavailable)
+            {
+                let _ = tx.send(TouchWorkerCmd::Shutdown);
+                drop(tx);
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -355,6 +619,46 @@ mod backend {
     pub fn inject_unicode_text(text: &str) -> (usize, bool) {
         (text.encode_utf16().count() * 2, false)
     }
+
+    pub struct TouchInjectorBackend {
+        available: bool,
+        recorded_frames: Vec<Vec<TouchFrameContact>>,
+    }
+
+    impl TouchInjectorBackend {
+        pub fn new() -> Self {
+            Self {
+                available: true,
+                recorded_frames: Vec::new(),
+            }
+        }
+
+        pub fn ensure_ready(&mut self) -> bool {
+            self.available
+        }
+
+        pub fn is_available(&self) -> bool {
+            self.available
+        }
+
+        pub fn inject_frame(&mut self, contacts: &[TouchFrameContact]) -> (usize, bool) {
+            if !self.available || contacts.is_empty() {
+                return (0, false);
+            }
+            self.recorded_frames.push(contacts.to_vec());
+            (contacts.len(), false)
+        }
+
+        #[cfg(test)]
+        pub fn set_available(&mut self, available: bool) {
+            self.available = available;
+        }
+
+        #[cfg(test)]
+        pub fn recorded_frames(&self) -> &[Vec<TouchFrameContact>] {
+            &self.recorded_frames
+        }
+    }
 }
 
 pub struct Win32InputInjector {
@@ -364,6 +668,8 @@ pub struct Win32InputInjector {
     held: HeldInputState,
     watchdog: DeadManWatchdog,
     last_touch_down: bool,
+    active_touches: BTreeMap<u8, ActiveTouchContact>,
+    touch_backend: backend::TouchInjectorBackend,
     target_window_hwnd: Option<isize>,
     last_focus_attempt_ms: u64,
 }
@@ -383,9 +689,42 @@ impl Win32InputInjector {
             held: HeldInputState::default(),
             watchdog,
             last_touch_down: false,
+            active_touches: BTreeMap::new(),
+            touch_backend: backend::TouchInjectorBackend::new(),
             target_window_hwnd,
             last_focus_attempt_ms: 0,
         }
+    }
+
+    fn allocate_touch_slot(&self) -> Option<u32> {
+        for slot in 0..(MAX_TOUCH_CONTACTS as u32) {
+            if !self.active_touches.values().any(|c| c.slot_id == slot) {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    fn release_all_touches(&mut self) -> usize {
+        if self.active_touches.is_empty() {
+            self.held.set_active_touch_count(0);
+            return 0;
+        }
+        let cancel_frame: Vec<TouchFrameContact> = self
+            .active_touches
+            .values()
+            .map(|c| TouchFrameContact {
+                slot_id: c.slot_id,
+                phase: TouchContactPhase::Cancel,
+                px: c.px,
+                py: c.py,
+                pressure: c.pressure,
+            })
+            .collect();
+        self.active_touches.clear();
+        self.held.set_active_touch_count(0);
+        let (n, _) = self.touch_backend.inject_frame(&cancel_frame);
+        n
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode, now_ms: u64) {
@@ -400,6 +739,9 @@ impl Win32InputInjector {
         active_monitor: MonitorInfo,
         virtual_bounds: VirtualDesktopBounds,
     ) {
+        if self.active_monitor.id != active_monitor.id && !self.active_touches.is_empty() {
+            self.release_all_touches();
+        }
         let next_hwnd = parse_window_hwnd(&active_monitor.id);
         let switched_window = next_hwnd.is_some() && next_hwnd != self.target_window_hwnd;
         self.target_window_hwnd = next_hwnd;
@@ -504,12 +846,131 @@ impl Win32InputInjector {
                 action,
                 x_norm,
                 y_norm,
-                ..
+                pressure,
             } => {
-                if pointer_id == 0 {
-                    if matches!(action, TouchAction::Down) {
-                        self.maybe_focus_target_window(now_ms);
+                if matches!(action, TouchAction::Down)
+                    && self.active_touches.is_empty()
+                    && !self.last_touch_down
+                {
+                    self.maybe_focus_target_window(now_ms);
+                }
+                if self.touch_backend.ensure_ready() {
+                    let (px, py) =
+                        map_norm_to_virtual_pixels(&self.active_monitor, x_norm, y_norm);
+                    let norm_pressure = normalize_touch_pressure(pressure);
+                    let mut frame: Vec<TouchFrameContact> =
+                        Vec::with_capacity(self.active_touches.len() + 1);
+                    match action {
+                        TouchAction::Down => {
+                            if let Some(existing) = self.active_touches.get_mut(&pointer_id) {
+                                existing.px = px;
+                                existing.py = py;
+                                existing.pressure = norm_pressure;
+                                for c in self.active_touches.values() {
+                                    frame.push(TouchFrameContact {
+                                        slot_id: c.slot_id,
+                                        phase: TouchContactPhase::Update,
+                                        px: c.px,
+                                        py: c.py,
+                                        pressure: c.pressure,
+                                    });
+                                }
+                            } else if let Some(slot_id) = self.allocate_touch_slot() {
+                                self.active_touches.insert(
+                                    pointer_id,
+                                    ActiveTouchContact {
+                                        slot_id,
+                                        px,
+                                        py,
+                                        pressure: norm_pressure,
+                                    },
+                                );
+                                for (&pid, c) in &self.active_touches {
+                                    frame.push(TouchFrameContact {
+                                        slot_id: c.slot_id,
+                                        phase: if pid == pointer_id {
+                                            TouchContactPhase::Down
+                                        } else {
+                                            TouchContactPhase::Update
+                                        },
+                                        px: c.px,
+                                        py: c.py,
+                                        pressure: c.pressure,
+                                    });
+                                }
+                            }
+                        }
+                        TouchAction::Move => {
+                            if let Some(existing) = self.active_touches.get_mut(&pointer_id) {
+                                existing.px = px;
+                                existing.py = py;
+                                existing.pressure = norm_pressure;
+                                for c in self.active_touches.values() {
+                                    frame.push(TouchFrameContact {
+                                        slot_id: c.slot_id,
+                                        phase: TouchContactPhase::Update,
+                                        px: c.px,
+                                        py: c.py,
+                                        pressure: c.pressure,
+                                    });
+                                }
+                            }
+                        }
+                        TouchAction::Up => {
+                            if let Some(mut target) = self.active_touches.remove(&pointer_id) {
+                                target.px = px;
+                                target.py = py;
+                                target.pressure = norm_pressure;
+                                for c in self.active_touches.values() {
+                                    frame.push(TouchFrameContact {
+                                        slot_id: c.slot_id,
+                                        phase: TouchContactPhase::Update,
+                                        px: c.px,
+                                        py: c.py,
+                                        pressure: c.pressure,
+                                    });
+                                }
+                                frame.push(TouchFrameContact {
+                                    slot_id: target.slot_id,
+                                    phase: TouchContactPhase::Up,
+                                    px: target.px,
+                                    py: target.py,
+                                    pressure: target.pressure,
+                                });
+                            }
+                        }
+                        TouchAction::Cancel => {
+                            if let Some(mut target) = self.active_touches.remove(&pointer_id) {
+                                target.px = px;
+                                target.py = py;
+                                target.pressure = norm_pressure;
+                                for c in self.active_touches.values() {
+                                    frame.push(TouchFrameContact {
+                                        slot_id: c.slot_id,
+                                        phase: TouchContactPhase::Update,
+                                        px: c.px,
+                                        py: c.py,
+                                        pressure: c.pressure,
+                                    });
+                                }
+                                frame.push(TouchFrameContact {
+                                    slot_id: target.slot_id,
+                                    phase: TouchContactPhase::Cancel,
+                                    px: target.px,
+                                    py: target.py,
+                                    pressure: target.pressure,
+                                });
+                            }
+                        }
                     }
+                    if !frame.is_empty() {
+                        let (n, blocked) = self.touch_backend.inject_frame(&frame);
+                        outcome.injected += n;
+                        outcome.uipi_blocked |= blocked;
+                    }
+                    self.held.set_active_touch_count(self.active_touches.len());
+                    self.watchdog.on_input(now_ms, self.held.has_any());
+                } else if pointer_id == 0 {
                     let (abs_x, abs_y) = map_norm_to_virtual_desktop(
                         &self.active_monitor,
                         &self.virtual_bounds,
@@ -524,7 +985,8 @@ impl Win32InputInjector {
                             if !self.last_touch_down {
                                 self.last_touch_down = true;
                                 self.held.set_mouse(MouseButton::Left, true);
-                                let (n2, b2) = backend::inject_mouse_button(MouseButton::Left, true);
+                                let (n2, b2) =
+                                    backend::inject_mouse_button(MouseButton::Left, true);
                                 outcome.injected += n2;
                                 outcome.uipi_blocked |= b2;
                             }
@@ -533,7 +995,8 @@ impl Win32InputInjector {
                             if self.last_touch_down {
                                 self.last_touch_down = false;
                                 self.held.set_mouse(MouseButton::Left, false);
-                                let (n2, b2) = backend::inject_mouse_button(MouseButton::Left, false);
+                                let (n2, b2) =
+                                    backend::inject_mouse_button(MouseButton::Left, false);
                                 outcome.injected += n2;
                                 outcome.uipi_blocked |= b2;
                             }
@@ -545,6 +1008,22 @@ impl Win32InputInjector {
             }
             InputEvent::InputHeartbeat => {
                 self.watchdog.on_heartbeat(now_ms);
+                if !self.active_touches.is_empty() && self.touch_backend.is_available() {
+                    let refresh: Vec<TouchFrameContact> = self
+                        .active_touches
+                        .values()
+                        .map(|c| TouchFrameContact {
+                            slot_id: c.slot_id,
+                            phase: TouchContactPhase::Update,
+                            px: c.px,
+                            py: c.py,
+                            pressure: c.pressure,
+                        })
+                        .collect();
+                    let (n, blocked) = self.touch_backend.inject_frame(&refresh);
+                    outcome.injected = n;
+                    outcome.uipi_blocked = blocked;
+                }
             }
             InputEvent::ReleaseAll => {
                 outcome.injected = self.release_all_inputs(now_ms);
@@ -574,6 +1053,7 @@ impl Win32InputInjector {
             let (n, _) = backend::inject_key_scancode(scancode, false, extended);
             released += n;
         }
+        released += self.release_all_touches();
         self.last_touch_down = false;
         self.watchdog.reset(now_ms);
         released
@@ -582,7 +1062,7 @@ impl Win32InputInjector {
 
 impl Drop for Win32InputInjector {
     fn drop(&mut self) {
-        if self.held.has_any() {
+        if self.held.has_any() || !self.active_touches.is_empty() {
             self.release_all_inputs(0);
         }
     }
@@ -686,5 +1166,298 @@ mod tests {
         mon.id = "PRIMARY".into();
         inj.update_display_geometry(mon, bounds);
         assert_eq!(inj.target_window_hwnd, None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn native_touch_single_finger_lifecycle_and_negative_monitor_pixels() {
+        let mut mon = test_monitor();
+        mon.x = -1920;
+        mon.y = -200;
+        let bounds = VirtualDesktopBounds::default();
+        let mut inj = Win32InputInjector::new(InputInjectorConfig::default(), mon, bounds);
+
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Down,
+                x_norm: 0,
+                y_norm: 0,
+                pressure: 0,
+            },
+            100,
+        );
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Move,
+                x_norm: u16::MAX,
+                y_norm: u16::MAX,
+                pressure: 255,
+            },
+            116,
+        );
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Up,
+                x_norm: u16::MAX,
+                y_norm: u16::MAX,
+                pressure: 128,
+            },
+            132,
+        );
+
+        let frames = inj.touch_backend.recorded_frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0][0].phase, TouchContactPhase::Down);
+        assert_eq!((frames[0][0].px, frames[0][0].py), (-1920, -200));
+        assert_eq!(frames[0][0].pressure, TOUCH_DEFAULT_PRESSURE);
+        assert_eq!(frames[1][0].phase, TouchContactPhase::Update);
+        assert_eq!((frames[1][0].px, frames[1][0].py), (-1, 879));
+        assert_eq!(frames[1][0].pressure, 1024);
+        assert_eq!(frames[2][0].phase, TouchContactPhase::Up);
+        assert!(!inj.held_state().has_any());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn native_touch_multitouch_includes_all_active_contacts_and_compacts_slots() {
+        let mon = test_monitor();
+        let bounds = VirtualDesktopBounds::default();
+        let mut inj = Win32InputInjector::new(InputInjectorConfig::default(), mon, bounds);
+
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 1,
+                action: TouchAction::Down,
+                x_norm: 1000,
+                y_norm: 1000,
+                pressure: 120,
+            },
+            100,
+        );
+        // Duplicate Down for pointer 1 becomes Update instead of leaking a second slot.
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 1,
+                action: TouchAction::Down,
+                x_norm: 1200,
+                y_norm: 1200,
+                pressure: 120,
+            },
+            110,
+        );
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 2,
+                action: TouchAction::Down,
+                x_norm: 40000,
+                y_norm: 20000,
+                pressure: 120,
+            },
+            120,
+        );
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 1,
+                action: TouchAction::Up,
+                x_norm: 1500,
+                y_norm: 1500,
+                pressure: 120,
+            },
+            140,
+        );
+        // New pointer 3 reuses freed slot 0.
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 3,
+                action: TouchAction::Down,
+                x_norm: 30000,
+                y_norm: 30000,
+                pressure: 120,
+            },
+            160,
+        );
+
+        let frames = inj.touch_backend.recorded_frames();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[1].len(), 1);
+        assert_eq!(frames[1][0].phase, TouchContactPhase::Update);
+        assert_eq!(frames[2].len(), 2);
+        assert!(frames[2].iter().any(|c| c.slot_id == 0 && c.phase == TouchContactPhase::Update));
+        assert!(frames[2].iter().any(|c| c.slot_id == 1 && c.phase == TouchContactPhase::Down));
+        assert_eq!(frames[3].len(), 2);
+        assert!(frames[3].iter().any(|c| c.slot_id == 1 && c.phase == TouchContactPhase::Update));
+        assert!(frames[3].iter().any(|c| c.slot_id == 0 && c.phase == TouchContactPhase::Up));
+        assert!(frames[4].iter().any(|c| c.slot_id == 0 && c.phase == TouchContactPhase::Down));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn native_touch_enforces_max_10_contacts_and_ignores_orphan_move_or_up() {
+        let mon = test_monitor();
+        let bounds = VirtualDesktopBounds::default();
+        let mut inj = Win32InputInjector::new(InputInjectorConfig::default(), mon, bounds);
+
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 9,
+                action: TouchAction::Move,
+                x_norm: 5000,
+                y_norm: 5000,
+                pressure: 100,
+            },
+            100,
+        );
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 9,
+                action: TouchAction::Up,
+                x_norm: 5000,
+                y_norm: 5000,
+                pressure: 100,
+            },
+            110,
+        );
+        assert!(inj.touch_backend.recorded_frames().is_empty());
+
+        for pid in 0u8..12u8 {
+            inj.dispatch(
+                InputEvent::TouchPoint {
+                    pointer_id: pid,
+                    action: TouchAction::Down,
+                    x_norm: (pid as u16) * 1000,
+                    y_norm: 5000,
+                    pressure: 100,
+                },
+                200 + pid as u64,
+            );
+        }
+        assert_eq!(inj.active_touches.len(), MAX_TOUCH_CONTACTS);
+        assert_eq!(inj.touch_backend.recorded_frames().len(), MAX_TOUCH_CONTACTS);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn native_touch_heartbeat_refreshes_stationary_contacts_and_dead_man_cancels_all() {
+        let mon = test_monitor();
+        let bounds = VirtualDesktopBounds::default();
+        let mut inj = Win32InputInjector::new(InputInjectorConfig::default(), mon, bounds);
+
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Down,
+                x_norm: 10000,
+                y_norm: 10000,
+                pressure: 128,
+            },
+            1000,
+        );
+        inj.dispatch(InputEvent::InputHeartbeat, 1200);
+        assert!(!inj.poll_dead_man(1400));
+        assert!(inj.poll_dead_man(1505));
+        assert!(!inj.held_state().has_any());
+
+        let frames = inj.touch_backend.recorded_frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[1][0].phase, TouchContactPhase::Update);
+        assert_eq!(frames[2][0].phase, TouchContactPhase::Cancel);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn native_touch_view_only_blocks_and_monitor_switch_cancels_stale_contacts() {
+        let mut mon = test_monitor();
+        let bounds = VirtualDesktopBounds::default();
+        let mut vo_inj = Win32InputInjector::new(
+            InputInjectorConfig {
+                permission_mode: PermissionMode::ViewOnly,
+                dead_man_timeout_ms: 300,
+            },
+            mon.clone(),
+            bounds,
+        );
+        let vo_out = vo_inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Down,
+                x_norm: 1000,
+                y_norm: 1000,
+                pressure: 100,
+            },
+            100,
+        );
+        assert_eq!(vo_out.injected, 0);
+        assert!(vo_inj.touch_backend.recorded_frames().is_empty());
+
+        let mut inj = Win32InputInjector::new(InputInjectorConfig::default(), mon.clone(), bounds);
+        inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Down,
+                x_norm: 1000,
+                y_norm: 1000,
+                pressure: 100,
+            },
+            100,
+        );
+        mon.id = "MON2".into();
+        inj.update_display_geometry(mon, bounds);
+        assert!(!inj.held_state().has_any());
+        let frames = inj.touch_backend.recorded_frames();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1][0].phase, TouchContactPhase::Cancel);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn native_touch_falls_back_to_mouse_when_backend_unavailable() {
+        let mon = test_monitor();
+        let bounds = VirtualDesktopBounds::default();
+        let mut inj = Win32InputInjector::new(InputInjectorConfig::default(), mon, bounds);
+        inj.touch_backend.set_available(false);
+
+        let out_down = inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Down,
+                x_norm: 5000,
+                y_norm: 5000,
+                pressure: 100,
+            },
+            100,
+        );
+        assert_eq!(out_down.injected, 2);
+        assert!(inj.last_touch_down);
+        assert!(inj.held_state().has_any());
+
+        // Secondary pointer is ignored in mouse fallback mode.
+        let out_p1 = inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 1,
+                action: TouchAction::Down,
+                x_norm: 15000,
+                y_norm: 15000,
+                pressure: 100,
+            },
+            110,
+        );
+        assert_eq!(out_p1.injected, 0);
+
+        let out_up = inj.dispatch(
+            InputEvent::TouchPoint {
+                pointer_id: 0,
+                action: TouchAction::Up,
+                x_norm: 5000,
+                y_norm: 5000,
+                pressure: 100,
+            },
+            120,
+        );
+        assert_eq!(out_up.injected, 2);
+        assert!(!inj.last_touch_down);
+        assert!(!inj.held_state().has_any());
     }
 }

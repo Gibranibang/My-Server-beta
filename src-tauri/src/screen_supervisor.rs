@@ -217,6 +217,12 @@ fn push_sidecar_log(inner: &Arc<Mutex<SupervisorInner>>, level: &str, message: &
     guard.status.recent_logs = guard.recent_logs.iter().cloned().collect();
 }
 
+pub fn push_external_log(app: &AppHandle, level: &str, message: &str) {
+    if let Some(state) = app.try_state::<ScreenSupervisorState>() {
+        push_sidecar_log(&state.inner, level, message);
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ScreenSupervisorState {
     inner: Arc<Mutex<SupervisorInner>>,

@@ -1313,6 +1313,30 @@ fn start_explorer_hook_worker(app: AppHandle) {
     );
 
     explorer_hook::set_viewer_hook_handler(move |ev| {
+        if let explorer_hook::ViewerHookAction::Diag {
+            vk_code,
+            w_param,
+            flags,
+            fg_hwnd,
+            target_hwnd,
+            matched_fg,
+            blocked,
+        } = ev.action
+        {
+            let diag_msg = format!(
+                "viewer_hook_diag: vk=0x{:x} wp=0x{:x} flags=0x{:x} fg={} target={} match={} blocked={}",
+                vk_code,
+                w_param,
+                flags,
+                explorer_hook::describe_hwnd(fg_hwnd),
+                explorer_hook::describe_hwnd(target_hwnd),
+                matched_fg,
+                blocked,
+            );
+            trace_log(&diag_msg);
+            screen_supervisor::push_external_log(&app_viewer, "hook", &diag_msg);
+            return;
+        }
         let detail = match ev.action {
             explorer_hook::ViewerHookAction::ShortcutQuit => serde_json::json!({
                 "kind": "shortcut",
@@ -1340,6 +1364,7 @@ fn start_explorer_hook_worker(app: AppHandle) {
                 "pressed": pressed,
                 "extended": extended,
             }),
+            explorer_hook::ViewerHookAction::Diag { .. } => return,
         };
         let target_label = if ev.window_label.trim().is_empty() {
             "screen-viewer"
@@ -2263,10 +2288,12 @@ fn screen_viewer_set_input_capture(
             .hwnd()
             .map(|h| h.0 as isize)
             .map_err(|e| format!("Gagal membaca HWND screen-viewer: {e}"))?;
-        trace_log(&format!(
+        let cap_msg = format!(
             "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={}",
             label, hwnd_val, enabled
-        ));
+        );
+        trace_log(&cap_msg);
+        screen_supervisor::push_external_log(window.app_handle(), "viewer", &cap_msg);
         explorer_hook::set_viewer_capture_target(hwnd_val, label, enabled);
         Ok(enabled)
     }

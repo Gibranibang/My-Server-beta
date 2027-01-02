@@ -10,7 +10,7 @@
 use super::audio_wasapi::{AudioConfig, WasapiLoopbackCapture};
 use super::capture_dxgi::{
     enumerate_monitors, enumerate_stream_sources, pick_monitor, CaptureBackendKind, CaptureConfig,
-    CaptureEvent, CapturedFrame, DesktopCapturer, VirtualDesktopBounds,
+    CaptureEvent, CapturedFrame, DesktopCapturer, SharedD3D11Device, VirtualDesktopBounds,
 };
 use super::encode_mft::{
     extract_sps_profile_idc, has_slice_nal, BitrateController, EncodedAccessUnit, EncoderConfig,
@@ -728,6 +728,10 @@ struct MailboxState {
     pending_bitrate_kbps: Option<u32>,
     pending_monitor_id: Option<String>,
     pending_encoder_reconfigure: Option<(u32, u32)>,
+    d3d_ready: bool,
+    shared_d3d11: Option<SharedD3D11Device>,
+    d3d_generation: u64,
+    gpu_zero_copy_active: bool,
 }
 
 struct MediaPipeline {
@@ -756,6 +760,10 @@ impl MediaPipeline {
                 pending_bitrate_kbps: None,
                 pending_monitor_id: None,
                 pending_encoder_reconfigure: None,
+                d3d_ready: false,
+                shared_d3d11: None,
+                d3d_generation: 0,
+                gpu_zero_copy_active: false,
             }),
             Condvar::new(),
         ));
@@ -919,12 +927,28 @@ fn run_capture_worker(
     }) {
         Ok(c) => c,
         Err(e) => {
+            let (lock, cvar) = &*mailbox;
+            if let Ok(mut st) = lock.lock() {
+                st.d3d_ready = true;
+                cvar.notify_all();
+            }
             let _ = event_tx.send(PipelineWorkerEvent::Error(format!(
                 "DesktopCapturer init failed: {e}"
             )));
             return;
         }
     };
+
+    let mut last_d3d_gen = capturer.d3d_generation();
+    {
+        let (lock, cvar) = &*mailbox;
+        if let Ok(mut st) = lock.lock() {
+            st.shared_d3d11 = capturer.shared_d3d11_device();
+            st.d3d_generation = last_d3d_gen;
+            st.d3d_ready = true;
+            cvar.notify_all();
+        }
+    }
 
     let init_mon = capturer.active_monitor().clone();
     let mut last_active_size = (init_mon.width, init_mon.height);
@@ -944,7 +968,7 @@ fn run_capture_worker(
     let mut next_paced_deadline = Instant::now();
 
     loop {
-        let (stopped, active, req_mon, req_gdi, recycle_buf) = {
+        let (stopped, active, req_mon, req_gdi, recycle_buf, prefer_gpu_zc) = {
             let (lock, cvar) = &*mailbox;
             let Ok(mut st) = lock.lock() else { break };
             if !st.active && !st.stopped && st.pending_monitor_id.is_none() {
@@ -957,7 +981,14 @@ fn run_capture_worker(
             let buf = if st.active { st.recycle_bufs.pop() } else { None };
             let gdi = st.request_gdi_snapshot;
             st.request_gdi_snapshot = false;
-            (st.stopped, st.active, st.pending_monitor_id.take(), gdi, buf)
+            (
+                st.stopped,
+                st.active,
+                st.pending_monitor_id.take(),
+                gdi,
+                buf,
+                st.gpu_zero_copy_active,
+            )
         };
 
         if stopped {
@@ -974,8 +1005,12 @@ fn run_capture_worker(
                     });
                     last_active_size = (picked.width, picked.height);
                     last_active_origin = (picked.x, picked.y);
+                    let cur_gen = capturer.d3d_generation();
+                    last_d3d_gen = cur_gen;
                     let (lock, cvar) = &*mailbox;
                     if let Ok(mut st) = lock.lock() {
+                        st.shared_d3d11 = capturer.shared_d3d11_device();
+                        st.d3d_generation = cur_gen;
                         st.pending_encoder_reconfigure = Some((picked.width, picked.height));
                         st.latest_frame = None;
                         st.pending_idr = true;
@@ -1011,7 +1046,24 @@ fn run_capture_worker(
         }
 
         let wait_ms = exact_frame_pace.as_millis().clamp(4, 16) as u32;
-        match capturer.capture_next_into(wait_ms, now_ms, recycle_buf) {
+        let cap_res = capturer.capture_next_into_ex(wait_ms, now_ms, recycle_buf, prefer_gpu_zc);
+
+        let cur_gen = capturer.d3d_generation();
+        if cur_gen != last_d3d_gen {
+            last_d3d_gen = cur_gen;
+            let cur_mon = capturer.active_monitor();
+            let (lock, cvar) = &*mailbox;
+            if let Ok(mut st) = lock.lock() {
+                st.shared_d3d11 = capturer.shared_d3d11_device();
+                st.d3d_generation = cur_gen;
+                st.latest_frame = None;
+                st.pending_encoder_reconfigure = Some((cur_mon.width, cur_mon.height));
+                st.pending_idr = true;
+                cvar.notify_all();
+            }
+        }
+
+        match cap_res {
             Ok(CaptureEvent::Frame(frame)) => {
                 let cur_mon = capturer.active_monitor();
                 if (cur_mon.x, cur_mon.y) != last_active_origin {
@@ -1104,13 +1156,40 @@ fn run_encode_worker(
 ) {
     ensure_mta_com();
     let mut current_bitrate = init_bitrate_kbps;
-    let mut encoder = match MftH264Encoder::new(EncoderConfig {
-        width: init_w,
-        height: init_h,
-        fps: target_fps,
-        bitrate_kbps: init_bitrate_kbps,
-        keyframe_cooldown_ms: 250,
-    }) {
+    let mut current_w = init_w;
+    let mut current_h = init_h;
+
+    let (init_d3d, mut encoder_d3d_gen) = {
+        let (lock, cvar) = &*mailbox;
+        let Ok(mut st) = lock.lock() else { return };
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while !st.d3d_ready && !st.stopped {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                break;
+            }
+            if let Ok((guard, _)) = cvar.wait_timeout(st, remain) {
+                st = guard;
+            } else {
+                return;
+            }
+        }
+        if st.stopped {
+            return;
+        }
+        (st.shared_d3d11.clone(), st.d3d_generation)
+    };
+
+    let mut encoder = match MftH264Encoder::new_with_d3d(
+        EncoderConfig {
+            width: current_w,
+            height: current_h,
+            fps: target_fps,
+            bitrate_kbps: init_bitrate_kbps,
+            keyframe_cooldown_ms: 250,
+        },
+        init_d3d,
+    ) {
         Ok(e) => e,
         Err(e) => {
             let _ = event_tx.send(PipelineWorkerEvent::Error(format!(
@@ -1119,6 +1198,14 @@ fn run_encode_worker(
             return;
         }
     };
+
+    {
+        let (lock, cvar) = &*mailbox;
+        if let Ok(mut st) = lock.lock() {
+            st.gpu_zero_copy_active = encoder.is_gpu_zero_copy();
+            cvar.notify_all();
+        }
+    }
 
     let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
         vendor: encoder.active_vendor(),
@@ -1129,14 +1216,16 @@ fn run_encode_worker(
     let mut last_idr_retry_ms: u64 = 0;
 
     loop {
-        let (stopped, active, reconfig, new_bitrate, want_idr, frame_opt) = {
+        let (stopped, active, reconfig, d3d_update, new_bitrate, want_idr, frame_opt) = {
             let (lock, cvar) = &*mailbox;
             let Ok(mut st) = lock.lock() else { break };
             let can_handle_idr = st.active && st.pending_idr;
+            let d3d_gen_changed = st.d3d_generation != encoder_d3d_gen;
             if !st.stopped
                 && st.latest_frame.is_none()
                 && st.pending_encoder_reconfigure.is_none()
                 && st.pending_bitrate_kbps.is_none()
+                && !d3d_gen_changed
                 && !can_handle_idr
             {
                 let wait_dur = if encoder.has_in_flight() {
@@ -1154,10 +1243,18 @@ fn run_encode_worker(
             if want_idr && st.active {
                 st.pending_idr = false;
             }
+            let reconfig = st.pending_encoder_reconfigure.take();
+            let d3d_gen_changed = st.d3d_generation != encoder_d3d_gen;
+            let d3d_update = if reconfig.is_some() || d3d_gen_changed {
+                Some((st.shared_d3d11.clone(), st.d3d_generation))
+            } else {
+                None
+            };
             (
                 st.stopped,
                 st.active,
-                st.pending_encoder_reconfigure.take(),
+                reconfig,
+                d3d_update,
                 st.pending_bitrate_kbps.take(),
                 want_idr,
                 st.latest_frame.take(),
@@ -1168,14 +1265,25 @@ fn run_encode_worker(
             break;
         }
 
-        if let Some((w, h)) = reconfig {
-            match MftH264Encoder::new(EncoderConfig {
-                width: w,
-                height: h,
-                fps: target_fps,
-                bitrate_kbps: current_bitrate,
-                keyframe_cooldown_ms: 250,
-            }) {
+        if let Some((latest_d3d, new_d3d_gen)) = d3d_update {
+            let (w, h) = reconfig.unwrap_or((current_w, current_h));
+            current_w = w;
+            current_h = h;
+            if let Some(prev) = last_frame.take() {
+                if let Ok(mut st) = mailbox.0.lock() {
+                    return_bgra_buf(&mut st, prev.bgra);
+                }
+            }
+            match MftH264Encoder::new_with_d3d(
+                EncoderConfig {
+                    width: w,
+                    height: h,
+                    fps: target_fps,
+                    bitrate_kbps: current_bitrate,
+                    keyframe_cooldown_ms: 250,
+                },
+                latest_d3d,
+            ) {
                 Ok(rebuilt) => {
                     let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
                         vendor: rebuilt.active_vendor(),
@@ -1189,9 +1297,12 @@ fn run_encode_worker(
                     )));
                 }
             }
-            if let Some(prev) = last_frame.take() {
-                if let Ok(mut st) = mailbox.0.lock() {
-                    return_bgra_buf(&mut st, prev.bgra);
+            encoder_d3d_gen = new_d3d_gen;
+            {
+                let (lock, cvar) = &*mailbox;
+                if let Ok(mut st) = lock.lock() {
+                    st.gpu_zero_copy_active = encoder.is_gpu_zero_copy();
+                    cvar.notify_all();
                 }
             }
             last_idr_retry_ms = 0;
@@ -1219,6 +1330,7 @@ fn run_encode_worker(
 
         if let Some(frame) = frame_opt {
             let cap_ms = frame.capture_ms;
+            let prev_zc = encoder.is_gpu_zero_copy();
             match encoder.encode_bgra_multi(&frame, now_ms) {
                 Ok(aus) => {
                     let mut overflow_idr = false;
@@ -1241,6 +1353,18 @@ fn run_encode_worker(
                 Err(e) => {
                     let _ = event_tx.send(PipelineWorkerEvent::Error(e));
                 }
+            }
+            let cur_zc = encoder.is_gpu_zero_copy();
+            if cur_zc != prev_zc {
+                let (lock, cvar) = &*mailbox;
+                if let Ok(mut st) = lock.lock() {
+                    st.gpu_zero_copy_active = cur_zc;
+                    cvar.notify_all();
+                }
+                let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
+                    vendor: encoder.active_vendor(),
+                    gpu_name: encoder.active_gpu_name().to_string(),
+                });
             }
             if let Some(prev) = last_frame.replace(frame) {
                 if let Ok(mut st) = mailbox.0.lock() {
@@ -1272,6 +1396,7 @@ fn run_encode_worker(
                 last_idr_retry_ms = now_ms;
                 if let Some(cached) = last_frame.as_ref() {
                     let _ = encoder.request_idr(now_ms);
+                    let prev_zc = encoder.is_gpu_zero_copy();
                     match encoder.encode_bgra_multi(cached, now_ms) {
                         Ok(aus) => {
                             let mut retry_overflow_idr = false;
@@ -1294,6 +1419,18 @@ fn run_encode_worker(
                         Err(e) => {
                             let _ = event_tx.send(PipelineWorkerEvent::Error(e));
                         }
+                    }
+                    let cur_zc = encoder.is_gpu_zero_copy();
+                    if cur_zc != prev_zc {
+                        let (lock, cvar) = &*mailbox;
+                        if let Ok(mut st) = lock.lock() {
+                            st.gpu_zero_copy_active = cur_zc;
+                            cvar.notify_all();
+                        }
+                        let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
+                            vendor: encoder.active_vendor(),
+                            gpu_name: encoder.active_gpu_name().to_string(),
+                        });
                     }
                 } else if let Ok(mut st) = mailbox.0.lock() {
                     st.request_gdi_snapshot = true;
@@ -2377,7 +2514,7 @@ pub async fn run_webrtc_host_loop(
                     Some(sess) => {
                         let now_std = Instant::now();
                         let target = sess.next_deadline.clamp(
-                            now_std + Duration::from_millis(5),
+                            now_std + Duration::from_millis(1),
                             now_std + Duration::from_millis(500),
                         );
                         tokio::time::sleep_until(tokio::time::Instant::from_std(target)).await;

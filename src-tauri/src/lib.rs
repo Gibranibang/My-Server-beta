@@ -1,6 +1,6 @@
 mod backend_proxy;
 mod backend_routes;
-mod explorer_hook;
+pub mod explorer_hook;
 pub mod screen_host;
 mod screen_supervisor;
 mod wizard_state;
@@ -1327,13 +1327,12 @@ fn start_explorer_hook_worker(app: AppHandle) {
             flags,
             fg_hwnd,
             target_hwnd,
-            cursor_hwnd,
             matched_fg,
             blocked,
         } = ev.action
         {
             let diag_msg = format!(
-                "viewer_hook_diag: k={} nc={} vk=0x{:x} sc=0x{:x} wp=0x{:x} flags=0x{:x} fg={} cursor={} target={} match={} blocked={}",
+                "viewer_hook_diag: k={} nc={} vk=0x{:x} sc=0x{:x} wp=0x{:x} flags=0x{:x} fg={} target={} match={} blocked={}",
                 kind,
                 n_code,
                 vk_code,
@@ -1341,7 +1340,6 @@ fn start_explorer_hook_worker(app: AppHandle) {
                 w_param,
                 flags,
                 explorer_hook::describe_hwnd(fg_hwnd),
-                explorer_hook::describe_hwnd(cursor_hwnd),
                 explorer_hook::describe_hwnd(target_hwnd),
                 matched_fg,
                 blocked,
@@ -2294,7 +2292,6 @@ async fn open_screen_viewer_window(
 fn screen_viewer_set_input_capture(
     window: WebviewWindow,
     enabled: bool,
-    fullscreen: Option<bool>,
 ) -> Result<bool, String> {
     let label = window.label().to_string();
     if label != "screen-viewer" && !label.starts_with("screen-viewer-") {
@@ -2307,25 +2304,23 @@ fn screen_viewer_set_input_capture(
             .map(|h| h.0 as isize)
             .map_err(|e| format!("Gagal membaca HWND screen-viewer: {e}"))?;
         let focused = window.is_focused().unwrap_or(false);
-        let is_fs = fullscreen.unwrap_or_else(|| window.is_fullscreen().unwrap_or(false));
         let fg_val = explorer_hook::foreground_window_hwnd();
         let cap_msg = format!(
-            "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={} focused={} fs={} fg={}",
+            "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={} focused={} fg={}",
             label,
             hwnd_val,
             enabled,
             focused,
-            is_fs,
             explorer_hook::describe_hwnd(fg_val)
         );
         trace_log(&cap_msg);
         screen_supervisor::push_external_log(window.app_handle(), "viewer", &cap_msg);
-        explorer_hook::set_viewer_capture_target(hwnd_val, label, enabled, focused, is_fs);
+        explorer_hook::set_viewer_capture_target(hwnd_val, label, enabled);
         Ok(enabled)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (label, enabled, fullscreen);
+        let _ = (label, enabled);
         Ok(false)
     }
 }
@@ -2640,7 +2635,6 @@ pub fn run() {
             }
             tauri::WindowEvent::Focused(focused) => {
                 if window.label() == "screen-viewer" || window.label().starts_with("screen-viewer-") {
-                    explorer_hook::set_viewer_os_focused(window.label(), *focused);
                     let fg_val = explorer_hook::foreground_window_hwnd();
                     let focus_msg = format!(
                         "screen-viewer Focused={} label={} fg={}",

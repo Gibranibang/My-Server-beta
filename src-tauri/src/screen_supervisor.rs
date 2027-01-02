@@ -132,14 +132,14 @@ pub struct ScreenPinRequest {
 }
 
 #[cfg(target_os = "windows")]
-struct WindowsJobGuard(windows::Win32::Foundation::HANDLE);
+pub(crate) struct WindowsJobGuard(windows::Win32::Foundation::HANDLE);
 
 #[cfg(target_os = "windows")]
 unsafe impl Send for WindowsJobGuard {}
 
 #[cfg(target_os = "windows")]
 impl WindowsJobGuard {
-    fn create_kill_on_close() -> Result<Self, String> {
+    pub(crate) fn create_kill_on_close() -> Result<Self, String> {
         use windows::Win32::System::JobObjects::{
             CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -163,7 +163,7 @@ impl WindowsJobGuard {
         Ok(Self(handle))
     }
 
-    fn assign_process(&self, child: &Child) -> Result<(), String> {
+    pub(crate) fn assign_process(&self, child: &Child) -> Result<(), String> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::System::JobObjects::AssignProcessToJobObject;
@@ -228,7 +228,7 @@ pub struct ScreenSupervisorState {
     inner: Arc<Mutex<SupervisorInner>>,
 }
 
-fn find_sidecar_executable() -> Result<PathBuf, String> {
+pub(crate) fn find_sidecar_executable() -> Result<PathBuf, String> {
     let exe_name = if cfg!(target_os = "windows") {
         "myserver-screen.exe"
     } else {

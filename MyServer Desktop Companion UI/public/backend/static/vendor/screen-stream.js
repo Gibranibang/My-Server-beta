@@ -829,15 +829,13 @@
   function syncDesktopInputCapture(enabled, force) {
     if (!isDedicatedViewerWindow() || !isDesktopTauri()) return;
     var flag = Boolean(enabled);
-    var fsFlag = Boolean(_viewerIsFullscreen);
-    var stateKey = (flag ? '1' : '0') + '|' + (fsFlag ? '1' : '0');
-    if (!force && stateKey === _viewerLastCaptureSent) return;
-    _viewerLastCaptureSent = stateKey;
+    if (!force && flag === _viewerLastCaptureSent) return;
+    _viewerLastCaptureSent = flag;
     if (flag !== _viewerLastCaptureLogged) {
       _viewerLastCaptureLogged = flag;
       pushClientLog('viewer', 'input capture -> ' + flag);
     }
-    tauriInvoke('screen_viewer_set_input_capture', { enabled: flag, fullscreen: fsFlag }).catch(function (err) {
+    tauriInvoke('screen_viewer_set_input_capture', { enabled: flag }).catch(function (err) {
       _viewerLastCaptureSent = null;
       pushClientLog('viewer', 'input capture(' + flag + ') failed: ' + (err && err.message ? err.message : String(err || 'unknown')));
     });
@@ -889,15 +887,8 @@
       if (targetFs && isPcViewer()) {
         _viewerManualUnlock = false;
         syncDesktopInputCapture(shouldCaptureDesktopInput());
-        try {
-          if (navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
-            var fsKeyLock = navigator.keyboard.lock(['Escape']);
-            if (fsKeyLock && typeof fsKeyLock.catch === 'function') fsKeyLock.catch(function () {});
-          }
-        } catch (_) {}
       } else if (!targetFs) {
         syncDesktopInputCapture(shouldCaptureDesktopInput());
-        unlockBrowserKeyboard();
       }
       try {
         var tw = window.__TAURI__ && window.__TAURI__.window;
@@ -3582,7 +3573,8 @@
         _viewerPointerLockAt = Date.now();
         _viewerManualUnlock = false;
         syncDesktopInputCapture(shouldCaptureDesktopInput());
-        if ((isDesktopTauri() || document.fullscreenElement || document.webkitFullscreenElement) &&
+        if (!(isDedicatedViewerWindow() && isDesktopTauri()) &&
+            (isDesktopTauri() || document.fullscreenElement || document.webkitFullscreenElement) &&
             navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
           try {
             var kLock = navigator.keyboard.lock(['Escape']);

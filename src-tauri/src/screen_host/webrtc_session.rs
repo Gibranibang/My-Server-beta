@@ -9,7 +9,7 @@
 
 use super::audio_wasapi::{AudioConfig, WasapiLoopbackCapture};
 use super::capture_dxgi::{
-    enumerate_monitors, enumerate_stream_sources, pick_monitor, CaptureBackendKind, CaptureConfig,
+    enumerate_monitors, enumerate_stream_sources, pick_monitor, CaptureConfig,
     CaptureEvent, CapturedFrame, DesktopCapturer, SharedD3D11Device, VirtualDesktopBounds,
 };
 use super::encode_mft::{
@@ -210,6 +210,12 @@ pub fn emit_sidecar_event(ev: &SidecarEvent) {
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }
+}
+
+fn emit_diag_line(message: &str) {
+    println!("[ss-diag] {message}");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
 }
 
 pub fn now_unix_ms() -> u64 {
@@ -662,6 +668,36 @@ fn ensure_mta_com() {
 #[cfg(not(target_os = "windows"))]
 fn ensure_mta_com() {}
 
+#[cfg(target_os = "windows")]
+fn elevate_media_thread_priority() {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    };
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+#[cfg(not(target_os = "windows"))]
+fn elevate_media_thread_priority() {}
+
+/// Advances the capture pacing deadline so high-refresh monitors (144/200 Hz) lock
+/// accurately to `frame_period` while 59/60 Hz monitors wake `vsync_lead` ahead of
+/// VSync and never skip frames due to post-capture sleep overshoot.
+pub fn advance_capture_deadline(
+    captured_at: Instant,
+    prev_due: Instant,
+    frame_period: Duration,
+    vsync_lead: Duration,
+) -> Instant {
+    let lead = vsync_lead.min(frame_period / 4);
+    let from_prev = prev_due + frame_period;
+    let from_now = captured_at + frame_period.saturating_sub(lead);
+    if from_prev >= from_now {
+        from_prev
+    } else {
+        from_now
+    }
+}
+
 /// Parses an ICE candidate SDP line and returns its endpoint IP if it is a TURN `relay` candidate.
 pub fn extract_relay_candidate_ip(raw_candidate: &str) -> Option<IpAddr> {
     let trimmed = raw_candidate.trim();
@@ -713,7 +749,10 @@ enum PipelineWorkerEvent {
     EncoderInfo {
         vendor: HardwareVendor,
         gpu_name: String,
+        zero_copy: bool,
+        diag: String,
     },
+    Diag(String),
     ResetKeyframeState,
     Error(String),
 }
@@ -725,6 +764,7 @@ struct MailboxState {
     stopped: bool,
     pending_idr: bool,
     request_gdi_snapshot: bool,
+    request_reblit_clean: bool,
     pending_bitrate_kbps: Option<u32>,
     pending_monitor_id: Option<String>,
     pending_encoder_reconfigure: Option<(u32, u32)>,
@@ -757,6 +797,7 @@ impl MediaPipeline {
                 stopped: false,
                 pending_idr: true,
                 request_gdi_snapshot: false,
+                request_reblit_clean: false,
                 pending_bitrate_kbps: None,
                 pending_monitor_id: None,
                 pending_encoder_reconfigure: None,
@@ -920,6 +961,7 @@ fn run_capture_worker(
     event_tx: mpsc::UnboundedSender<PipelineWorkerEvent>,
 ) {
     ensure_mta_com();
+    elevate_media_thread_priority();
     let mut capturer = match DesktopCapturer::new(CaptureConfig {
         monitor_id,
         target_fps,
@@ -951,6 +993,15 @@ fn run_capture_worker(
     }
 
     let init_mon = capturer.active_monitor().clone();
+    let init_luid = capturer.shared_d3d11_device().map(|d| d.adapter_luid).unwrap_or(0);
+    let _ = event_tx.send(PipelineWorkerEvent::Diag(format!(
+        "capture_init adapter='{}' luid=0x{:x} monitor='{}' ({}x{})",
+        capturer.adapter_name(),
+        init_luid,
+        init_mon.id,
+        init_mon.width,
+        init_mon.height
+    )));
     let mut last_active_size = (init_mon.width, init_mon.height);
     let mut last_active_origin = (init_mon.x, init_mon.y);
     let _ = event_tx.send(PipelineWorkerEvent::Monitors {
@@ -961,31 +1012,56 @@ fn run_capture_worker(
 
     let clamped_fps = target_fps.clamp(15, 240) as u64;
     let exact_frame_pace = Duration::from_micros(1_000_000 / clamped_fps);
-    // 90% of target period (~15 ms at 60 fps): never overshoots 60 Hz DXGI VSync (~16.67 ms),
-    // while still rate-limiting 144 Hz+ monitors and high-Hz mouse-only updates.
-    let dxgi_min_interval = Duration::from_micros(900_000 / clamped_fps);
-    let mut last_tick = Instant::now();
-    let mut next_paced_deadline = Instant::now();
+    let vsync_lead = Duration::from_micros(1_500);
+    let mut next_due = Instant::now();
 
     loop {
-        let (stopped, active, req_mon, req_gdi, recycle_buf, prefer_gpu_zc) = {
+        let (stopped, active, req_mon, req_gdi, req_reblit, recycle_buf, prefer_gpu_zc) = {
             let (lock, cvar) = &*mailbox;
             let Ok(mut st) = lock.lock() else { break };
-            if !st.active && !st.stopped && st.pending_monitor_id.is_none() {
-                if let Ok((guard, _)) = cvar.wait_timeout(st, Duration::from_millis(50)) {
-                    st = guard;
-                } else {
+            loop {
+                if st.stopped
+                    || st.pending_monitor_id.is_some()
+                    || st.request_reblit_clean
+                    || st.request_gdi_snapshot
+                {
                     break;
                 }
+                if !st.active {
+                    match cvar.wait_timeout(st, Duration::from_millis(50)) {
+                        Ok((guard, _)) => {
+                            st = guard;
+                            continue;
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let now = Instant::now();
+                if now < next_due {
+                    let remain = next_due - now;
+                    if remain >= Duration::from_micros(500) {
+                        match cvar.wait_timeout(st, remain) {
+                            Ok((guard, _)) => {
+                                st = guard;
+                                continue;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                }
+                break;
             }
             let buf = if st.active { st.recycle_bufs.pop() } else { None };
             let gdi = st.request_gdi_snapshot;
             st.request_gdi_snapshot = false;
+            let reblit = st.request_reblit_clean;
+            st.request_reblit_clean = false;
             (
                 st.stopped,
                 st.active,
                 st.pending_monitor_id.take(),
                 gdi,
+                reblit,
                 buf,
                 st.gpu_zero_copy_active,
             )
@@ -998,6 +1074,15 @@ fn run_capture_worker(
         if let Some(mon_id) = req_mon {
             match capturer.select_monitor(&mon_id) {
                 Ok(picked) => {
+                    let cur_luid = capturer.shared_d3d11_device().map(|d| d.adapter_luid).unwrap_or(0);
+                    let _ = event_tx.send(PipelineWorkerEvent::Diag(format!(
+                        "capture_select adapter='{}' luid=0x{:x} monitor='{}' ({}x{})",
+                        capturer.adapter_name(),
+                        cur_luid,
+                        picked.id,
+                        picked.width,
+                        picked.height
+                    )));
                     let _ = event_tx.send(PipelineWorkerEvent::Monitors {
                         monitors: capturer.stream_sources(),
                         active_monitor: picked.clone(),
@@ -1007,6 +1092,7 @@ fn run_capture_worker(
                     last_active_origin = (picked.x, picked.y);
                     let cur_gen = capturer.d3d_generation();
                     last_d3d_gen = cur_gen;
+                    next_due = Instant::now();
                     let (lock, cvar) = &*mailbox;
                     if let Ok(mut st) = lock.lock() {
                         st.shared_d3d11 = capturer.shared_d3d11_device();
@@ -1031,6 +1117,26 @@ fn run_capture_worker(
         }
 
         let now_ms = now_unix_ms();
+        if req_reblit {
+            let reblitted = capturer
+                .reblit_clean_gpu_frame(now_ms)
+                .or_else(|| capturer.capture_one_gdi_fallback(now_ms).ok());
+            if let Some(diag) = capturer.take_diag_message() {
+                let _ = event_tx.send(PipelineWorkerEvent::Diag(diag));
+            }
+            if let Some(frame) = reblitted {
+                let (lock, cvar) = &*mailbox;
+                if let Ok(mut st) = lock.lock() {
+                    if let Some(old) = st.latest_frame.take() {
+                        return_bgra_buf(&mut st, old.bgra);
+                    }
+                    st.latest_frame = Some(frame);
+                    cvar.notify_one();
+                }
+            }
+            continue;
+        }
+
         if req_gdi {
             if let Ok(frame) = capturer.capture_one_gdi_fallback(now_ms) {
                 let (lock, cvar) = &*mailbox;
@@ -1047,6 +1153,9 @@ fn run_capture_worker(
 
         let wait_ms = exact_frame_pace.as_millis().clamp(4, 16) as u32;
         let cap_res = capturer.capture_next_into_ex(wait_ms, now_ms, recycle_buf, prefer_gpu_zc);
+        if let Some(diag) = capturer.take_diag_message() {
+            let _ = event_tx.send(PipelineWorkerEvent::Diag(diag));
+        }
 
         let cur_gen = capturer.d3d_generation();
         if cur_gen != last_d3d_gen {
@@ -1065,6 +1174,8 @@ fn run_capture_worker(
 
         match cap_res {
             Ok(CaptureEvent::Frame(frame)) => {
+                let is_mouse_only = frame.is_mouse_only;
+                let captured_at = frame.captured_at;
                 let cur_mon = capturer.active_monitor();
                 if (cur_mon.x, cur_mon.y) != last_active_origin {
                     last_active_origin = (cur_mon.x, cur_mon.y);
@@ -1081,31 +1192,8 @@ fn run_capture_worker(
                     st.latest_frame = Some(frame);
                     cvar.notify_one();
                 }
-                if capturer.backend_kind() == CaptureBackendKind::DxgiDuplication {
-                    let elapsed = last_tick.elapsed();
-                    if elapsed < dxgi_min_interval {
-                        let remain = dxgi_min_interval - elapsed;
-                        if remain >= Duration::from_millis(1) {
-                            std::thread::sleep(remain);
-                        }
-                    }
-                    last_tick = Instant::now();
-                    next_paced_deadline = last_tick;
-                } else {
-                    let now = Instant::now();
-                    if next_paced_deadline <= now {
-                        next_paced_deadline = now + exact_frame_pace;
-                    } else {
-                        let remain = next_paced_deadline - now;
-                        if remain >= Duration::from_millis(1) {
-                            std::thread::sleep(remain);
-                        }
-                        next_paced_deadline += exact_frame_pace;
-                        if next_paced_deadline + exact_frame_pace < Instant::now() {
-                            next_paced_deadline = Instant::now() + exact_frame_pace;
-                        }
-                    }
-                    last_tick = Instant::now();
+                if !is_mouse_only {
+                    next_due = advance_capture_deadline(captured_at, next_due, exact_frame_pace, vsync_lead);
                 }
             }
             Ok(CaptureEvent::SecureDesktopWarning { active, reason }) => {
@@ -1123,6 +1211,7 @@ fn run_capture_worker(
                 });
                 if new_size != last_active_size {
                     last_active_size = new_size;
+                    next_due = Instant::now();
                     let (lock, cvar) = &*mailbox;
                     if let Ok(mut st) = lock.lock() {
                         st.pending_encoder_reconfigure = Some(new_size);
@@ -1155,6 +1244,7 @@ fn run_encode_worker(
     event_tx: mpsc::UnboundedSender<PipelineWorkerEvent>,
 ) {
     ensure_mta_com();
+    elevate_media_thread_priority();
     let mut current_bitrate = init_bitrate_kbps;
     let mut current_w = init_w;
     let mut current_h = init_h;
@@ -1210,25 +1300,51 @@ fn run_encode_worker(
     let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
         vendor: encoder.active_vendor(),
         gpu_name: encoder.active_gpu_name().to_string(),
+        zero_copy: encoder.is_gpu_zero_copy(),
+        diag: encoder.init_diag().to_string(),
     });
 
     let mut last_frame: Option<CapturedFrame> = None;
     let mut last_idr_retry_ms: u64 = 0;
 
     loop {
+        let pre_now_ms = now_unix_ms();
+        let ready_for_input = encoder.can_accept_input(pre_now_ms);
+        if encoder.has_in_flight() {
+            let drained = encoder.drain_outputs(pre_now_ms);
+            let mut overflow_idr = false;
+            for au in drained {
+                let cap_ms = au.capture_ms;
+                if push_encoded_item(
+                    &encoded_queue,
+                    &notify,
+                    EncodedPipelineItem {
+                        au,
+                        capture_ms: cap_ms,
+                    },
+                ) {
+                    overflow_idr = true;
+                }
+            }
+            if overflow_idr {
+                let _ = encoder.request_idr(pre_now_ms);
+            }
+        }
+
         let (stopped, active, reconfig, d3d_update, new_bitrate, want_idr, frame_opt) = {
             let (lock, cvar) = &*mailbox;
             let Ok(mut st) = lock.lock() else { break };
             let can_handle_idr = st.active && st.pending_idr;
             let d3d_gen_changed = st.d3d_generation != encoder_d3d_gen;
+            let has_ready_frame = ready_for_input && st.latest_frame.is_some();
             if !st.stopped
-                && st.latest_frame.is_none()
+                && !has_ready_frame
                 && st.pending_encoder_reconfigure.is_none()
                 && st.pending_bitrate_kbps.is_none()
                 && !d3d_gen_changed
                 && !can_handle_idr
             {
-                let wait_dur = if encoder.has_in_flight() {
+                let wait_dur = if !ready_for_input || encoder.has_in_flight() {
                     Duration::from_millis(1)
                 } else {
                     Duration::from_millis(16)
@@ -1250,6 +1366,12 @@ fn run_encode_worker(
             } else {
                 None
             };
+            // Never take/drop latest_frame while an async HW encoder has zero input credits.
+            let take_frame = if ready_for_input || !st.active {
+                st.latest_frame.take()
+            } else {
+                None
+            };
             (
                 st.stopped,
                 st.active,
@@ -1257,7 +1379,7 @@ fn run_encode_worker(
                 d3d_update,
                 st.pending_bitrate_kbps.take(),
                 want_idr,
-                st.latest_frame.take(),
+                take_frame,
             )
         };
 
@@ -1288,6 +1410,8 @@ fn run_encode_worker(
                     let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
                         vendor: rebuilt.active_vendor(),
                         gpu_name: rebuilt.active_gpu_name().to_string(),
+                        zero_copy: rebuilt.is_gpu_zero_copy(),
+                        diag: rebuilt.init_diag().to_string(),
                     });
                     encoder = rebuilt;
                 }
@@ -1329,12 +1453,12 @@ fn run_encode_worker(
         }
 
         if let Some(frame) = frame_opt {
-            let cap_ms = frame.capture_ms;
             let prev_zc = encoder.is_gpu_zero_copy();
             match encoder.encode_bgra_multi(&frame, now_ms) {
                 Ok(aus) => {
                     let mut overflow_idr = false;
                     for au in aus {
+                        let cap_ms = au.capture_ms;
                         if push_encoded_item(
                             &encoded_queue,
                             &notify,
@@ -1364,23 +1488,29 @@ fn run_encode_worker(
                 let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
                     vendor: encoder.active_vendor(),
                     gpu_name: encoder.active_gpu_name().to_string(),
+                    zero_copy: cur_zc,
+                    diag: encoder.init_diag().to_string(),
                 });
             }
-            if let Some(prev) = last_frame.replace(frame) {
-                if let Ok(mut st) = mailbox.0.lock() {
-                    return_bgra_buf(&mut st, prev.bgra);
+            // Only cache CPU BGRA frames for idle IDR retry; never hold a GPU NV12 ring slot in last_frame.
+            if !frame.bgra.is_empty() {
+                if let Some(prev) = last_frame.replace(frame) {
+                    if let Ok(mut st) = mailbox.0.lock() {
+                        return_bgra_buf(&mut st, prev.bgra);
+                    }
                 }
             }
         } else {
             let drained = encoder.drain_outputs(now_ms);
             let mut overflow_idr = false;
             for au in drained {
+                let cap_ms = au.capture_ms;
                 if push_encoded_item(
                     &encoded_queue,
                     &notify,
                     EncodedPipelineItem {
                         au,
-                        capture_ms: 0.0,
+                        capture_ms: cap_ms,
                     },
                 ) {
                     overflow_idr = true;
@@ -1401,12 +1531,13 @@ fn run_encode_worker(
                         Ok(aus) => {
                             let mut retry_overflow_idr = false;
                             for au in aus {
+                                let cap_ms = au.capture_ms;
                                 if push_encoded_item(
                                     &encoded_queue,
                                     &notify,
                                     EncodedPipelineItem {
                                         au,
-                                        capture_ms: cached.capture_ms,
+                                        capture_ms: cap_ms,
                                     },
                                 ) {
                                     retry_overflow_idr = true;
@@ -1430,7 +1561,14 @@ fn run_encode_worker(
                         let _ = event_tx.send(PipelineWorkerEvent::EncoderInfo {
                             vendor: encoder.active_vendor(),
                             gpu_name: encoder.active_gpu_name().to_string(),
+                            zero_copy: cur_zc,
+                            diag: encoder.init_diag().to_string(),
                         });
+                    }
+                } else if encoder.is_gpu_zero_copy() {
+                    if let Ok(mut st) = mailbox.0.lock() {
+                        st.request_reblit_clean = true;
+                        mailbox.1.notify_all();
                     }
                 } else if let Ok(mut st) = mailbox.0.lock() {
                     st.request_gdi_snapshot = true;
@@ -1461,6 +1599,12 @@ struct ActiveWebRtcSession {
     active_monitor: MonitorInfo,
     encoder_vendor: HardwareVendor,
     encoder_gpu_name: String,
+    last_used_zero_copy: bool,
+    diag_last_emit_ms: u64,
+    diag_p_frames: u32,
+    diag_p_bytes_sum: u64,
+    diag_max_p_bytes: usize,
+    diag_last_idr_bytes: usize,
     audio: Option<WasapiLoopbackCapture>,
     injector: Win32InputInjector,
     bitrate: BitrateController,
@@ -1672,6 +1816,15 @@ impl ActiveWebRtcSession {
             return;
         }
         self.last_encode_ms = au.encode_ms;
+        self.last_used_zero_copy = au.used_zero_copy;
+        let au_len = au.data.len();
+        if au.is_keyframe {
+            self.diag_last_idr_bytes = au_len;
+        } else {
+            self.diag_p_frames = self.diag_p_frames.saturating_add(1);
+            self.diag_p_bytes_sum = self.diag_p_bytes_sum.saturating_add(au_len as u64);
+            self.diag_max_p_bytes = self.diag_max_p_bytes.max(au_len);
+        }
         if au.is_keyframe {
             if let (Some(mid), Some(prof_idc)) = (self.video_mid, extract_sps_profile_idc(&au.data)) {
                 if let Some(matched_pt) = pick_h264_pt_for_writer(&mut self.rtc, mid, Some(prof_idc)) {
@@ -1744,9 +1897,19 @@ impl ActiveWebRtcSession {
                 PipelineWorkerEvent::SecureDesktopWarning { active, reason } => {
                     emit_sidecar_event(&SidecarEvent::SecureDesktopWarning { active, reason });
                 }
-                PipelineWorkerEvent::EncoderInfo { vendor, gpu_name } => {
+                PipelineWorkerEvent::EncoderInfo {
+                    vendor,
+                    gpu_name,
+                    zero_copy,
+                    diag,
+                } => {
                     self.encoder_vendor = vendor;
                     self.encoder_gpu_name = gpu_name;
+                    self.last_used_zero_copy = zero_copy;
+                    emit_diag_line(&diag);
+                }
+                PipelineWorkerEvent::Diag(message) => {
+                    emit_diag_line(&message);
                 }
                 PipelineWorkerEvent::ResetKeyframeState => {
                     self.has_sent_keyframe = false;
@@ -1774,6 +1937,7 @@ impl ActiveWebRtcSession {
         self.frame_counter = 0;
         self.last_stats_emit_ms = now_ms;
 
+        let path_tag = if self.last_used_zero_copy { "ZC" } else { "CPU" };
         let snapshot = StreamStatsSnapshot {
             route_tier: self.route_tier,
             capture_ms: self.last_capture_ms,
@@ -1786,10 +1950,39 @@ impl ActiveWebRtcSession {
             fps,
             bitrate_kbps: self.bitrate.current_kbps(),
             dropped_frames: 0,
-            active_codec: format!("H.264/{}", self.encoder_vendor.as_str()),
+            active_codec: format!("H.264/{} [{}]", self.encoder_vendor.as_str(), path_tag),
             active_gpu: self.encoder_gpu_name.clone(),
             timestamp_ms: now_ms,
         };
+
+        if self.dtls_connected
+            && !self.privacy_paused
+            && now_ms.saturating_sub(self.diag_last_emit_ms) >= 5000
+        {
+            let avg_p_kb = if self.diag_p_frames > 0 {
+                (self.diag_p_bytes_sum as f32) / (self.diag_p_frames as f32) / 1024.0
+            } else {
+                0.0
+            };
+            let max_p_kb = (self.diag_max_p_bytes as f32) / 1024.0;
+            let idr_kb = (self.diag_last_idr_bytes as f32) / 1024.0;
+            emit_diag_line(&format!(
+                "stats fps={:.1} codec=H.264/{} path={} cap={:.1}ms enc={:.1}ms bitrate={}kbps avg_p={:.1}KB max_p={:.1}KB last_idr={:.1}KB",
+                fps,
+                self.encoder_vendor.as_str(),
+                path_tag,
+                self.last_capture_ms,
+                self.last_encode_ms,
+                self.bitrate.current_kbps(),
+                avg_p_kb,
+                max_p_kb,
+                idr_kb
+            ));
+            self.diag_p_frames = 0;
+            self.diag_p_bytes_sum = 0;
+            self.diag_max_p_bytes = 0;
+            self.diag_last_emit_ms = now_ms;
+        }
 
         emit_sidecar_event(&SidecarEvent::Stats {
             session_id: self.session_id.clone(),
@@ -1941,6 +2134,12 @@ async fn create_webrtc_session_from_offer(
         last_stats_emit_ms: now_unix_ms(),
         started_at: Instant::now(),
         next_deadline: Instant::now() + Duration::from_millis(20),
+        last_used_zero_copy: false,
+        diag_last_emit_ms: now_unix_ms(),
+        diag_p_frames: 0,
+        diag_p_bytes_sum: 0,
+        diag_max_p_bytes: 0,
+        diag_last_idr_bytes: 0,
     };
 
     Ok((session, answer.to_sdp_string()))
@@ -2718,5 +2917,25 @@ mod tests {
             Some("203.0.113.50".parse().unwrap())
         );
         assert_eq!(extract_relay_candidate_ip(host), None);
+    }
+
+    #[test]
+    fn capture_deadline_paces_200hz_144hz_60hz_and_59hz_cleanly() {
+        let base = Instant::now();
+        let period_60 = Duration::from_micros(1_000_000 / 60);
+        let lead = Duration::from_micros(1_500);
+
+        // 200 Hz (5 ms frame arrival) -> prev_due + 16.666 ms keeps locked 60 fps cadence.
+        let due_200 = advance_capture_deadline(base + Duration::from_millis(5), base, period_60, lead);
+        assert_eq!(due_200, base + period_60);
+
+        // 144 Hz (6.94 ms arrival) -> still paces to ~60 fps.
+        let due_144 = advance_capture_deadline(base + Duration::from_micros(6_944), base, period_60, lead);
+        assert_eq!(due_144, base + period_60);
+
+        // 59/60 Hz waking slightly late after idle (5 s) -> wakes vsync_lead before next VSync.
+        let late = base + Duration::from_secs(5);
+        let due_idle = advance_capture_deadline(late, base, period_60, lead);
+        assert_eq!(due_idle, late + period_60 - lead);
     }
 }

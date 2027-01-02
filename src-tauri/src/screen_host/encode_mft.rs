@@ -8,13 +8,15 @@
 //! - On-demand IDR keyframes gated by a `250 ms` cooldown
 //! - BT.709 limited-range `BGRA -> NV12` conversion helper.
 
-use super::capture_dxgi::{CapturedFrame, SharedD3D11Device};
+use super::capture_dxgi::{CapturedFrame, GpuNv12Lease, SharedD3D11Device};
 use myserver_stream_proto::telemetry::RouteTier;
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub const DEFAULT_KEYFRAME_COOLDOWN_MS: u64 = 250;
-const MAX_PENDING_ENCODER_OUTPUTS: usize = 24;
+const MAX_IN_FLIGHT_INPUTS: usize = 4;
+const MAX_PENDING_ENCODER_OUTPUTS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HardwareVendor {
@@ -64,6 +66,8 @@ pub struct EncodedAccessUnit {
     pub is_keyframe: bool,
     pub pts_90khz: u64,
     pub encode_ms: f32,
+    pub capture_ms: f32,
+    pub used_zero_copy: bool,
 }
 
 /// Enforces minimum cooldown between PLI/FIR forced IDR keyframes to avoid congestion storms.
@@ -392,6 +396,34 @@ pub fn compute_monotonic_pts_90khz(
     pts
 }
 
+/// Computes strictly monotonic 90 kHz PTS from microsecond timestamps (sub-ms precision)
+/// so capture cadence jitter at 60/144/200 Hz never quantizes to coarse 1 ms steps.
+pub fn compute_monotonic_pts_90khz_us(
+    stream_start_us: &mut Option<u64>,
+    last_pts_90khz: &mut Option<u64>,
+    now_us: u64,
+) -> u64 {
+    let start = *stream_start_us.get_or_insert(now_us);
+    let mut pts = (now_us.saturating_sub(start).saturating_mul(90)) / 1000;
+    if let Some(prev) = *last_pts_90khz {
+        if pts <= prev {
+            pts = prev.saturating_add(90);
+        }
+    }
+    *last_pts_90khz = Some(pts);
+    pts
+}
+
+/// Computes safe low-latency rate & GOP parameters for Media Foundation H.264 encoders:
+/// `(mean_bps, max_bps, gop_frames)` with conservative 1.25x peak headroom.
+pub fn compute_rate_and_gop_params(bitrate_kbps: u32, fps: u32) -> (u32, u32, u32) {
+    let clamped_kbps = bitrate_kbps.clamp(400, 50_000);
+    let mean_bps = clamped_kbps.saturating_mul(1000);
+    let max_bps = clamped_kbps.saturating_mul(1250);
+    let gop_frames = fps.clamp(15, 240).saturating_mul(10).clamp(120, 1200);
+    (mean_bps, max_bps, gop_frames)
+}
+
 pub fn classify_encoder_vendor(friendly_name: &str) -> HardwareVendor {
     let upper = friendly_name.to_ascii_uppercase();
     if upper.contains("NVIDIA") || upper.contains("NVENC") || upper.contains("GEFORCE") {
@@ -413,6 +445,25 @@ fn vendor_priority(v: HardwareVendor) -> u8 {
         HardwareVendor::SoftwareMft => 3,
         HardwareVendor::FallbackStub => 4,
     }
+}
+
+/// Ranks HW encoder MFT candidates for Zero-Copy so a hybrid-GPU host always prefers
+/// the encoder whose adapter LUID matches the DXGI capture GPU before falling back.
+pub fn sort_zero_copy_priority(
+    vendor: HardwareVendor,
+    act_luid: Option<u64>,
+    capture_luid: u64,
+) -> (u8, u8) {
+    let tier = if vendor == HardwareVendor::SoftwareMft || vendor == HardwareVendor::FallbackStub {
+        3
+    } else {
+        match (act_luid, capture_luid) {
+            (Some(a), b) if a != 0 && b != 0 && a == b => 0,
+            (None, _) | (Some(0), _) | (_, 0) => 1,
+            _ => 2,
+        }
+    };
+    (tier, vendor_priority(vendor))
 }
 
 #[cfg(target_os = "windows")]
@@ -461,6 +512,10 @@ mod win {
     const CODECAPI_AV_ENC_COMMON_MEAN_BITRATE: GUID = GUID::from_u128(0xf7222374_2144_4815_b550_a37f8e12ee52);
     const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID = GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
     const CODECAPI_AV_ENC_VIDEO_FORCE_KEY_FRAME: GUID = GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
+    const CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED: GUID = GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
+    const CODECAPI_AV_ENC_COMMON_MAX_BITRATE: GUID = GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+    const CODECAPI_AV_ENC_VIDEO_MAX_NUM_REF_FRAME: GUID = GUID::from_u128(0x964829ed_94f9_43b4_b74d_ef40944b69a0);
+    const CODECAPI_AV_ENC_MPV_GOP_SIZE: GUID = GUID::from_u128(0x95f31b26_95a4_41aa_9303_246a7fc6eef1);
 
     fn pack_u64(hi: u32, lo: u32) -> u64 {
         ((hi as u64) << 32) | (lo as u64)
@@ -480,6 +535,22 @@ mod win {
         }
     }
 
+    struct PendingEncodeMeta {
+        pts_90khz: u64,
+        started_at: Instant,
+        capture_ms: f32,
+        used_zero_copy: bool,
+        _gpu_lease: Option<Arc<GpuNv12Lease>>,
+    }
+
+    struct PendingOutputEntry {
+        bytes: Vec<u8>,
+        pts_90khz: u64,
+        encode_ms: f32,
+        capture_ms: f32,
+        used_zero_copy: bool,
+    }
+
     pub struct MftH264Encoder {
         config: EncoderConfig,
         transform: IMFTransform,
@@ -490,29 +561,39 @@ mod win {
         shared_d3d: Option<SharedD3D11Device>,
         vendor: HardwareVendor,
         gpu_name: String,
+        init_diag: String,
         nv12_buf: Vec<u8>,
         cached_sps: Vec<u8>,
         cached_pps: Vec<u8>,
         pending_need_input: u32,
-        pending_pts_queue: VecDeque<(u64, Instant)>,
-        pending_outputs: VecDeque<(Vec<u8>, u64, f32)>,
+        pending_pts_queue: VecDeque<PendingEncodeMeta>,
+        pending_outputs: VecDeque<PendingOutputEntry>,
         pending_idr: bool,
         keyframe_gate: KeyframeGate,
-        stream_start_ms: Option<u64>,
+        stream_start_instant: Option<Instant>,
         last_pts_90khz: Option<u64>,
         mf_started: bool,
     }
 
-    fn apply_low_latency_codec_api(codec_api: &Option<ICodecAPI>, bitrate_kbps: u32) {
+    fn apply_low_latency_codec_api(codec_api: &Option<ICodecAPI>, bitrate_kbps: u32, fps: u32) {
         if let Some(api) = codec_api {
+            let (mean_bps, max_bps, gop_frames) = compute_rate_and_gop_params(bitrate_kbps, fps);
             let low_lat = VARIANT::from(true);
             let _ = unsafe { api.SetValue(&CODECAPI_AV_LOW_LATENCY_MODE, &low_lat) };
             let zero_b = VARIANT::from(0u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &zero_b) };
+            let one_ref = VARIANT::from(1u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_VIDEO_MAX_NUM_REF_FRAME, &one_ref) };
+            let qvs = VARIANT::from(33u32);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED, &qvs) };
+            let gop = VARIANT::from(gop_frames);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_MPV_GOP_SIZE, &gop) };
             let cbr = VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32);
             let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE, &cbr) };
-            let bitrate = VARIANT::from(bitrate_kbps.saturating_mul(1000));
-            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &bitrate) };
+            let mean = VARIANT::from(mean_bps);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &mean) };
+            let max_br = VARIANT::from(max_bps);
+            let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BITRATE, &max_br) };
         }
     }
 
@@ -618,7 +699,7 @@ mod win {
         let fps = config.fps.clamp(15, 240);
 
         // Apply low-latency hints best-effort BEFORE media types (older QSV/AMF).
-        apply_low_latency_codec_api(&codec_api, config.bitrate_kbps);
+        apply_low_latency_codec_api(&codec_api, config.bitrate_kbps, fps);
 
         // Output media type: prefer Baseline (widest WebKit/iPad + Android HW compatibility),
         // then fall back to driver default profile if SetOutputType rejects Baseline.
@@ -685,7 +766,7 @@ mod win {
         }
 
         // Re-apply low-latency hints AFTER media type negotiation (NVENC / MS MFT respect post-type values).
-        apply_low_latency_codec_api(&codec_api, config.bitrate_kbps);
+        apply_low_latency_codec_api(&codec_api, config.bitrate_kbps, fps);
 
         unsafe {
             let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -715,7 +796,7 @@ mod win {
                 guidSubtype: MFVideoFormat_H264,
             };
 
-            let mut candidates: Vec<(HardwareVendor, String, IMFActivate)> = Vec::new();
+            let mut candidates: Vec<(HardwareVendor, String, Option<u64>, IMFActivate)> = Vec::new();
             for flags in [
                 MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
                 MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -742,40 +823,48 @@ mod win {
                             } else {
                                 classify_encoder_vendor(&name)
                             };
-                            candidates.push((vendor, name, act.clone()));
+                            let act_luid = unsafe { act.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }.ok();
+                            candidates.push((vendor, name, act_luid, act.clone()));
                         }
                     }
                     unsafe { CoTaskMemFree(Some(pp_activate as *const core::ffi::c_void)) };
                 }
             }
 
-            candidates.sort_by_key(|(v, _, _)| vendor_priority(*v));
             let mut normalized_cfg = config;
             normalized_cfg.width = normalized_cfg.width.max(16) & !1;
             normalized_cfg.height = normalized_cfg.height.max(16) & !1;
 
             let mut errors: Vec<String> = Vec::new();
-            for (vendor, gpu_name, chosen) in candidates {
-                let try_d3d = d3d.as_ref().filter(|sd| {
-                    if vendor == HardwareVendor::SoftwareMft {
-                        return false;
-                    }
-                    let act_luid = unsafe { chosen.GetUINT64(&MFT_ENUM_ADAPTER_LUID) }.ok();
-                    match (act_luid, sd.adapter_luid) {
-                        (Some(a), b) if a != 0 && b != 0 => a == b,
-                        _ => true,
-                    }
-                });
+            let mut zc_errors: Vec<String> = Vec::new();
 
-                let tried_d3d = try_d3d.is_some();
-                if tried_d3d {
-                    match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg, try_d3d) {
+            // Pass 1 (Zero-Copy HW): strictly prefer HW MFTs whose adapter LUID matches the DXGI capture GPU.
+            if let Some(sd) = d3d.as_ref() {
+                let mut zc_order: Vec<usize> = (0..candidates.len()).collect();
+                zc_order.sort_by_key(|&i| {
+                    sort_zero_copy_priority(candidates[i].0, candidates[i].2, sd.adapter_luid)
+                });
+                for idx in zc_order {
+                    let (vendor, gpu_name, act_luid, chosen) = &candidates[idx];
+                    let (tier, _) = sort_zero_copy_priority(*vendor, *act_luid, sd.adapter_luid);
+                    if tier > 1 {
+                        continue;
+                    }
+                    match configure_candidate_mft(chosen, gpu_name, &normalized_cfg, Some(sd)) {
                         Ok((transform, event_gen, is_async, codec_api, d3d_manager)) => {
                             let display_name = if d3d_manager.is_some() {
                                 format!("{gpu_name} [Zero-Copy]")
                             } else {
-                                gpu_name
+                                gpu_name.clone()
                             };
+                            let init_diag = format!(
+                                "encoder_init mode=ZC vendor={} gpu='{}' cap_luid=0x{:x} enc_luid=0x{:x} async={}",
+                                vendor.as_str(),
+                                gpu_name,
+                                sd.adapter_luid,
+                                act_luid.unwrap_or(0),
+                                is_async
+                            );
                             return Ok(Self {
                                 keyframe_gate: KeyframeGate::new(normalized_cfg.keyframe_cooldown_ms),
                                 config: normalized_cfg,
@@ -785,34 +874,56 @@ mod win {
                                 codec_api,
                                 d3d_manager,
                                 shared_d3d: d3d.clone(),
-                                vendor,
+                                vendor: *vendor,
                                 gpu_name: display_name,
+                                init_diag,
                                 nv12_buf: Vec::new(),
                                 cached_sps: Vec::new(),
                                 cached_pps: Vec::new(),
                                 pending_need_input: 0,
-                                pending_pts_queue: VecDeque::with_capacity(16),
+                                pending_pts_queue: VecDeque::with_capacity(MAX_IN_FLIGHT_INPUTS),
                                 pending_outputs: VecDeque::with_capacity(MAX_PENDING_ENCODER_OUTPUTS),
                                 pending_idr: true,
-                                stream_start_ms: None,
+                                stream_start_instant: None,
                                 last_pts_90khz: None,
                                 mf_started: true,
                             });
                         }
                         Err(d3d_err) => {
+                            zc_errors.push(d3d_err.clone());
                             errors.push(d3d_err);
-                            // Fall back to CPU mode on the same HW MFT before trying lower-priority encoders.
                         }
                     }
                 }
+            }
 
+            // Pass 2 (CPU fallback): only reached if Zero-Copy was unavailable or every Pass 1 HW MFT failed.
+            candidates.sort_by_key(|(v, _, _, _)| vendor_priority(*v));
+            for (vendor, gpu_name, act_luid, chosen) in candidates {
                 match configure_candidate_mft(&chosen, &gpu_name, &normalized_cfg, None) {
                     Ok((transform, event_gen, is_async, codec_api, _)) => {
-                        let display_name = if tried_d3d {
+                        let cap_luid = d3d.as_ref().map(|s| s.adapter_luid).unwrap_or(0);
+                        let display_name = if d3d.is_some() {
                             format!("{gpu_name} [CPU]")
                         } else {
-                            gpu_name
+                            gpu_name.clone()
                         };
+                        let reason = if d3d.is_none() {
+                            "no_d3d_device".to_string()
+                        } else if zc_errors.is_empty() {
+                            "no_same_luid_hw_mft".to_string()
+                        } else {
+                            zc_errors.join("; ")
+                        };
+                        let init_diag = format!(
+                            "encoder_init mode=CPU vendor={} gpu='{}' cap_luid=0x{:x} enc_luid=0x{:x} async={} reason={}",
+                            vendor.as_str(),
+                            gpu_name,
+                            cap_luid,
+                            act_luid.unwrap_or(0),
+                            is_async,
+                            reason
+                        );
                         return Ok(Self {
                             keyframe_gate: KeyframeGate::new(normalized_cfg.keyframe_cooldown_ms),
                             config: normalized_cfg,
@@ -824,14 +935,15 @@ mod win {
                             shared_d3d: None,
                             vendor,
                             gpu_name: display_name,
+                            init_diag,
                             nv12_buf: Vec::new(),
                             cached_sps: Vec::new(),
                             cached_pps: Vec::new(),
                             pending_need_input: 0,
-                            pending_pts_queue: VecDeque::with_capacity(16),
+                            pending_pts_queue: VecDeque::with_capacity(MAX_IN_FLIGHT_INPUTS),
                             pending_outputs: VecDeque::with_capacity(MAX_PENDING_ENCODER_OUTPUTS),
                             pending_idr: true,
-                            stream_start_ms: None,
+                            stream_start_instant: None,
                             last_pts_90khz: None,
                             mf_started: true,
                         });
@@ -867,12 +979,35 @@ mod win {
             &self.gpu_name
         }
 
+        pub fn init_diag(&self) -> &str {
+            &self.init_diag
+        }
+
         pub fn set_bitrate_kbps(&mut self, kbps: u32) {
             let clamped = kbps.clamp(400, 50_000);
             self.config.bitrate_kbps = clamped;
             if let Some(api) = &self.codec_api {
-                let bitrate = VARIANT::from(clamped.saturating_mul(1000));
-                let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &bitrate) };
+                let (mean_bps, max_bps, _) = compute_rate_and_gop_params(clamped, self.config.fps);
+                let mean = VARIANT::from(mean_bps);
+                let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MEAN_BITRATE, &mean) };
+                let max_br = VARIANT::from(max_bps);
+                let _ = unsafe { api.SetValue(&CODECAPI_AV_ENC_COMMON_MAX_BITRATE, &max_br) };
+            }
+        }
+
+        fn next_pts_90khz_from_instant(&mut self, ts: Instant) -> u64 {
+            let origin = *self.stream_start_instant.get_or_insert(ts);
+            let elapsed_us = ts.saturating_duration_since(origin).as_micros() as u64;
+            let mut zero_start = Some(0u64);
+            compute_monotonic_pts_90khz_us(&mut zero_start, &mut self.last_pts_90khz, elapsed_us)
+        }
+
+        pub fn can_accept_input(&mut self, now_ms: u64) -> bool {
+            if self.is_async {
+                self.drain_async_events(now_ms);
+                self.pending_need_input > 0
+            } else {
+                true
             }
         }
 
@@ -896,24 +1031,24 @@ mod win {
             self.is_async && !self.pending_pts_queue.is_empty()
         }
 
-        fn push_pending_output(&mut self, bytes: Vec<u8>, pts_90khz: u64, encode_ms: f32) {
-            if bytes.is_empty() {
+        fn push_pending_output(&mut self, entry: PendingOutputEntry) {
+            if entry.bytes.is_empty() {
                 return;
             }
             if self.pending_outputs.len() >= MAX_PENDING_ENCODER_OUTPUTS {
-                if is_idr_access_unit(&bytes) {
+                if is_idr_access_unit(&entry.bytes) {
                     self.pending_outputs.clear();
-                    self.pending_outputs.push_back((bytes, pts_90khz, encode_ms));
+                    self.pending_outputs.push_back(entry);
                 } else {
-                    self.pending_outputs.retain(|(b, _, _)| is_idr_access_unit(b));
+                    self.pending_outputs.retain(|e| is_idr_access_unit(&e.bytes));
                     self.pending_idr = true;
                 }
                 return;
             }
-            self.pending_outputs.push_back((bytes, pts_90khz, encode_ms));
+            self.pending_outputs.push_back(entry);
         }
 
-        fn drain_async_events(&mut self, fallback_now_ms: u64) {
+        fn drain_async_events(&mut self, _fallback_now_ms: u64) {
             if !self.is_async {
                 return;
             }
@@ -935,44 +1070,54 @@ mod win {
                     // Never drop async input-credit tokens or the HW encoder can starve permanently.
                     self.pending_need_input = self.pending_need_input.saturating_add(1);
                 } else if ev_type == ME_TRANSFORM_HAVE_OUTPUT {
-                    if let Some(bytes) = self.drain_one_output() {
-                        let (pts, started_at) = self.pending_pts_queue.pop_front().unwrap_or_else(|| {
-                            (
-                                compute_monotonic_pts_90khz(
-                                    &mut self.stream_start_ms,
-                                    &mut self.last_pts_90khz,
-                                    fallback_now_ms,
-                                ),
+                    let output_opt = self.drain_one_output();
+                    // Always pop and drop the matching metadata/GPU slot lease even if ProcessOutput returned None.
+                    let meta = self.pending_pts_queue.pop_front();
+                    if let Some(bytes) = output_opt {
+                        let (pts, started_at, capture_ms, used_zero_copy) = match meta {
+                            Some(m) => (m.pts_90khz, m.started_at, m.capture_ms, m.used_zero_copy),
+                            None => (
+                                self.next_pts_90khz_from_instant(Instant::now()),
                                 Instant::now(),
-                            )
-                        });
+                                0.0,
+                                false,
+                            ),
+                        };
                         let enc_ms = started_at.elapsed().as_secs_f32() * 1000.0;
-                        self.push_pending_output(bytes, pts, enc_ms);
+                        self.push_pending_output(PendingOutputEntry {
+                            bytes,
+                            pts_90khz: pts,
+                            encode_ms: enc_ms,
+                            capture_ms,
+                            used_zero_copy,
+                        });
                     }
                 }
             }
         }
 
-        fn finalize_access_unit(&mut self, raw: Vec<u8>, pts_90khz: u64, encode_ms: f32) -> Option<EncodedAccessUnit> {
-            update_cached_sps_pps(&mut self.cached_sps, &mut self.cached_pps, &raw);
-            if !has_slice_nal(&raw) {
+        fn finalize_access_unit(&mut self, entry: PendingOutputEntry) -> Option<EncodedAccessUnit> {
+            update_cached_sps_pps(&mut self.cached_sps, &mut self.cached_pps, &entry.bytes);
+            if !has_slice_nal(&entry.bytes) {
                 return None;
             }
-            let data = ensure_sps_pps_on_idr(raw, &self.cached_sps, &self.cached_pps);
+            let data = ensure_sps_pps_on_idr(entry.bytes, &self.cached_sps, &self.cached_pps);
             let is_keyframe = is_idr_access_unit(&data);
             Some(EncodedAccessUnit {
                 data,
                 is_keyframe,
-                pts_90khz,
-                encode_ms,
+                pts_90khz: entry.pts_90khz,
+                encode_ms: entry.encode_ms,
+                capture_ms: entry.capture_ms,
+                used_zero_copy: entry.used_zero_copy,
             })
         }
 
         pub fn drain_outputs(&mut self, now_ms: u64) -> Vec<EncodedAccessUnit> {
             self.drain_async_events(now_ms);
             let mut out = Vec::with_capacity(self.pending_outputs.len());
-            while let Some((raw, pts, enc_ms)) = self.pending_outputs.pop_front() {
-                if let Some(au) = self.finalize_access_unit(raw, pts, enc_ms) {
+            while let Some(entry) = self.pending_outputs.pop_front() {
+                if let Some(au) = self.finalize_access_unit(entry) {
                     out.push(au);
                 }
             }
@@ -1070,11 +1215,7 @@ mod win {
                 *self = rebuilt;
             }
 
-            let pts_90khz = compute_monotonic_pts_90khz(
-                &mut self.stream_start_ms,
-                &mut self.last_pts_90khz,
-                now_ms,
-            );
+            let pts_90khz = self.next_pts_90khz_from_instant(frame.captured_at);
             let pts_100ns = (pts_90khz.saturating_mul(10_000_000)) / 90_000;
             let dur_100ns = (10_000_000u64) / (self.config.fps.max(1) as u64);
 
@@ -1152,22 +1293,35 @@ mod win {
                         }
                     }
 
+                    let gpu_lease = if use_gpu_zc {
+                        frame.gpu_nv12.as_ref().map(|g| Arc::clone(&g.lease))
+                    } else {
+                        None
+                    };
+
                     if self.is_async {
                         match unsafe { self.transform.ProcessInput(0, &sample, 0) } {
                             Ok(()) => {
                                 self.pending_need_input = self.pending_need_input.saturating_sub(1);
                                 self.pending_idr = false;
-                                if self.pending_pts_queue.len() >= MAX_PENDING_ENCODER_OUTPUTS {
+                                while self.pending_pts_queue.len() >= MAX_IN_FLIGHT_INPUTS {
                                     self.pending_pts_queue.pop_front();
                                 }
-                                self.pending_pts_queue.push_back((pts_90khz, started));
+                                self.pending_pts_queue.push_back(PendingEncodeMeta {
+                                    pts_90khz,
+                                    started_at: started,
+                                    capture_ms: frame.capture_ms,
+                                    used_zero_copy: use_gpu_zc,
+                                    _gpu_lease: gpu_lease,
+                                });
                             }
                             Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {
                                 self.pending_need_input = 0;
                             }
                             Err(e) => {
                                 if use_gpu_zc || self.d3d_manager.is_some() {
-                                    if let Ok(cpu_enc) = Self::new_with_d3d(self.config.clone(), None) {
+                                    if let Ok(mut cpu_enc) = Self::new_with_d3d(self.config.clone(), None) {
+                                        cpu_enc.init_diag = format!("{} | fallback_from_async_input={e}", cpu_enc.init_diag);
                                         *self = cpu_enc;
                                         return Ok(Vec::new());
                                     }
@@ -1184,7 +1338,8 @@ mod win {
                             Err(e) if e.code().0 == MF_E_NOTACCEPTING_CODE => {}
                             Err(e) => {
                                 if use_gpu_zc || self.d3d_manager.is_some() {
-                                    if let Ok(cpu_enc) = Self::new_with_d3d(self.config.clone(), None) {
+                                    if let Ok(mut cpu_enc) = Self::new_with_d3d(self.config.clone(), None) {
+                                        cpu_enc.init_diag = format!("{} | fallback_from_sync_input={e}", cpu_enc.init_diag);
                                         *self = cpu_enc;
                                         return Ok(Vec::new());
                                     }
@@ -1195,7 +1350,13 @@ mod win {
                         for _ in 0..4 {
                             if let Some(bytes) = self.drain_one_output() {
                                 let enc_ms = started.elapsed().as_secs_f32() * 1000.0;
-                                self.push_pending_output(bytes, pts_90khz, enc_ms);
+                                self.push_pending_output(PendingOutputEntry {
+                                    bytes,
+                                    pts_90khz,
+                                    encode_ms: enc_ms,
+                                    capture_ms: frame.capture_ms,
+                                    used_zero_copy: use_gpu_zc,
+                                });
                             } else {
                                 break;
                             }
@@ -1205,8 +1366,8 @@ mod win {
             }
 
             let mut out = Vec::with_capacity(self.pending_outputs.len());
-            while let Some((raw, au_pts, enc_ms)) = self.pending_outputs.pop_front() {
-                if let Some(au) = self.finalize_access_unit(raw, au_pts, enc_ms) {
+            while let Some(entry) = self.pending_outputs.pop_front() {
+                if let Some(au) = self.finalize_access_unit(entry) {
                     out.push(au);
                 }
             }
@@ -1255,7 +1416,7 @@ mod win {
         config: EncoderConfig,
         keyframe_gate: KeyframeGate,
         force_next_idr: bool,
-        stream_start_ms: Option<u64>,
+        stream_start_instant: Option<Instant>,
         last_pts_90khz: Option<u64>,
         nv12_buf: Vec<u8>,
     }
@@ -1266,7 +1427,7 @@ mod win {
                 keyframe_gate: KeyframeGate::new(config.keyframe_cooldown_ms),
                 config,
                 force_next_idr: true,
-                stream_start_ms: None,
+                stream_start_instant: None,
                 last_pts_90khz: None,
                 nv12_buf: Vec::new(),
             })
@@ -1291,6 +1452,10 @@ mod win {
             "NonWindows-Stub"
         }
 
+        pub fn init_diag(&self) -> &str {
+            "encoder_init mode=CPU vendor=Stub"
+        }
+
         pub fn set_bitrate_kbps(&mut self, kbps: u32) {
             self.config.bitrate_kbps = kbps.clamp(400, 50_000);
         }
@@ -1312,6 +1477,10 @@ mod win {
             false
         }
 
+        pub fn can_accept_input(&mut self, _now_ms: u64) -> bool {
+            true
+        }
+
         pub fn drain_outputs(&mut self, _now_ms: u64) -> Vec<EncodedAccessUnit> {
             Vec::new()
         }
@@ -1327,7 +1496,7 @@ mod win {
         pub fn encode_bgra(
             &mut self,
             frame: &CapturedFrame,
-            now_ms: u64,
+            _now_ms: u64,
         ) -> Result<Option<EncodedAccessUnit>, String> {
             let started = Instant::now();
             bgra_to_nv12_bt709(&frame.bgra, frame.width, frame.height, frame.stride, &mut self.nv12_buf);
@@ -1335,16 +1504,18 @@ mod win {
             self.force_next_idr = false;
             let nal_type = if is_idr { 0x65 } else { 0x41 };
             let data = vec![0x00, 0x00, 0x00, 0x01, nal_type, 0x88];
-            let pts_90khz = compute_monotonic_pts_90khz(
-                &mut self.stream_start_ms,
-                &mut self.last_pts_90khz,
-                now_ms,
-            );
+            let origin = *self.stream_start_instant.get_or_insert(frame.captured_at);
+            let elapsed_us = frame.captured_at.saturating_duration_since(origin).as_micros() as u64;
+            let mut zero_start = Some(0u64);
+            let pts_90khz =
+                compute_monotonic_pts_90khz_us(&mut zero_start, &mut self.last_pts_90khz, elapsed_us);
             Ok(Some(EncodedAccessUnit {
                 data,
                 is_keyframe: is_idr,
                 pts_90khz,
                 encode_ms: started.elapsed().as_secs_f32() * 1000.0,
+                capture_ms: frame.capture_ms,
+                used_zero_copy: false,
             }))
         }
     }
@@ -1436,5 +1607,55 @@ mod tests {
         assert_eq!(classify_encoder_vendor("AMD HW H.264 Encoder"), HardwareVendor::Amf);
         assert_eq!(classify_encoder_vendor("Intel QuickSync H.264"), HardwareVendor::Qsv);
         assert_eq!(classify_encoder_vendor("Microsoft H264 Video Encoder"), HardwareVendor::SoftwareMft);
+    }
+
+    #[test]
+    fn sort_zero_copy_priority_prefers_same_luid_gpu_on_hybrid_laptop() {
+        let rtx_luid = 0x10DE_0001u64;
+        let amd_luid = 0x1002_0002u64;
+
+        // Monitor attached to RTX 3050 -> NVENC is tier 0, AMF is tier 2.
+        assert_eq!(sort_zero_copy_priority(HardwareVendor::Nvenc, Some(rtx_luid), rtx_luid), (0, 0));
+        assert_eq!(sort_zero_copy_priority(HardwareVendor::Amf, Some(amd_luid), rtx_luid), (2, 1));
+
+        // Monitor attached to AMD Radeon 760M -> AMF is tier 0 ahead of NVENC tier 2.
+        let amf_on_amd = sort_zero_copy_priority(HardwareVendor::Amf, Some(amd_luid), amd_luid);
+        let nvenc_on_amd = sort_zero_copy_priority(HardwareVendor::Nvenc, Some(rtx_luid), amd_luid);
+        assert_eq!(amf_on_amd, (0, 1));
+        assert_eq!(nvenc_on_amd, (2, 0));
+        assert!(amf_on_amd < nvenc_on_amd);
+
+        // Unknown LUID is tier 1; software MFT is always tier 3.
+        assert_eq!(sort_zero_copy_priority(HardwareVendor::Qsv, None, amd_luid), (1, 2));
+        assert_eq!(sort_zero_copy_priority(HardwareVendor::SoftwareMft, Some(amd_luid), amd_luid), (3, 3));
+    }
+
+    #[test]
+    fn compute_rate_and_gop_params_scales_cleanly() {
+        let (mean, max_br, gop) = compute_rate_and_gop_params(18_000, 60);
+        assert_eq!(mean, 18_000_000);
+        assert_eq!(max_br, 22_500_000);
+        assert_eq!(gop, 600);
+
+        let (low_mean, low_max, low_gop) = compute_rate_and_gop_params(100, 10);
+        assert_eq!(low_mean, 400_000);
+        assert_eq!(low_max, 500_000);
+        assert_eq!(low_gop, 150);
+
+        let (hi_mean, hi_max, hi_gop) = compute_rate_and_gop_params(100_000, 240);
+        assert_eq!(hi_mean, 50_000_000);
+        assert_eq!(hi_max, 62_500_000);
+        assert_eq!(hi_gop, 1200);
+    }
+
+    #[test]
+    fn monotonic_pts_90khz_us_preserves_subms_cadence() {
+        let mut start = Some(0u64);
+        let mut last = None;
+        assert_eq!(compute_monotonic_pts_90khz_us(&mut start, &mut last, 0), 0);
+        assert_eq!(compute_monotonic_pts_90khz_us(&mut start, &mut last, 16_667), 1500);
+        assert_eq!(compute_monotonic_pts_90khz_us(&mut start, &mut last, 16_667), 1590);
+        // 200 Hz (5.0 ms) = 450 ticks per frame.
+        assert_eq!(compute_monotonic_pts_90khz_us(&mut start, &mut last, 25_000), 2250);
     }
 }

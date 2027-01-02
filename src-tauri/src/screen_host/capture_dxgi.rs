@@ -8,6 +8,8 @@
 //! `DXGI_ERROR_ACCESS_LOST`.
 
 use myserver_stream_proto::signaling::MonitorInfo;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +249,8 @@ pub struct CapturedFrame {
     pub gpu_nv12: Option<GpuNv12Surface>,
     pub capture_ms: f32,
     pub captured_at_ms: u64,
+    pub captured_at: Instant,
+    pub is_mouse_only: bool,
     pub monitor_id: String,
 }
 
@@ -448,6 +452,62 @@ impl IdleKeepaliveTracker {
     }
 }
 
+/// RAII lease guarding one GPU NV12 ring slot until both `CapturedFrame` and any
+/// in-flight MFT encoder submission drop their `Arc<GpuNv12Lease>` clones.
+#[derive(Debug)]
+pub struct GpuNv12Lease {
+    in_use: Arc<AtomicBool>,
+}
+
+impl GpuNv12Lease {
+    pub fn acquire(in_use: &Arc<AtomicBool>) -> Option<Arc<Self>> {
+        if in_use
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(Arc::new(Self {
+                in_use: Arc::clone(in_use),
+            }))
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for GpuNv12Lease {
+    fn drop(&mut self) {
+        self.in_use.store(false, Ordering::Release);
+    }
+}
+
+/// Backoff before retrying D3D11 GPU Zero-Copy converter creation/blit after a transient error.
+pub fn gpu_converter_retry_backoff_ms(fail_count: u32) -> u64 {
+    if fail_count >= 5 { 15_000 } else { 2_000 }
+}
+
+/// Decides whether a DXGI mouse-only update (`LastPresentTime == 0`) should trigger a
+/// cursor re-blit. Suppressed while real video/game frames are presenting within
+/// `frame_period` so high-Hz mice never steal capture budget from active games, while
+/// still keeping idle desktop cursor movement smooth at `target_fps`.
+pub fn should_emit_mouse_only(
+    now: Instant,
+    last_real_present_at: Option<Instant>,
+    last_mouse_emit_at: Option<Instant>,
+    frame_period: Duration,
+) -> bool {
+    if let Some(real_at) = last_real_present_at {
+        if now.saturating_duration_since(real_at) < frame_period {
+            return false;
+        }
+    }
+    if let Some(mouse_at) = last_mouse_emit_at {
+        if now.saturating_duration_since(mouse_at) < frame_period {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
@@ -499,7 +559,7 @@ mod win {
     const DESKTOP_READOBJECTS_FLAG: u32 = 0x0001;
     const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
     const MAX_CAPTURABLE_WINDOWS: usize = 24;
-    const NV12_RING_SLOTS: usize = 6;
+    const NV12_RING_SLOTS: usize = 8;
 
     #[derive(Debug, Clone)]
     pub struct SharedD3D11Device {
@@ -512,6 +572,7 @@ mod win {
         pub texture: ID3D11Texture2D,
         pub width: u32,
         pub height: u32,
+        pub lease: Arc<GpuNv12Lease>,
     }
 
     #[repr(C)]
@@ -932,6 +993,12 @@ mod win {
     struct Nv12RingSlot {
         texture: ID3D11Texture2D,
         output_view: ID3D11VideoProcessorOutputView,
+        in_use: Arc<AtomicBool>,
+    }
+
+    enum BlitError {
+        SlotsBusy,
+        Fatal(String),
     }
 
     struct GpuCursorOverlay {
@@ -1181,6 +1248,7 @@ mod win {
                 nv12_ring.push(Nv12RingSlot {
                     texture,
                     output_view,
+                    in_use: Arc::new(AtomicBool::new(false)),
                 });
             }
 
@@ -1206,9 +1274,18 @@ mod win {
             context: &ID3D11DeviceContext,
             cursor: &CursorShapeState,
             cursor_shape_gen: u64,
-        ) -> Result<GpuNv12Surface, String> {
-            let slot_idx = self.next_slot;
-            self.next_slot = (self.next_slot + 1) % self.nv12_ring.len();
+        ) -> Result<GpuNv12Surface, BlitError> {
+            let ring_len = self.nv12_ring.len();
+            let mut acquired: Option<(usize, Arc<GpuNv12Lease>)> = None;
+            for offset in 0..ring_len {
+                let idx = (self.next_slot + offset) % ring_len;
+                if let Some(lease) = GpuNv12Lease::acquire(&self.nv12_ring[idx].in_use) {
+                    acquired = Some((idx, lease));
+                    break;
+                }
+            }
+            let (slot_idx, lease) = acquired.ok_or(BlitError::SlotsBusy)?;
+            self.next_slot = (slot_idx + 1) % ring_len;
 
             let mut cursor_stream_view: Option<ID3D11VideoProcessorInputView> = None;
             if let Some(overlay) = self.cursor_overlay.as_mut() {
@@ -1347,12 +1424,17 @@ mod win {
                 res
             };
 
-            blt_res.map_err(|e| format!("VideoProcessorBlt failed: {e}"))?;
+            blt_res.map_err(|e| BlitError::Fatal(format!("VideoProcessorBlt failed: {e}")))?;
+
+            // Ensure VideoProcessorBlt commands are submitted on the capture context before
+            // the NV12 surface is handed across threads to IMFDXGIDeviceManager / MFT.
+            unsafe { context.Flush() };
 
             Ok(GpuNv12Surface {
                 texture: self.nv12_ring[slot_idx].texture.clone(),
                 width: self.out_w,
                 height: self.out_h,
+                lease,
             })
         }
     }
@@ -1373,7 +1455,8 @@ mod win {
         adapter_name: String,
         adapter_luid: u64,
         gpu_converter: Option<GpuZeroCopyConverter>,
-        gpu_converter_disabled: bool,
+        gpu_converter_fail_count: u32,
+        gpu_converter_retry_after_ms: u64,
     }
 
     pub struct DesktopCapturer {
@@ -1390,6 +1473,10 @@ mod win {
         last_monitor_check_ms: u64,
         idle_tracker: IdleKeepaliveTracker,
         last_secure_active: bool,
+        last_secure_check_ms: u64,
+        last_real_present_at: Option<Instant>,
+        last_mouse_emit_at: Option<Instant>,
+        pending_diag: Option<String>,
     }
 
     impl DesktopCapturer {
@@ -1411,15 +1498,72 @@ mod win {
                 last_monitor_check_ms: 0,
                 idle_tracker,
                 last_secure_active: false,
+                last_secure_check_ms: 0,
+                last_real_present_at: None,
+                last_mouse_emit_at: None,
+                pending_diag: None,
             };
             let _ = capturer.try_init_dxgi();
             Ok(capturer)
+        }
+
+        pub fn take_diag_message(&mut self) -> Option<String> {
+            self.pending_diag.take()
+        }
+
+        pub fn reblit_clean_gpu_frame(&mut self, now_ms: u64) -> Option<CapturedFrame> {
+            let started = Instant::now();
+            let state = self.dxgi.as_mut()?;
+            if now_ms < state.gpu_converter_retry_after_ms {
+                return None;
+            }
+            let conv = state.gpu_converter.as_mut()?;
+            if !conv.has_clean_frame {
+                return None;
+            }
+            match conv.blit_clean_to_next_nv12(
+                &state.context,
+                &state.cursor,
+                state.cursor_shape_gen,
+            ) {
+                Ok(gpu_nv12) => {
+                    state.gpu_converter_fail_count = 0;
+                    state.gpu_converter_retry_after_ms = 0;
+                    self.backoff.reset();
+                    Some(CapturedFrame {
+                        width: gpu_nv12.width,
+                        height: gpu_nv12.height,
+                        stride: gpu_nv12.width * 4,
+                        bgra: Vec::new(),
+                        gpu_nv12: Some(gpu_nv12),
+                        capture_ms: started.elapsed().as_secs_f32() * 1000.0,
+                        captured_at_ms: now_ms,
+                        captured_at: started,
+                        is_mouse_only: false,
+                        monitor_id: self.active_monitor.id.clone(),
+                    })
+                }
+                Err(BlitError::SlotsBusy) => None,
+                Err(BlitError::Fatal(reason)) => {
+                    state.gpu_converter = None;
+                    state.gpu_converter_fail_count = state.gpu_converter_fail_count.saturating_add(1);
+                    let backoff_ms = gpu_converter_retry_backoff_ms(state.gpu_converter_fail_count);
+                    state.gpu_converter_retry_after_ms = now_ms.saturating_add(backoff_ms);
+                    self.pending_diag = Some(format!(
+                        "gpu_zero_copy reblit failed (attempt {}, retry in {}ms): {}",
+                        state.gpu_converter_fail_count, backoff_ms, reason
+                    ));
+                    None
+                }
+            }
         }
 
         fn clear_dxgi(&mut self) {
             if self.dxgi.take().is_some() {
                 self.d3d_generation = self.d3d_generation.saturating_add(1);
             }
+            self.last_real_present_at = None;
+            self.last_mouse_emit_at = None;
         }
 
         pub fn shared_d3d11_device(&self) -> Option<SharedD3D11Device> {
@@ -1642,7 +1786,8 @@ mod win {
                 adapter_name,
                 adapter_luid,
                 gpu_converter: None,
-                gpu_converter_disabled: false,
+                gpu_converter_fail_count: 0,
+                gpu_converter_retry_after_ms: 0,
             });
             self.d3d_generation = self.d3d_generation.saturating_add(1);
             self.backend = CaptureBackendKind::DxgiDuplication;
@@ -1656,7 +1801,7 @@ mod win {
         }
 
         fn maybe_detect_monitor_hotplug(&mut self, now_ms: u64, force: bool) -> Option<Vec<MonitorInfo>> {
-            if !force && now_ms.saturating_sub(self.last_monitor_check_ms) < 2000 {
+            if !force && now_ms.saturating_sub(self.last_monitor_check_ms) < 5000 {
                 return None;
             }
             self.last_monitor_check_ms = now_ms;
@@ -1803,6 +1948,8 @@ mod win {
                 gpu_nv12: None,
                 capture_ms: started.elapsed().as_secs_f32() * 1000.0,
                 captured_at_ms: now_ms,
+                captured_at: started,
+                is_mouse_only: false,
                 monitor_id: win_info.id,
             }))
         }
@@ -1823,26 +1970,32 @@ mod win {
             recycle_buf: Option<Vec<u8>>,
             prefer_gpu_zero_copy: bool,
         ) -> Result<CaptureEvent, CaptureError> {
-            if let Some(reason) = is_secure_desktop_active() {
-                if !self.last_secure_active {
-                    self.last_secure_active = true;
+            let need_secure_check = self.last_secure_active
+                || self.last_secure_check_ms == 0
+                || now_ms.saturating_sub(self.last_secure_check_ms) >= 500;
+            if need_secure_check {
+                self.last_secure_check_ms = now_ms;
+                if let Some(reason) = is_secure_desktop_active() {
+                    if !self.last_secure_active {
+                        self.last_secure_active = true;
+                        return Ok(CaptureEvent::SecureDesktopWarning {
+                            active: true,
+                            reason,
+                        });
+                    }
+                    if self.idle_tracker.should_emit_keepalive(now_ms) {
+                        return Ok(CaptureEvent::IdleKeepalive);
+                    }
+                    return Ok(CaptureEvent::NoChange);
+                } else if self.last_secure_active {
+                    self.last_secure_active = false;
+                    self.clear_dxgi();
+                    self.next_dxgi_retry_ms = 0;
                     return Ok(CaptureEvent::SecureDesktopWarning {
-                        active: true,
-                        reason,
+                        active: false,
+                        reason: String::new(),
                     });
                 }
-                if self.idle_tracker.should_emit_keepalive(now_ms) {
-                    return Ok(CaptureEvent::IdleKeepalive);
-                }
-                return Ok(CaptureEvent::NoChange);
-            } else if self.last_secure_active {
-                self.last_secure_active = false;
-                self.clear_dxgi();
-                self.next_dxgi_retry_ms = 0;
-                return Ok(CaptureEvent::SecureDesktopWarning {
-                    active: false,
-                    reason: String::new(),
-                });
             }
 
             if let Some(hwnd_val) = self.active_window_hwnd {
@@ -1879,6 +2032,7 @@ mod win {
                     }
                     Err((attempt, delay, reason)) => {
                         self.clear_dxgi();
+                        self.last_secure_check_ms = 0;
                         self.backend = CaptureBackendKind::WgcFallback;
                         if let Some(monitors) = self.maybe_detect_monitor_hotplug(now_ms, true) {
                             return Ok(CaptureEvent::MonitorsChanged(monitors));
@@ -1907,7 +2061,6 @@ mod win {
             recycle_buf: Option<Vec<u8>>,
             prefer_gpu_zero_copy: bool,
         ) -> Result<Option<CapturedFrame>, (u32, Duration, String)> {
-            let started = Instant::now();
             let state = match self.dxgi.as_mut() {
                 Some(s) => s,
                 None => {
@@ -1940,6 +2093,9 @@ mod win {
                 let (attempt, delay) = self.backoff.next_delay();
                 return Err((attempt, delay, format!("AcquireNextFrame failed: {err}")));
             }
+
+            let acquired_at = Instant::now();
+            let frame_period = Duration::from_micros(1_000_000 / self.config.target_fps.clamp(15, 240) as u64);
 
             let mouse_updated = frame_info.LastMouseUpdateTime != 0;
             if mouse_updated {
@@ -1977,30 +2133,60 @@ mod win {
             // Mouse-only update: re-composite cursor over clean cached frame so pointer moves smoothly.
             if frame_info.LastPresentTime == 0 {
                 let _ = unsafe { state.duplication.ReleaseFrame() };
-                if prefer_gpu_zero_copy && mouse_updated && !state.gpu_converter_disabled {
+                if !mouse_updated
+                    || !should_emit_mouse_only(
+                        acquired_at,
+                        self.last_real_present_at,
+                        self.last_mouse_emit_at,
+                        frame_period,
+                    )
+                {
+                    return Ok(None);
+                }
+                if prefer_gpu_zero_copy && now_ms >= state.gpu_converter_retry_after_ms {
                     if let Some(conv) = state.gpu_converter.as_mut() {
                         if conv.has_clean_frame {
-                            if let Ok(gpu_nv12) = conv.blit_clean_to_next_nv12(
+                            match conv.blit_clean_to_next_nv12(
                                 &state.context,
                                 &state.cursor,
                                 state.cursor_shape_gen,
                             ) {
-                                self.backoff.reset();
-                                return Ok(Some(CapturedFrame {
-                                    width: gpu_nv12.width,
-                                    height: gpu_nv12.height,
-                                    stride: gpu_nv12.width * 4,
-                                    bgra: Vec::new(),
-                                    gpu_nv12: Some(gpu_nv12),
-                                    capture_ms: started.elapsed().as_secs_f32() * 1000.0,
-                                    captured_at_ms: now_ms,
-                                    monitor_id: self.active_monitor.id.clone(),
-                                }));
+                                Ok(gpu_nv12) => {
+                                    state.gpu_converter_fail_count = 0;
+                                    state.gpu_converter_retry_after_ms = 0;
+                                    self.last_mouse_emit_at = Some(acquired_at);
+                                    self.backoff.reset();
+                                    return Ok(Some(CapturedFrame {
+                                        width: gpu_nv12.width,
+                                        height: gpu_nv12.height,
+                                        stride: gpu_nv12.width * 4,
+                                        bgra: Vec::new(),
+                                        gpu_nv12: Some(gpu_nv12),
+                                        capture_ms: acquired_at.elapsed().as_secs_f32() * 1000.0,
+                                        captured_at_ms: now_ms,
+                                        captured_at: acquired_at,
+                                        is_mouse_only: true,
+                                        monitor_id: self.active_monitor.id.clone(),
+                                    }));
+                                }
+                                Err(BlitError::SlotsBusy) => {
+                                    return Ok(None);
+                                }
+                                Err(BlitError::Fatal(reason)) => {
+                                    state.gpu_converter = None;
+                                    state.gpu_converter_fail_count = state.gpu_converter_fail_count.saturating_add(1);
+                                    let backoff_ms = gpu_converter_retry_backoff_ms(state.gpu_converter_fail_count);
+                                    state.gpu_converter_retry_after_ms = now_ms.saturating_add(backoff_ms);
+                                    self.pending_diag = Some(format!(
+                                        "gpu_zero_copy mouse blit failed (attempt {}, retry in {}ms): {}",
+                                        state.gpu_converter_fail_count, backoff_ms, reason
+                                    ));
+                                }
                             }
                         }
                     }
                 }
-                if mouse_updated && state.clean_w > 0 && state.clean_h > 0 && !state.clean_bgra.is_empty() {
+                if state.clean_w > 0 && state.clean_h > 0 && !state.clean_bgra.is_empty() {
                     let w = state.clean_w;
                     let h = state.clean_h;
                     let row_bytes = (w as usize) * 4;
@@ -2012,6 +2198,7 @@ mod win {
                         }
                         bgra.copy_from_slice(&state.clean_bgra);
                         composite_cursor_bgra(&mut bgra, w, h, row_bytes as u32, &state.cursor);
+                        self.last_mouse_emit_at = Some(acquired_at);
                         self.backoff.reset();
                         return Ok(Some(CapturedFrame {
                             width: w,
@@ -2019,8 +2206,10 @@ mod win {
                             stride: row_bytes as u32,
                             bgra,
                             gpu_nv12: None,
-                            capture_ms: started.elapsed().as_secs_f32() * 1000.0,
+                            capture_ms: acquired_at.elapsed().as_secs_f32() * 1000.0,
                             captured_at_ms: now_ms,
+                            captured_at: acquired_at,
+                            is_mouse_only: true,
                             monitor_id: self.active_monitor.id.clone(),
                         }));
                     }
@@ -2048,7 +2237,7 @@ mod win {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { texture.GetDesc(&mut desc) };
 
-            if prefer_gpu_zero_copy && !state.gpu_converter_disabled {
+            if prefer_gpu_zero_copy && now_ms >= state.gpu_converter_retry_after_ms {
                 let need_new_conv = match state.gpu_converter.as_ref() {
                     Some(c) => c.src_w != desc.Width || c.src_h != desc.Height || c.src_fmt != desc.Format,
                     None => true,
@@ -2065,9 +2254,15 @@ mod win {
                         Ok(conv) => {
                             state.gpu_converter = Some(conv);
                         }
-                        Err(_) => {
+                        Err(reason) => {
                             state.gpu_converter = None;
-                            state.gpu_converter_disabled = true;
+                            state.gpu_converter_fail_count = state.gpu_converter_fail_count.saturating_add(1);
+                            let backoff_ms = gpu_converter_retry_backoff_ms(state.gpu_converter_fail_count);
+                            state.gpu_converter_retry_after_ms = now_ms.saturating_add(backoff_ms);
+                            self.pending_diag = Some(format!(
+                                "gpu_zero_copy init failed (fmt={:?}, {}x{}, attempt {}, retry in {}ms): {}",
+                                desc.Format, desc.Width, desc.Height, state.gpu_converter_fail_count, backoff_ms, reason
+                            ));
                         }
                     }
                 }
@@ -2082,9 +2277,12 @@ mod win {
                         state.cursor_shape_gen,
                     ) {
                         Ok(gpu_nv12) => {
+                            state.gpu_converter_fail_count = 0;
+                            state.gpu_converter_retry_after_ms = 0;
                             if state.cursor.width > 0 && !state.cursor.data.is_empty() {
                                 self.last_cursor = Some(state.cursor.clone());
                             }
+                            self.last_real_present_at = Some(acquired_at);
                             self.backoff.reset();
                             return Ok(Some(CapturedFrame {
                                 width: gpu_nv12.width,
@@ -2092,14 +2290,25 @@ mod win {
                                 stride: gpu_nv12.width * 4,
                                 bgra: Vec::new(),
                                 gpu_nv12: Some(gpu_nv12),
-                                capture_ms: started.elapsed().as_secs_f32() * 1000.0,
+                                capture_ms: acquired_at.elapsed().as_secs_f32() * 1000.0,
                                 captured_at_ms: now_ms,
+                                captured_at: acquired_at,
+                                is_mouse_only: false,
                                 monitor_id: self.active_monitor.id.clone(),
                             }));
                         }
-                        Err(_) => {
+                        Err(BlitError::SlotsBusy) => {
+                            return Ok(None);
+                        }
+                        Err(BlitError::Fatal(reason)) => {
                             state.gpu_converter = None;
-                            state.gpu_converter_disabled = true;
+                            state.gpu_converter_fail_count = state.gpu_converter_fail_count.saturating_add(1);
+                            let backoff_ms = gpu_converter_retry_backoff_ms(state.gpu_converter_fail_count);
+                            state.gpu_converter_retry_after_ms = now_ms.saturating_add(backoff_ms);
+                            self.pending_diag = Some(format!(
+                                "gpu_zero_copy blit failed (fmt={:?}, {}x{}, attempt {}, retry in {}ms): {}",
+                                desc.Format, desc.Width, desc.Height, state.gpu_converter_fail_count, backoff_ms, reason
+                            ));
                             return Ok(None);
                         }
                     }
@@ -2166,6 +2375,7 @@ mod win {
                 None
             };
 
+            self.last_real_present_at = Some(acquired_at);
             self.backoff.reset();
             if cursor_snapshot.is_some() {
                 self.last_cursor = cursor_snapshot;
@@ -2176,8 +2386,10 @@ mod win {
                 stride: row_bytes as u32,
                 bgra,
                 gpu_nv12: None,
-                capture_ms: started.elapsed().as_secs_f32() * 1000.0,
+                capture_ms: acquired_at.elapsed().as_secs_f32() * 1000.0,
                 captured_at_ms: now_ms,
+                captured_at: acquired_at,
+                is_mouse_only: false,
                 monitor_id: self.active_monitor.id.clone(),
             }))
         }
@@ -2271,6 +2483,8 @@ mod win {
                 gpu_nv12: None,
                 capture_ms: started.elapsed().as_secs_f32() * 1000.0,
                 captured_at_ms: now_ms,
+                captured_at: started,
+                is_mouse_only: false,
                 monitor_id: mon.id.clone(),
             })
         }
@@ -2375,6 +2589,14 @@ mod win {
             0
         }
 
+        pub fn take_diag_message(&mut self) -> Option<String> {
+            None
+        }
+
+        pub fn reblit_clean_gpu_frame(&mut self, _now_ms: u64) -> Option<CapturedFrame> {
+            None
+        }
+
         pub fn capture_one_gdi_fallback(&self, now_ms: u64) -> Result<CapturedFrame, CaptureError> {
             let w = self.active_monitor.width.min(64).max(2) & !1;
             let h = self.active_monitor.height.min(64).max(2) & !1;
@@ -2386,6 +2608,8 @@ mod win {
                 gpu_nv12: None,
                 capture_ms: 0.1,
                 captured_at_ms: now_ms,
+                captured_at: Instant::now(),
+                is_mouse_only: false,
                 monitor_id: self.active_monitor.id.clone(),
             })
         }
@@ -2427,6 +2651,8 @@ mod win {
                 gpu_nv12: None,
                 capture_ms: 0.1,
                 captured_at_ms: now_ms,
+                captured_at: Instant::now(),
+                is_mouse_only: false,
                 monitor_id: self.active_monitor.id.clone(),
             }))
         }
@@ -2684,5 +2910,62 @@ mod tests {
         assert_eq!(map_screen_px_to_synthetic_virtual_px(960, 540, -1920, 0), (2880, 540));
         assert_eq!(map_screen_px_to_synthetic_virtual_px(-960, 540, -1920, 0), (960, 540));
         assert_eq!(map_screen_px_to_synthetic_virtual_px(960, 540, 0, 0), (960, 540));
+    }
+
+    #[test]
+    fn gpu_nv12_lease_acquires_releases_and_prevents_double_claim() {
+        let in_use = Arc::new(AtomicBool::new(false));
+        let lease = GpuNv12Lease::acquire(&in_use).expect("first acquire succeeds");
+        assert!(GpuNv12Lease::acquire(&in_use).is_none(), "second acquire must fail while held");
+        let clone = Arc::clone(&lease);
+        drop(lease);
+        assert!(GpuNv12Lease::acquire(&in_use).is_none(), "slot must stay locked while clone lives");
+        drop(clone);
+        let reacquired = GpuNv12Lease::acquire(&in_use);
+        assert!(reacquired.is_some(), "slot must release once all Arc clones drop");
+    }
+
+    #[test]
+    fn gpu_converter_retry_backoff_scales_without_permanent_disable() {
+        assert_eq!(gpu_converter_retry_backoff_ms(0), 2_000);
+        assert_eq!(gpu_converter_retry_backoff_ms(1), 2_000);
+        assert_eq!(gpu_converter_retry_backoff_ms(4), 2_000);
+        assert_eq!(gpu_converter_retry_backoff_ms(5), 15_000);
+        assert_eq!(gpu_converter_retry_backoff_ms(20), 15_000);
+    }
+
+    #[test]
+    fn mouse_only_gate_suppresses_during_active_video_and_allows_on_idle() {
+        let t0 = Instant::now();
+        let period = Duration::from_micros(16_666);
+
+        // No prior frames -> allow cursor update.
+        assert!(should_emit_mouse_only(t0, None, None, period));
+
+        // Active video presented 2 ms ago -> suppress mouse-only blit.
+        assert!(!should_emit_mouse_only(
+            t0 + Duration::from_millis(2),
+            Some(t0),
+            None,
+            period
+        ));
+
+        // Idle for full frame period -> allow mouse-only blit.
+        let t_idle = t0 + period;
+        assert!(should_emit_mouse_only(t_idle, Some(t0), None, period));
+
+        // Rate-limit repeated mouse-only updates within frame_period.
+        assert!(!should_emit_mouse_only(
+            t_idle + Duration::from_millis(4),
+            Some(t0),
+            Some(t_idle),
+            period
+        ));
+        assert!(should_emit_mouse_only(
+            t_idle + period,
+            Some(t0),
+            Some(t_idle),
+            period
+        ));
     }
 }

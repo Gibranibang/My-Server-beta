@@ -20,17 +20,22 @@ pub enum ViewerHookAction {
     ShortcutToggleLock,
     ShortcutToggleFullscreen,
     ShortcutToggleHud,
+    ReleaseAll,
     KeyScancode {
         scancode: u16,
         pressed: bool,
         extended: bool,
     },
     Diag {
+        kind: u8,
+        n_code: i32,
         vk_code: u32,
+        scan_code: u32,
         w_param: usize,
         flags: u32,
         fg_hwnd: isize,
         target_hwnd: isize,
+        cursor_hwnd: isize,
         matched_fg: bool,
         blocked: bool,
     },
@@ -59,7 +64,7 @@ mod imp {
         ExplorerHotkeyAction, ExplorerHotkeyEvent, ViewerHookAction, ViewerHookEvent, HOOK_ENABLED,
     };
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU8, Ordering};
     use std::sync::{mpsc, Mutex};
 
     const WH_KEYBOARD_LL: i32 = 13;
@@ -97,15 +102,20 @@ mod imp {
     const GW_OWNER: u32 = 4;
     const PM_NOREMOVE: u32 = 0;
     const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-    const VIEWER_DIAG_MAX_EVENTS: u32 = 30;
+    const VIEWER_DIAG_MAX_EVENTS: u32 = 40;
+    const VIEWER_RAW_DIAG_MAX_EVENTS: u32 = 40;
+    const DWMWA_CLOAKED: u32 = 14;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-    const BIT_LWIN: u8 = 1u8 << 0;
-    const BIT_RWIN: u8 = 1u8 << 1;
-    const BIT_TAB: u8 = 1u8 << 2;
-    const BIT_F4: u8 = 1u8 << 3;
-    const BIT_ESC: u8 = 1u8 << 4;
-    const BIT_SPACE: u8 = 1u8 << 5;
-    const BIT_PRINTSCREEN: u8 = 1u8 << 6;
+    const BIT_LWIN: u16 = 1u16 << 0;
+    const BIT_RWIN: u16 = 1u16 << 1;
+    const BIT_TAB: u16 = 1u16 << 2;
+    const BIT_F4: u16 = 1u16 << 3;
+    const BIT_ESC: u16 = 1u16 << 4;
+    const BIT_SPACE: u16 = 1u16 << 5;
+    const BIT_PRINTSCREEN: u16 = 1u16 << 6;
+    const BIT_LALT: u16 = 1u16 << 7;
+    const BIT_RALT: u16 = 1u16 << 8;
 
     const MOD_LCTRL: u8 = 1u8 << 0;
     const MOD_RCTRL: u8 = 1u8 << 1;
@@ -135,9 +145,18 @@ mod imp {
     ];
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Point {
         x: i32,
         y: i32,
+    }
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
     }
 
     #[repr(C)]
@@ -207,6 +226,21 @@ mod imp {
             lpszClass: *const u16,
             lpszWindow: *const u16,
         ) -> *mut c_void;
+        fn IsWindowVisible(hWnd: *mut c_void) -> i32;
+        fn GetWindowRect(hWnd: *mut c_void, lpRect: *mut Rect) -> i32;
+        fn GetCursorPos(lpPoint: *mut Point) -> i32;
+        fn WindowFromPoint(point: Point) -> *mut c_void;
+    }
+
+    #[allow(non_snake_case)]
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: *mut c_void,
+            dwAttribute: u32,
+            pvAttribute: *mut c_void,
+            cbAttribute: u32,
+        ) -> i32;
     }
 
     #[allow(non_snake_case)]
@@ -217,16 +251,42 @@ mod imp {
         fn GetCurrentThread() -> *mut c_void;
         fn SetThreadPriority(hThread: *mut c_void, nPriority: i32) -> i32;
         fn GetLastError() -> u32;
+        fn OpenProcess(
+            dwDesiredAccess: u32,
+            bInheritHandle: i32,
+            dwProcessId: u32,
+        ) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            hProcess: *mut c_void,
+            dwFlags: u32,
+            lpExeName: *mut u16,
+            lpdwSize: *mut u32,
+        ) -> i32;
+        fn CloseHandle(hObject: *mut c_void) -> i32;
+    }
+
+    struct ViewerThreadState {
+        generation: u64,
+        tid: u32,
+        active: bool,
+        spawning: bool,
     }
 
     static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
     static HOOK_SENDER: Mutex<Option<mpsc::SyncSender<ExplorerHotkeyEvent>>> = Mutex::new(None);
-    static VIEWER_HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static VIEWER_THREAD_STATE: Mutex<ViewerThreadState> = Mutex::new(ViewerThreadState {
+        generation: 0,
+        tid: 0,
+        active: false,
+        spawning: false,
+    });
+    static VIEWER_HOOK_ALIVE: AtomicBool = AtomicBool::new(false);
     static VIEWER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static VIEWER_CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
-    static VIEWER_HELD_MASK: AtomicU8 = AtomicU8::new(0);
+    static VIEWER_HELD_MASK: AtomicU16 = AtomicU16::new(0);
     static VIEWER_MOD_MASK: AtomicU8 = AtomicU8::new(0);
-    static VIEWER_FIRST_KEY_LOGGED: AtomicBool = AtomicBool::new(false);
+    static VIEWER_LAST_SHORTCUT_VK: AtomicU32 = AtomicU32::new(0);
+    static VIEWER_RAW_DIAG_BUDGET: AtomicU32 = AtomicU32::new(0);
     static VIEWER_DIAG_BUDGET: AtomicU32 = AtomicU32::new(0);
     static VIEWER_CAPTURE_LABEL: Mutex<String> = Mutex::new(String::new());
     static VIEWER_HOOK_SENDER: Mutex<Option<mpsc::SyncSender<ViewerHookAction>>> = Mutex::new(None);
@@ -239,29 +299,72 @@ mod imp {
         }
     }
 
-    fn maybe_emit_viewer_diag(
+    fn consume_budget(counter: &AtomicU32) -> bool {
+        counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
+            .is_ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_viewer_diag(
+        kind: u8,
+        n_code: i32,
         vk_code: u32,
+        scan_code: u32,
         w_param: usize,
         flags: u32,
         fg_hwnd: isize,
         target_hwnd: isize,
+        cursor_hwnd: isize,
         matched_fg: bool,
         blocked: bool,
     ) {
-        let had_budget = VIEWER_DIAG_BUDGET
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_sub(1))
-            .is_ok();
-        if had_budget {
-            emit_viewer_action(ViewerHookAction::Diag {
-                vk_code,
-                w_param,
-                flags,
-                fg_hwnd,
-                target_hwnd,
-                matched_fg,
-                blocked,
-            });
+        emit_viewer_action(ViewerHookAction::Diag {
+            kind,
+            n_code,
+            vk_code,
+            scan_code,
+            w_param,
+            flags,
+            fg_hwnd,
+            target_hwnd,
+            cursor_hwnd,
+            matched_fg,
+            blocked,
+        });
+    }
+
+    fn cursor_window_hwnd() -> isize {
+        let mut pt = Point { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return 0;
         }
+        unsafe { WindowFromPoint(pt) as isize }
+    }
+
+    fn query_process_exe_name(pid: u32) -> String {
+        if pid == 0 {
+            return "?".to_string();
+        }
+        let proc_handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if proc_handle.is_null() {
+            return "denied".to_string();
+        }
+        let mut buf = [0u16; 260];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(proc_handle, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(proc_handle);
+        }
+        if ok == 0 || len == 0 {
+            return "?".to_string();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string()
+    }
+
+    pub fn foreground_window_hwnd() -> isize {
+        unsafe { GetForegroundWindow() as isize }
     }
 
     pub fn describe_hwnd(hwnd_val: isize) -> String {
@@ -280,7 +383,49 @@ mod imp {
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
         }
-        format!("0x{:x}(class={},pid={})", hwnd_val as usize, class_name, pid)
+        let exe = query_process_exe_name(pid);
+        let vis = unsafe { IsWindowVisible(hwnd) } != 0;
+        let mut cloaked: u32 = 0;
+        let dwm_hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32) as *mut c_void,
+                core::mem::size_of::<u32>() as u32,
+            )
+        };
+        let cloak_str = if dwm_hr == 0 {
+            format!("{}", cloaked)
+        } else {
+            "?".to_string()
+        };
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let has_rect = unsafe { GetWindowRect(hwnd, &mut rect) } != 0;
+        if has_rect {
+            format!(
+                "0x{:x}(class={},pid={},exe={},vis={},cloak={},rect={},{},{},{})",
+                hwnd_val as usize,
+                class_name,
+                pid,
+                exe,
+                vis,
+                cloak_str,
+                rect.left,
+                rect.top,
+                rect.right,
+                rect.bottom
+            )
+        } else {
+            format!(
+                "0x{:x}(class={},pid={},exe={},vis={},cloak={})",
+                hwnd_val as usize, class_name, pid, exe, vis, cloak_str
+            )
+        }
     }
 
     fn is_target_foreground(fg: *mut c_void, target_hwnd: isize) -> bool {
@@ -320,11 +465,15 @@ mod imp {
         false
     }
 
-    fn map_viewer_system_key(vk_code: u32) -> Option<(u8, u16, bool, bool)> {
+    fn map_viewer_system_key(vk_code: u32) -> Option<(u16, u16, bool, bool)> {
         if vk_code == VK_LWIN as u32 {
             Some((BIT_LWIN, 0x5B, true, false))
         } else if vk_code == VK_RWIN as u32 {
             Some((BIT_RWIN, 0x5C, true, false))
+        } else if vk_code == VK_LMENU as u32 {
+            Some((BIT_LALT, 0x38, false, false))
+        } else if vk_code == VK_RMENU as u32 {
+            Some((BIT_RALT, 0x38, true, false))
         } else if vk_code == VK_ESCAPE {
             Some((BIT_ESC, 0x01, false, false))
         } else if vk_code == VK_TAB {
@@ -340,11 +489,27 @@ mod imp {
         }
     }
 
+    fn clear_viewer_input_state(emit_release_all: bool) {
+        let prev_held = VIEWER_HELD_MASK.swap(0, Ordering::SeqCst);
+        VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+        VIEWER_LAST_SHORTCUT_VK.store(0, Ordering::Relaxed);
+        if emit_release_all && prev_held != 0 {
+            emit_viewer_action(ViewerHookAction::ReleaseAll);
+        }
+    }
+
     fn stop_viewer_hook_thread() {
-        let tid = VIEWER_HOOK_THREAD_ID.swap(0, Ordering::SeqCst);
-        if tid != 0 {
+        let old_tid = {
+            let mut st = VIEWER_THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            st.generation = st.generation.wrapping_add(1);
+            st.active = false;
+            st.spawning = false;
+            std::mem::replace(&mut st.tid, 0)
+        };
+        VIEWER_HOOK_ALIVE.store(false, Ordering::SeqCst);
+        if old_tid != 0 {
             unsafe {
-                PostThreadMessageW(tid, WM_QUIT, 0, 0);
+                PostThreadMessageW(old_tid, WM_QUIT, 0, 0);
             }
         }
     }
@@ -399,17 +564,19 @@ mod imp {
 
         let mod_mask = update_viewer_mod_mask(kbd.vk_code, is_down, is_up);
 
-        if is_down && !VIEWER_FIRST_KEY_LOGGED.swap(true, Ordering::Relaxed) {
-            emit_viewer_action(ViewerHookAction::Diag {
-                vk_code: kbd.vk_code,
-                w_param,
-                flags: kbd.flags,
-                fg_hwnd: fg_val,
-                target_hwnd,
-                matched_fg,
-                blocked: false,
-            });
+        if is_up && VIEWER_LAST_SHORTCUT_VK.load(Ordering::Relaxed) == kbd.vk_code {
+            VIEWER_LAST_SHORTCUT_VK.store(0, Ordering::Relaxed);
         }
+
+        let raw_logged = consume_budget(&VIEWER_RAW_DIAG_BUDGET);
+        let mut cursor_hwnd = if raw_logged {
+            cursor_window_hwnd()
+        } else {
+            0
+        };
+
+        let mut blocked = false;
+        let mut emit_decision_diag = false;
 
         if matched_fg {
             let ctrl_down = (mod_mask & MOD_CTRL_ANY) != 0
@@ -426,83 +593,107 @@ mod imp {
                 || unsafe { GetAsyncKeyState(VK_LSHIFT) } < 0
                 || unsafe { GetAsyncKeyState(VK_RSHIFT) } < 0;
 
-            if is_down && ctrl_down && alt_down && shift_down && kbd.vk_code == VK_Q {
-                VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
-                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
-                VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
-                maybe_emit_viewer_diag(
-                    kbd.vk_code,
-                    w_param,
-                    kbd.flags,
-                    fg_val,
-                    target_hwnd,
-                    true,
-                    true,
-                );
-                emit_viewer_action(ViewerHookAction::ShortcutQuit);
-                return 1;
+            if is_down && ctrl_down && alt_down && shift_down {
+                let shortcut_action = match kbd.vk_code {
+                    VK_Q => Some(ViewerHookAction::ShortcutQuit),
+                    VK_Z => Some(ViewerHookAction::ShortcutToggleLock),
+                    VK_F => Some(ViewerHookAction::ShortcutToggleFullscreen),
+                    VK_H => Some(ViewerHookAction::ShortcutToggleHud),
+                    _ => None,
+                };
+                if let Some(action) = shortcut_action {
+                    blocked = true;
+                    emit_decision_diag = true;
+                    if VIEWER_LAST_SHORTCUT_VK.swap(kbd.vk_code, Ordering::Relaxed) != kbd.vk_code
+                    {
+                        if kbd.vk_code == VK_Q {
+                            VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+                            clear_viewer_input_state(false);
+                        }
+                        emit_viewer_action(action);
+                    }
+                }
             }
 
-            if let Some((bit, scancode, extended, requires_alt)) =
-                map_viewer_system_key(kbd.vk_code)
-            {
-                if is_down {
-                    if !requires_alt || alt_down {
-                        VIEWER_HELD_MASK.fetch_or(bit, Ordering::SeqCst);
-                        maybe_emit_viewer_diag(
-                            kbd.vk_code,
-                            w_param,
-                            kbd.flags,
-                            fg_val,
-                            target_hwnd,
-                            true,
-                            true,
-                        );
-                        emit_viewer_action(ViewerHookAction::KeyScancode {
-                            scancode,
-                            pressed: true,
-                            extended,
-                        });
-                        return 1;
-                    }
-                } else if is_up {
-                    if (VIEWER_HELD_MASK.fetch_and(!bit, Ordering::SeqCst) & bit) != 0 {
-                        emit_viewer_action(ViewerHookAction::KeyScancode {
-                            scancode,
-                            pressed: false,
-                            extended,
-                        });
-                        return 1;
+            if !blocked {
+                if let Some((bit, scancode, extended, requires_alt)) =
+                    map_viewer_system_key(kbd.vk_code)
+                {
+                    if is_down {
+                        if !requires_alt || alt_down {
+                            let prev = VIEWER_HELD_MASK.fetch_or(bit, Ordering::SeqCst);
+                            let is_alt_bit = bit == BIT_LALT || bit == BIT_RALT;
+                            if !(is_alt_bit && (prev & bit) != 0) {
+                                emit_decision_diag = true;
+                                emit_viewer_action(ViewerHookAction::KeyScancode {
+                                    scancode,
+                                    pressed: true,
+                                    extended,
+                                });
+                            }
+                            blocked = true;
+                        } else if kbd.vk_code == VK_TAB {
+                            emit_decision_diag = true;
+                        }
+                    } else if is_up {
+                        if (VIEWER_HELD_MASK.fetch_and(!bit, Ordering::SeqCst) & bit) != 0 {
+                            emit_viewer_action(ViewerHookAction::KeyScancode {
+                                scancode,
+                                pressed: false,
+                                extended,
+                            });
+                            blocked = true;
+                        }
                     }
                 }
             }
         } else {
-            VIEWER_HELD_MASK.store(0, Ordering::Relaxed);
-            VIEWER_MOD_MASK.store(0, Ordering::Relaxed);
+            clear_viewer_input_state(true);
             if is_down && target_hwnd != 0 && map_viewer_system_key(kbd.vk_code).is_some() {
-                maybe_emit_viewer_diag(
-                    kbd.vk_code,
-                    w_param,
-                    kbd.flags,
-                    fg_val,
-                    target_hwnd,
-                    false,
-                    false,
-                );
+                emit_decision_diag = true;
             }
         }
 
+        if raw_logged || (emit_decision_diag && consume_budget(&VIEWER_DIAG_BUDGET)) {
+            if cursor_hwnd == 0 {
+                cursor_hwnd = cursor_window_hwnd();
+            }
+            emit_viewer_diag(
+                if raw_logged { 0 } else { 1 },
+                n_code,
+                kbd.vk_code,
+                kbd.scan_code,
+                w_param,
+                kbd.flags,
+                fg_val,
+                target_hwnd,
+                cursor_hwnd,
+                matched_fg,
+                blocked,
+            );
+        }
+
+        if blocked {
+            return 1;
+        }
         unsafe { CallNextHookEx(core::ptr::null_mut(), n_code, w_param, l_param) }
     }
 
-    fn start_viewer_hook_thread() {
-        stop_viewer_hook_thread();
-        std::thread::Builder::new()
+    fn start_viewer_hook_thread(my_gen: u64) {
+        let spawned = std::thread::Builder::new()
             .name("myserver-viewer-ll-hook".to_string())
             .spawn(move || {
                 let tid = unsafe { GetCurrentThreadId() };
-                VIEWER_HOOK_THREAD_ID.store(tid, Ordering::SeqCst);
-                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+                {
+                    let mut st = VIEWER_THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.generation != my_gen || !st.active {
+                        return;
+                    }
+                    st.spawning = false;
+                    st.tid = tid;
+                }
+                let _ =
+                    unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
 
                 // Force creation of the thread message queue before installing WH_KEYBOARD_LL.
                 let mut init_msg = Msg {
@@ -538,14 +729,38 @@ mod imp {
                         "viewer_hook: SetWindowsHookExW FAILED err={} tid={}",
                         err, tid
                     )));
-                    let _ = VIEWER_HOOK_THREAD_ID.compare_exchange(
-                        tid,
-                        0,
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    );
+                    let mut st = VIEWER_THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.generation == my_gen && st.tid == tid {
+                        st.tid = 0;
+                        st.spawning = false;
+                        VIEWER_HOOK_ALIVE.store(false, Ordering::SeqCst);
+                    }
                     return;
                 }
+
+                let still_current = {
+                    let mut st = VIEWER_THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.generation != my_gen || !st.active {
+                        if st.tid == tid {
+                            st.tid = 0;
+                        }
+                        false
+                    } else {
+                        VIEWER_HOOK_ALIVE.store(true, Ordering::SeqCst);
+                        true
+                    }
+                };
+                if !still_current {
+                    unsafe {
+                        UnhookWindowsHookEx(hook);
+                    }
+                    emit_viewer_action(ViewerHookAction::Status(format!(
+                        "viewer_hook: stale thread aborted before loop tid={}",
+                        tid
+                    )));
+                    return;
+                }
+
                 emit_viewer_action(ViewerHookAction::Status(format!(
                     "viewer_hook: SetWindowsHookExW installed ok hook={:?} tid={}",
                     hook, tid
@@ -574,18 +789,24 @@ mod imp {
                 unsafe {
                     UnhookWindowsHookEx(hook);
                 }
-                let _ = VIEWER_HOOK_THREAD_ID.compare_exchange(
-                    tid,
-                    0,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                );
+                {
+                    let mut st = VIEWER_THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.generation == my_gen && st.tid == tid {
+                        st.tid = 0;
+                        VIEWER_HOOK_ALIVE.store(false, Ordering::SeqCst);
+                    }
+                }
                 emit_viewer_action(ViewerHookAction::Status(format!(
                     "viewer_hook: unhooked ret={} tid={}",
                     loop_ret, tid
                 )));
-            })
-            .ok();
+            });
+        if spawned.is_err() {
+            let mut st = VIEWER_THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            if st.generation == my_gen {
+                st.spawning = false;
+            }
+        }
     }
 
     pub fn set_viewer_capture_target(hwnd: isize, window_label: String, enabled: bool) {
@@ -593,35 +814,54 @@ mod imp {
             *guard = window_label;
         }
         let active = enabled && hwnd != 0;
-        let was_active = VIEWER_CAPTURE_ACTIVE.load(Ordering::SeqCst);
         VIEWER_CAPTURE_HWND.store(hwnd, Ordering::SeqCst);
         VIEWER_CAPTURE_ACTIVE.store(active, Ordering::SeqCst);
         if active {
-            if !was_active || VIEWER_HOOK_THREAD_ID.load(Ordering::SeqCst) == 0 {
+            let spawn_gen = {
+                let mut st = VIEWER_THREAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let need_start = !st.active || (st.tid == 0 && !st.spawning);
+                if need_start {
+                    let old_tid = std::mem::replace(&mut st.tid, 0);
+                    st.generation = st.generation.wrapping_add(1);
+                    st.active = true;
+                    st.spawning = true;
+                    VIEWER_HOOK_ALIVE.store(false, Ordering::SeqCst);
+                    Some((st.generation, old_tid))
+                } else {
+                    None
+                }
+            };
+            if let Some((my_gen, old_tid)) = spawn_gen {
+                if old_tid != 0 {
+                    unsafe {
+                        PostThreadMessageW(old_tid, WM_QUIT, 0, 0);
+                    }
+                }
+                VIEWER_RAW_DIAG_BUDGET.store(VIEWER_RAW_DIAG_MAX_EVENTS, Ordering::Relaxed);
                 VIEWER_DIAG_BUDGET.store(VIEWER_DIAG_MAX_EVENTS, Ordering::Relaxed);
-                VIEWER_FIRST_KEY_LOGGED.store(false, Ordering::Relaxed);
-                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
-                VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
-                start_viewer_hook_thread();
+                clear_viewer_input_state(false);
+                start_viewer_hook_thread(my_gen);
             }
         } else {
+            VIEWER_RAW_DIAG_BUDGET.store(0, Ordering::Relaxed);
             VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
-            VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
-            VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+            clear_viewer_input_state(false);
             stop_viewer_hook_thread();
         }
     }
 
     pub fn clear_viewer_capture_for_label(window_label: &str) {
-        if let Ok(guard) = VIEWER_CAPTURE_LABEL.lock() {
-            if *guard == window_label {
-                VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
-                VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
-                VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
-                VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
-                VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
-                stop_viewer_hook_thread();
-            }
+        let should_clear = VIEWER_CAPTURE_LABEL
+            .lock()
+            .map(|g| *g == window_label)
+            .unwrap_or(false);
+        if should_clear {
+            VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
+            VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
+            VIEWER_RAW_DIAG_BUDGET.store(0, Ordering::Relaxed);
+            VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
+            clear_viewer_input_state(false);
+            stop_viewer_hook_thread();
         }
     }
 
@@ -821,9 +1061,9 @@ mod imp {
     pub fn stop_explorer_hook() {
         VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
         VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
+        VIEWER_RAW_DIAG_BUDGET.store(0, Ordering::Relaxed);
         VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
-        VIEWER_HELD_MASK.store(0, Ordering::SeqCst);
-        VIEWER_MOD_MASK.store(0, Ordering::SeqCst);
+        clear_viewer_input_state(false);
         stop_viewer_hook_thread();
         if let Ok(mut guard) = VIEWER_HOOK_SENDER.lock() {
             *guard = None;
@@ -860,6 +1100,10 @@ mod imp {
 
     pub fn clear_viewer_capture_for_label(_window_label: &str) {}
 
+    pub fn foreground_window_hwnd() -> isize {
+        0
+    }
+
     pub fn describe_hwnd(hwnd_val: isize) -> String {
         format!("0x{:x}", hwnd_val as usize)
     }
@@ -872,7 +1116,7 @@ mod imp {
 }
 
 pub use imp::{
-    clear_viewer_capture_for_label, describe_hwnd, set_viewer_capture_target,
-    set_viewer_hook_handler, start_explorer_hook, start_explorer_hook_with_logger,
-    stop_explorer_hook,
+    clear_viewer_capture_for_label, describe_hwnd, foreground_window_hwnd,
+    set_viewer_capture_target, set_viewer_hook_handler, start_explorer_hook,
+    start_explorer_hook_with_logger, stop_explorer_hook,
 };

@@ -102,6 +102,7 @@
   var JS_LOG_STORAGE_KEY = 'myserver_screen_stream_logs_v1';
   var _desktopClearedLogsSnapshot = [];
   var _viewerLastCaptureLogged = null;
+  var _viewerLastCaptureSent = null;
 
   function loadPersistedClientLogs() {
     try {
@@ -825,14 +826,17 @@
     );
   }
 
-  function syncDesktopInputCapture(enabled) {
+  function syncDesktopInputCapture(enabled, force) {
     if (!isDedicatedViewerWindow() || !isDesktopTauri()) return;
     var flag = Boolean(enabled);
+    if (!force && flag === _viewerLastCaptureSent) return;
+    _viewerLastCaptureSent = flag;
     if (flag !== _viewerLastCaptureLogged) {
       _viewerLastCaptureLogged = flag;
       pushClientLog('viewer', 'input capture -> ' + flag);
     }
     tauriInvoke('screen_viewer_set_input_capture', { enabled: flag }).catch(function (err) {
+      _viewerLastCaptureSent = null;
       pushClientLog('viewer', 'input capture(' + flag + ') failed: ' + (err && err.message ? err.message : String(err || 'unknown')));
     });
   }
@@ -992,8 +996,6 @@
     sendReleaseAll();
     if (action === 'quit') {
       _viewerManualUnlock = false;
-      exitPointerLock(true);
-      setViewerFullscreen(false);
       closeViewer();
       return;
     }
@@ -3529,7 +3531,7 @@
           }
         }
       }
-      if (!_viewerInputDc || _viewerInputDc.readyState !== 'open') return;
+      if (!hasOpenInputChannel()) return;
       var mapped = mapKeyboardCodeToScancode(ev.code);
       if (mapped) {
         ev.preventDefault();
@@ -3541,7 +3543,7 @@
       }
     });
     window.addEventListener('keyup', function (ev) {
-      if (!isViewerOpen() || !_viewerInputDc || _viewerInputDc.readyState !== 'open') return;
+      if (!isViewerOpen() || !hasOpenInputChannel()) return;
       if (isTypingTarget(document.activeElement)) return;
       var mapped = mapKeyboardCodeToScancode(ev.code);
       if (mapped) {
@@ -3555,6 +3557,8 @@
       if (!detail) return;
       if (detail.kind === 'shortcut' && detail.action) {
         handleViewerShortcutAction(String(detail.action));
+      } else if (detail.kind === 'release_all') {
+        sendReleaseAll();
       } else if (detail.kind === 'key' && typeof detail.scancode === 'number') {
         if (detail.scancode === 1 && detail.pressed) {
           var scModal = document.getElementById('ssShortcutsModal');
@@ -4480,7 +4484,8 @@
     if (bootEl && bootEl.parentNode) bootEl.parentNode.removeChild(bootEl);
     safeScrollLock();
     startViewerWebRtc(_viewerTarget);
-    if (shouldCaptureDesktopInput()) syncDesktopInputCapture(true);
+    _viewerLastCaptureSent = null;
+    if (shouldCaptureDesktopInput()) syncDesktopInputCapture(true, true);
     attachVirtualResizeObserver();
   }
 
@@ -4559,8 +4564,12 @@
   function closeViewer() {
     pushClientLog('viewer', 'close');
     hideViewerLockHint();
+    var viewer = document.getElementById(VIEWER_ID);
+    if (viewer) viewer.classList.remove('active');
     exitPointerLock(false);
     setViewerFullscreen(false);
+    _viewerLastCaptureSent = null;
+    _viewerLastCaptureLogged = null;
     sendAudioFocus(false, true);
     restorePhoneScreenIfOff();
     if (_viewerTarget && _viewerTarget.display_mode === 'virtual' && _viewerWs && _viewerWs.readyState === 1) {
@@ -4579,8 +4588,6 @@
       }
     }
     teardownViewerWebRtc();
-    var viewer = document.getElementById(VIEWER_ID);
-    if (viewer) viewer.classList.remove('active');
     _viewerTarget = null;
     safeScrollLock();
     if (isDedicatedViewerWindow() && isDesktopTauri()) {

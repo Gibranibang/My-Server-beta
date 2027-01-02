@@ -1319,21 +1319,29 @@ fn start_explorer_hook_worker(app: AppHandle) {
             return;
         }
         if let explorer_hook::ViewerHookAction::Diag {
+            kind,
+            n_code,
             vk_code,
+            scan_code,
             w_param,
             flags,
             fg_hwnd,
             target_hwnd,
+            cursor_hwnd,
             matched_fg,
             blocked,
         } = ev.action
         {
             let diag_msg = format!(
-                "viewer_hook_diag: vk=0x{:x} wp=0x{:x} flags=0x{:x} fg={} target={} match={} blocked={}",
+                "viewer_hook_diag: k={} nc={} vk=0x{:x} sc=0x{:x} wp=0x{:x} flags=0x{:x} fg={} cursor={} target={} match={} blocked={}",
+                kind,
+                n_code,
                 vk_code,
+                scan_code,
                 w_param,
                 flags,
                 explorer_hook::describe_hwnd(fg_hwnd),
+                explorer_hook::describe_hwnd(cursor_hwnd),
                 explorer_hook::describe_hwnd(target_hwnd),
                 matched_fg,
                 blocked,
@@ -1358,6 +1366,9 @@ fn start_explorer_hook_worker(app: AppHandle) {
             explorer_hook::ViewerHookAction::ShortcutToggleHud => serde_json::json!({
                 "kind": "shortcut",
                 "action": "toggle_hud",
+            }),
+            explorer_hook::ViewerHookAction::ReleaseAll => serde_json::json!({
+                "kind": "release_all",
             }),
             explorer_hook::ViewerHookAction::KeyScancode {
                 scancode,
@@ -2294,9 +2305,15 @@ fn screen_viewer_set_input_capture(
             .hwnd()
             .map(|h| h.0 as isize)
             .map_err(|e| format!("Gagal membaca HWND screen-viewer: {e}"))?;
+        let focused = window.is_focused().unwrap_or(false);
+        let fg_val = explorer_hook::foreground_window_hwnd();
         let cap_msg = format!(
-            "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={}",
-            label, hwnd_val, enabled
+            "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={} focused={} fg={}",
+            label,
+            hwnd_val,
+            enabled,
+            focused,
+            explorer_hook::describe_hwnd(fg_val)
         );
         trace_log(&cap_msg);
         screen_supervisor::push_external_log(window.app_handle(), "viewer", &cap_msg);
@@ -2611,6 +2628,25 @@ pub fn run() {
                     }
                 }
                 let _ = window.hide();
+            }
+            tauri::WindowEvent::Destroyed => {
+                if window.label() == "screen-viewer" || window.label().starts_with("screen-viewer-") {
+                    trace_log(&format!("screen-viewer Destroyed -> clearing hook label={}", window.label()));
+                    explorer_hook::clear_viewer_capture_for_label(window.label());
+                }
+            }
+            tauri::WindowEvent::Focused(focused) => {
+                if window.label() == "screen-viewer" || window.label().starts_with("screen-viewer-") {
+                    let fg_val = explorer_hook::foreground_window_hwnd();
+                    let focus_msg = format!(
+                        "screen-viewer Focused={} label={} fg={}",
+                        focused,
+                        window.label(),
+                        explorer_hook::describe_hwnd(fg_val)
+                    );
+                    trace_log(&focus_msg);
+                    screen_supervisor::push_external_log(window.app_handle(), "viewer", &focus_msg);
+                }
             }
             tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Moved(_) => {
                 if window.label() == "backend-window" {

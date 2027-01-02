@@ -424,12 +424,13 @@ pub fn compute_rate_and_gop_params(bitrate_kbps: u32, fps: u32) -> (u32, u32, u3
     (mean_bps, max_bps, gop_frames)
 }
 
-/// Computes a tight 250 ms HRD/VBV CPB buffer size in **bytes** (not bits) for
+/// Computes a tight ~62.5 ms HRD/VBV CPB buffer size in **bytes** (not bits) for
 /// `CODECAPI_AVEncCommonBufferSize`.
-/// `mean_bps / 8` is bytes/sec; dividing by 4 (total `/ 32`) gives 250 ms (~562.5 KB at 18 Mbps),
-/// keeping P-frames & IDRs compact enough to avoid saturating LAN/Wi-Fi UDP burst queues.
+/// `mean_bps / 8` is bytes/sec; dividing by 16 (total `/ 128`) gives ~62.5 ms (~3.75 frames
+/// at 60 fps, `140_625` B at 18 Mbps), clamped to `[48 KiB, 200 KiB]` to curb 350-420 KB
+/// scene-cut P-frame bursts over LAN/Wi-Fi UDP without starving low-bitrate IDRs.
 pub fn compute_vbv_buffer_bytes(mean_bps: u32) -> u32 {
-    (mean_bps / 32).clamp(64 * 1024, 2 * 1024 * 1024)
+    (mean_bps / 128).clamp(48 * 1024, 200 * 1024)
 }
 
 pub fn classify_encoder_vendor(friendly_name: &str) -> HardwareVendor {
@@ -996,6 +997,9 @@ mod win {
 
         pub fn set_bitrate_kbps(&mut self, kbps: u32) {
             let clamped = kbps.clamp(400, 50_000);
+            if clamped == self.config.bitrate_kbps {
+                return;
+            }
             self.config.bitrate_kbps = clamped;
             if let Some(api) = &self.codec_api {
                 let (mean_bps, max_bps, _) = compute_rate_and_gop_params(clamped, self.config.fps);
@@ -1682,9 +1686,11 @@ mod tests {
 
     #[test]
     fn compute_vbv_buffer_bytes_uses_bytes_and_clamps_bounds() {
-        assert_eq!(compute_vbv_buffer_bytes(400_000), 64 * 1024);
-        assert_eq!(compute_vbv_buffer_bytes(18_000_000), 562_500);
-        assert_eq!(compute_vbv_buffer_bytes(35_000_000), 1_093_750);
-        assert_eq!(compute_vbv_buffer_bytes(u32::MAX), 2 * 1024 * 1024);
+        assert_eq!(compute_vbv_buffer_bytes(400_000), 48 * 1024);
+        assert_eq!(compute_vbv_buffer_bytes(14_000_000), 109_375);
+        assert_eq!(compute_vbv_buffer_bytes(18_000_000), 140_625);
+        assert_eq!(compute_vbv_buffer_bytes(25_000_000), 195_312);
+        assert_eq!(compute_vbv_buffer_bytes(35_000_000), 200 * 1024);
+        assert_eq!(compute_vbv_buffer_bytes(u32::MAX), 200 * 1024);
     }
 }

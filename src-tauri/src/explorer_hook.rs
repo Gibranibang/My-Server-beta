@@ -143,6 +143,14 @@ mod imp {
         b'o' as u16, b'w' as u16, b'C' as u16, b'l' as u16, b'a' as u16, b's' as u16,
         b's' as u16, 0,
     ];
+    // "Windows.UI.Core.CoreWindow" in UTF-16 (zero-allocation in hook callback)
+    const CORE_WINDOW_CLASS_UTF16: &[u16] = &[
+        b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16,
+        b's' as u16, b'.' as u16, b'U' as u16, b'I' as u16, b'.' as u16, b'C' as u16,
+        b'o' as u16, b'r' as u16, b'e' as u16, b'.' as u16, b'C' as u16, b'o' as u16,
+        b'r' as u16, b'e' as u16, b'W' as u16, b'i' as u16, b'n' as u16, b'd' as u16,
+        b'o' as u16, b'w' as u16,
+    ];
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -227,6 +235,7 @@ mod imp {
             lpszWindow: *const u16,
         ) -> *mut c_void;
         fn IsWindowVisible(hWnd: *mut c_void) -> i32;
+        fn IsIconic(hWnd: *mut c_void) -> i32;
         fn GetWindowRect(hWnd: *mut c_void, lpRect: *mut Rect) -> i32;
         fn GetCursorPos(lpPoint: *mut Point) -> i32;
         fn WindowFromPoint(point: Point) -> *mut c_void;
@@ -283,6 +292,8 @@ mod imp {
     static VIEWER_HOOK_ALIVE: AtomicBool = AtomicBool::new(false);
     static VIEWER_CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
     static VIEWER_CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
+    static VIEWER_OS_FOCUSED: AtomicBool = AtomicBool::new(false);
+    static VIEWER_FULLSCREEN_MODE: AtomicBool = AtomicBool::new(false);
     static VIEWER_HELD_MASK: AtomicU16 = AtomicU16::new(0);
     static VIEWER_MOD_MASK: AtomicU8 = AtomicU8::new(0);
     static VIEWER_LAST_SHORTCUT_VK: AtomicU32 = AtomicU32::new(0);
@@ -465,6 +476,65 @@ mod imp {
         false
     }
 
+    fn is_target_visible_and_not_minimized(target_hwnd: isize) -> bool {
+        if target_hwnd == 0 {
+            return false;
+        }
+        let hwnd = target_hwnd as *mut c_void;
+        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+    }
+
+    fn is_cursor_inside_window(target_hwnd: isize) -> bool {
+        if target_hwnd == 0 {
+            return false;
+        }
+        let mut pt = Point { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return false;
+        }
+        let mut rect = Rect {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if unsafe { GetWindowRect(target_hwnd as *mut c_void, &mut rect) } == 0 {
+            return false;
+        }
+        pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+    }
+
+    fn is_core_window_class(hwnd: *mut c_void) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 40];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return false;
+        }
+        &buf[..len as usize] == CORE_WINDOW_CLASS_UTF16
+    }
+
+    fn is_viewer_capture_target_active(fg: *mut c_void, target_hwnd: isize) -> bool {
+        if target_hwnd == 0 || !is_target_visible_and_not_minimized(target_hwnd) {
+            return false;
+        }
+        if is_target_foreground(fg, target_hwnd) {
+            return true;
+        }
+        if VIEWER_OS_FOCUSED.load(Ordering::Relaxed) {
+            return true;
+        }
+        if is_core_window_class(fg)
+            && (VIEWER_FULLSCREEN_MODE.load(Ordering::Relaxed)
+                || is_cursor_inside_window(target_hwnd))
+        {
+            return true;
+        }
+        false
+    }
+
     fn map_viewer_system_key(vk_code: u32) -> Option<(u16, u16, bool, bool)> {
         if vk_code == VK_LWIN as u32 {
             Some((BIT_LWIN, 0x5B, true, false))
@@ -558,7 +628,7 @@ mod imp {
         let target_hwnd = VIEWER_CAPTURE_HWND.load(Ordering::Relaxed);
         let fg = unsafe { GetForegroundWindow() };
         let fg_val = fg as isize;
-        let matched_fg = is_target_foreground(fg, target_hwnd);
+        let matched_fg = is_viewer_capture_target_active(fg, target_hwnd);
         let is_down = w_param == WM_KEYDOWN || w_param == WM_SYSKEYDOWN;
         let is_up = w_param == WM_KEYUP || w_param == WM_SYSKEYUP;
 
@@ -809,12 +879,30 @@ mod imp {
         }
     }
 
-    pub fn set_viewer_capture_target(hwnd: isize, window_label: String, enabled: bool) {
+    pub fn set_viewer_os_focused(window_label: &str, focused: bool) {
+        let is_target = VIEWER_CAPTURE_LABEL
+            .lock()
+            .map(|g| *g == window_label)
+            .unwrap_or(false);
+        if is_target {
+            VIEWER_OS_FOCUSED.store(focused, Ordering::SeqCst);
+        }
+    }
+
+    pub fn set_viewer_capture_target(
+        hwnd: isize,
+        window_label: String,
+        enabled: bool,
+        focused: bool,
+        fullscreen: bool,
+    ) {
         if let Ok(mut guard) = VIEWER_CAPTURE_LABEL.lock() {
             *guard = window_label;
         }
         let active = enabled && hwnd != 0;
         VIEWER_CAPTURE_HWND.store(hwnd, Ordering::SeqCst);
+        VIEWER_OS_FOCUSED.store(active && focused, Ordering::SeqCst);
+        VIEWER_FULLSCREEN_MODE.store(active && fullscreen, Ordering::SeqCst);
         VIEWER_CAPTURE_ACTIVE.store(active, Ordering::SeqCst);
         if active {
             let spawn_gen = {
@@ -858,6 +946,8 @@ mod imp {
         if should_clear {
             VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
             VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
+            VIEWER_OS_FOCUSED.store(false, Ordering::SeqCst);
+            VIEWER_FULLSCREEN_MODE.store(false, Ordering::SeqCst);
             VIEWER_RAW_DIAG_BUDGET.store(0, Ordering::Relaxed);
             VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
             clear_viewer_input_state(false);
@@ -1061,6 +1151,8 @@ mod imp {
     pub fn stop_explorer_hook() {
         VIEWER_CAPTURE_ACTIVE.store(false, Ordering::SeqCst);
         VIEWER_CAPTURE_HWND.store(0, Ordering::SeqCst);
+        VIEWER_OS_FOCUSED.store(false, Ordering::SeqCst);
+        VIEWER_FULLSCREEN_MODE.store(false, Ordering::SeqCst);
         VIEWER_RAW_DIAG_BUDGET.store(0, Ordering::Relaxed);
         VIEWER_DIAG_BUDGET.store(0, Ordering::Relaxed);
         clear_viewer_input_state(false);
@@ -1096,7 +1188,16 @@ mod imp {
 
     pub fn stop_explorer_hook() {}
 
-    pub fn set_viewer_capture_target(_hwnd: isize, _window_label: String, _enabled: bool) {}
+    pub fn set_viewer_os_focused(_window_label: &str, _focused: bool) {}
+
+    pub fn set_viewer_capture_target(
+        _hwnd: isize,
+        _window_label: String,
+        _enabled: bool,
+        _focused: bool,
+        _fullscreen: bool,
+    ) {
+    }
 
     pub fn clear_viewer_capture_for_label(_window_label: &str) {}
 
@@ -1117,6 +1218,6 @@ mod imp {
 
 pub use imp::{
     clear_viewer_capture_for_label, describe_hwnd, foreground_window_hwnd,
-    set_viewer_capture_target, set_viewer_hook_handler, start_explorer_hook,
+    set_viewer_capture_target, set_viewer_hook_handler, set_viewer_os_focused, start_explorer_hook,
     start_explorer_hook_with_logger, stop_explorer_hook,
 };

@@ -2294,6 +2294,7 @@ async fn open_screen_viewer_window(
 fn screen_viewer_set_input_capture(
     window: WebviewWindow,
     enabled: bool,
+    fullscreen: Option<bool>,
 ) -> Result<bool, String> {
     let label = window.label().to_string();
     if label != "screen-viewer" && !label.starts_with("screen-viewer-") {
@@ -2306,23 +2307,25 @@ fn screen_viewer_set_input_capture(
             .map(|h| h.0 as isize)
             .map_err(|e| format!("Gagal membaca HWND screen-viewer: {e}"))?;
         let focused = window.is_focused().unwrap_or(false);
+        let is_fs = fullscreen.unwrap_or_else(|| window.is_fullscreen().unwrap_or(false));
         let fg_val = explorer_hook::foreground_window_hwnd();
         let cap_msg = format!(
-            "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={} focused={} fg={}",
+            "screen_viewer_set_input_capture: label={} hwnd=0x{:x} enabled={} focused={} fs={} fg={}",
             label,
             hwnd_val,
             enabled,
             focused,
+            is_fs,
             explorer_hook::describe_hwnd(fg_val)
         );
         trace_log(&cap_msg);
         screen_supervisor::push_external_log(window.app_handle(), "viewer", &cap_msg);
-        explorer_hook::set_viewer_capture_target(hwnd_val, label, enabled);
+        explorer_hook::set_viewer_capture_target(hwnd_val, label, enabled, focused, is_fs);
         Ok(enabled)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (label, enabled);
+        let _ = (label, enabled, fullscreen);
         Ok(false)
     }
 }
@@ -2637,6 +2640,7 @@ pub fn run() {
             }
             tauri::WindowEvent::Focused(focused) => {
                 if window.label() == "screen-viewer" || window.label().starts_with("screen-viewer-") {
+                    explorer_hook::set_viewer_os_focused(window.label(), *focused);
                     let fg_val = explorer_hook::foreground_window_hwnd();
                     let focus_msg = format!(
                         "screen-viewer Focused={} label={} fg={}",

@@ -690,11 +690,10 @@ pub fn advance_capture_deadline(
 ) -> Instant {
     let lead = vsync_lead.min(frame_period / 4);
     let from_prev = prev_due + frame_period;
-    let from_now = captured_at + frame_period.saturating_sub(lead);
-    if from_prev >= from_now {
+    if from_prev > captured_at {
         from_prev
     } else {
-        from_now
+        captured_at + frame_period.saturating_sub(lead)
     }
 }
 
@@ -2932,6 +2931,11 @@ mod tests {
         // 144 Hz (6.94 ms arrival) -> still paces to ~60 fps.
         let due_144 = advance_capture_deadline(base + Duration::from_micros(6_944), base, period_60, lead);
         assert_eq!(due_144, base + period_60);
+
+        // 60 Hz arriving right on boundary -> resync ahead of next VSync by vsync_lead.
+        let on_boundary = base + period_60;
+        let due_60 = advance_capture_deadline(on_boundary, base, period_60, lead);
+        assert_eq!(due_60, on_boundary + period_60 - lead);
 
         // 59/60 Hz waking slightly late after idle (5 s) -> wakes vsync_lead before next VSync.
         let late = base + Duration::from_secs(5);
